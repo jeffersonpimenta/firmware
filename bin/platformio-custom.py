@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Dict
 
 from readprops import readProps
+from stage_web_assets import stage
 
 Import("env")
 platform = env.PioPlatform()
@@ -488,22 +489,18 @@ if platform.name == "espressif32":
     mtjson_deps = ["$BUILD_DIR/${PROGNAME}.bin"]
     # Build littlefs image as part of mtjson target
     # Equivalent to `pio run -t buildfs`
-    _fs_src = env.subst("$PROJECT_DATA_DIR")
-    _fs_stage = join(env.subst("$BUILD_DIR"), "fs_stage")
-    # Staging do FS sem artefatos de dev — exclui a pasta dev/ inteira
-    # (mock.js + testes) para não levar peso morto ao LittleFS do device.
-    _DEV_DIRS = {"dev"}
+    # platformio-pre.py points PROJECT_DATA_DIR at this staged copy, so buildfs/uploadfs use it too.
+    _fs_stage = env.subst("$PROJECT_DATA_DIR")
 
     def _stage_fs(source, target, env):
-        if os.path.isdir(_fs_stage):
-            shutil.rmtree(_fs_stage)
-        shutil.copytree(_fs_src, _fs_stage,
-                        ignore=lambda d, names: [n for n in names if n in _DEV_DIRS])
+        before, after = stage(env.subst("$FS_SOURCE_DIR"), _fs_stage)
+        print(f"LittleFS content: {before} bytes in data/, {after} bytes staged")
 
     target_lfs = env.DataToBin(
         join("$BUILD_DIR", "${ESP32_FS_IMAGE_NAME}"), _fs_stage
     )
     env.AddPreAction(target_lfs, _stage_fs)
+    env.AlwaysBuild(target_lfs)  # staging runs inside the action, so SCons cannot see edits in data/
     mtjson_deps.append(target_lfs)
 
 if should_skip_manifest:

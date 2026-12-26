@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+
+"""Tests for bin/stage_web_assets.py (what goes into the LittleFS image)."""
+
+import gzip
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from stage_web_assets import stage
+
+REPO_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
+
+
+def tree(root):
+    """Map every file under root, by relative path, to its bytes."""
+    out = {}
+    for base, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(base, name)
+            with open(path, "rb") as f:
+                out[os.path.relpath(path, root).replace(os.sep, "/")] = f.read()
+    return out
+
+
+class StageTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.src = os.path.join(self._tmp.name, "data")
+        self.dst = os.path.join(self._tmp.name, "stage")
+
+    def put(self, path, data):
+        full = os.path.join(self.src, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data)
+
+    def test_assets_are_replaced_by_their_gzip(self):
+        body = b"function f(){return 1}\n" * 200
+        self.put("irrigacao/gateway/app.js", body)
+        stage(self.src, self.dst)
+        out = tree(self.dst)
+        self.assertEqual(["irrigacao/gateway/app.js.gz"], list(out))
+        self.assertEqual(body, gzip.decompress(out["irrigacao/gateway/app.js.gz"]))
+
+    def test_dev_folder_and_hidden_files_stay_out(self):
+        self.put("irrigacao/dev/mock.js", b"x" * 500)
+        self.put("irrigacao/gateway/.claude/settings.local.json", b"{}")
+        self.put("static/.gitkeep", b"")
+        self.put("irrigacao/index.html", b"<html></html>" * 50)
+        stage(self.src, self.dst)
+        self.assertEqual(["irrigacao/index.html.gz"], list(tree(self.dst)))
+        self.assertTrue(os.path.isdir(os.path.join(self.dst, "static")))
+
+    def test_other_folders_are_copied_unchanged(self):
+        self.put("static/index.html", b"<p>a</p>" * 100)
+        self.put("boot/logo.png", b"\x89PNG" * 100)
+        stage(self.src, self.dst)
+        self.assertEqual(tree(self.src), tree(self.dst))
+
+    def test_file_that_does_not_shrink_is_copied(self):
+        self.put("irrigacao/a.js", b"1")
+        self.put("irrigacao/b.png", b"\x00" * 1000)
+        stage(self.src, self.dst)
+        self.assertEqual({"irrigacao/a.js", "irrigacao/b.png"}, set(tree(self.dst)))
+
+    def test_stale_output_is_removed_and_result_is_reproducible(self):
+        self.put("irrigacao/a.js", b"abc" * 500)
+        self.put("irrigacao/old.js", b"abc" * 500)
+        stage(self.src, self.dst)
+        first = tree(self.dst)["irrigacao/a.js.gz"]
+        os.remove(os.path.join(self.src, "irrigacao/old.js"))
+        os.utime(os.path.join(self.src, "irrigacao/a.js"), (1, 1))
+        stage(self.src, self.dst)
+        self.assertEqual({"irrigacao/a.js.gz": first}, tree(self.dst))
+
+    def test_refuses_to_stage_onto_the_source(self):
+        self.put("irrigacao/a.js", b"abc" * 500)
+        with self.assertRaises(ValueError):
+            stage(self.src, self.src)
+        self.assertEqual(["irrigacao/a.js"], list(tree(self.src)))
+
+    def test_real_assets_round_trip_and_originals_are_untouched(self):
+        before = tree(REPO_DATA)
+        stage(REPO_DATA, self.dst)
+        self.assertEqual(before, tree(REPO_DATA))
+        out = tree(self.dst)
+        self.assertIn("irrigacao/gateway/app.js.gz", out)
+        self.assertFalse([p for p in out if "/dev/" in p or "/." in p])
+        for path, data in out.items():
+            if path.endswith(".gz"):
+                self.assertEqual(before[path[:-3]], gzip.decompress(data))
+
+
+if __name__ == "__main__":
+    unittest.main()

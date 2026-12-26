@@ -17,3 +17,6 @@ else:
 print(f"PROGNAME: {env.get('PROGNAME')}")
 if platform.name == "espressif32":
     print(f"ESP32_FS_IMAGE_NAME: {env.get('ESP32_FS_IMAGE_NAME')}")
+    # The filesystem image is built from a staged copy (see stage_web_assets.py), whatever the target.
+    env.Replace(FS_SOURCE_DIR=env.subst("$PROJECT_DATA_DIR"))
+    env.Replace(PROJECT_DATA_DIR="$BUILD_DIR/fs_stage")
