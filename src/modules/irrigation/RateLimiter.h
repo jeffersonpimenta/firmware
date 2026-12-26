@@ -7,6 +7,8 @@ class RateLimiter
   public:
     explicit RateLimiter(uint8_t maxPerMinute) : maxPerMinute(maxPerMinute) {}
     bool allow(uint32_t nowMs);
+    // Fechar/desligar (action 0) nunca é recusado nem gasta cota.
+    bool allowCommand(uint8_t action, uint32_t nowMs) { return action == 0 || allow(nowMs); }
 
   private:
     uint8_t maxPerMinute;

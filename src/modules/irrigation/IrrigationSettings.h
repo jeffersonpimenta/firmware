@@ -188,6 +188,27 @@ inline uint8_t btnFallbackKindOf(const IrrigationSettings &s, uint8_t i)
     return (uint8_t)((s.btnFallbackKind >> (2u * i)) & 0x3u);
 }
 
+// Duração do ABRIR direto por entrada, em minutos (0 = 20 min). Vive nos bytes de padding do prefixo v3,
+// sempre zero em blobs existentes, para não mudar o layout.
+static_assert(offsetof(IrrigationSettings, pad0) == 19 && offsetof(IrrigationSettings, pad1) == 38 &&
+                  offsetof(IrrigationSettings, pad2) == 51,
+              "bytes reutilizados por btnFallbackMinutes");
+constexpr uint16_t FALLBACK_DEFAULT_MIN = 20;
+constexpr uint16_t FALLBACK_MAX_MIN = 120; // = teto compilado das válvulas
+inline uint8_t &btnFallbackMinuteByte(IrrigationSettings &s, uint8_t i)
+{
+    return i == 0 ? s.pad0 : i == 1 ? s.pad1[0] : i == 2 ? s.pad1[1] : s.pad2;
+}
+inline void setBtnFallbackMinutes(IrrigationSettings &s, uint8_t i, uint16_t minutes)
+{
+    btnFallbackMinuteByte(s, i) = (uint8_t)(minutes > FALLBACK_MAX_MIN ? FALLBACK_MAX_MIN : minutes);
+}
+inline uint16_t btnFallbackDurationS(const IrrigationSettings &s, uint8_t i)
+{
+    uint8_t m = btnFallbackMinuteByte(const_cast<IrrigationSettings &>(s), i);
+    return (uint16_t)((m ? m : FALLBACK_DEFAULT_MIN) * 60u);
+}
+
 // Greenfield v9 (magic IRR2): aceita apenas blob com MAGIC==IRR2 e size==sizeof(IrrigationSettings).
 // Qualquer blob com magic antigo (IRR1, v1..v8) e retorna false (out fica intacto, caller usa defaults).
 bool migrateIrrigationSettings(const uint8_t *raw, size_t n, IrrigationSettings &out);

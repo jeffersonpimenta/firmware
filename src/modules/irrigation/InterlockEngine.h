@@ -31,7 +31,15 @@ struct SensorSnapshot {
     bool present = false;   // false = estação não reportou esse sensor
     bool active = false;    // digital
     int32_t valueCenti = 0; // analógico
+    bool stale = false;     // reportou, mas a leitura venceu: a regra dispara (falha fechada)
 };
+
+// Prazo de validade de uma leitura: o alerta de silêncio da estação, mas nunca menos que 3 heartbeats.
+inline uint32_t sensorStaleAfterMs(uint16_t silencioMin, uint16_t hbMin)
+{
+    uint32_t hb3 = 3u * hbMin;
+    return (hb3 > silencioMin ? hb3 : silencioMin) * 60000u;
+}
 
 struct ZoneVerdict {
     bool bloqueada = false;   // novo ciclo proibido (qualquer ação ativa)

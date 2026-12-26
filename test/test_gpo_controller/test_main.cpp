@@ -81,6 +81,32 @@ static void test_reissue_renews_timer_without_redriving()
     TEST_ASSERT_FALSE(g.isOn(0));
 }
 
+// A pump switched on over radio with no duration used to stay on until someone noticed. The local portal keeps
+// its confirmed "no timer" mode; remote commands get the same compiled ceiling as valves.
+static void test_remote_on_without_duration_gets_ceiling()
+{
+    TEST_ASSERT_EQUAL_UINT16(GpoController::REMOTE_MAX_ON_S, remoteGpoDuration(1, 0));
+    TEST_ASSERT_EQUAL_UINT16(300, remoteGpoDuration(1, 300));
+    TEST_ASSERT_EQUAL_UINT16(0, remoteGpoDuration(0, 0));
+}
+
+static void test_blocked_output_rejects_on_but_accepts_off()
+{
+    FakeGpoDriver d;
+    GpoController g(d, 2);
+    g.command(0, 1, 60, 0);
+    g.setBlocked(0b01);
+    TEST_ASSERT_EQUAL(GpoController::Result::BLOCKED, g.command(0, 1, 60, 30000));
+    g.tick(60000); // rejected renewal did not extend the timer
+    TEST_ASSERT_FALSE(g.isOn(0));
+    TEST_ASSERT_EQUAL(GpoController::Result::BLOCKED, g.command(0, 1, 0, 61000));
+    TEST_ASSERT_FALSE(d.level[0]);
+    TEST_ASSERT_EQUAL(GpoController::Result::OK, g.command(0, 0, 0, 61000));
+    TEST_ASSERT_EQUAL(GpoController::Result::OK, g.command(1, 1, 60, 61000));
+    g.setBlocked(0);
+    TEST_ASSERT_EQUAL(GpoController::Result::OK, g.command(0, 1, 60, 62000));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -91,6 +117,8 @@ void setup()
     RUN_TEST(test_shrink_turns_off_removed);
     RUN_TEST(test_grow_forces_new_slots_off);
     RUN_TEST(test_reissue_renews_timer_without_redriving);
+    RUN_TEST(test_remote_on_without_duration_gets_ceiling);
+    RUN_TEST(test_blocked_output_rejects_on_but_accepts_off);
     exit(UNITY_END());
 }
 

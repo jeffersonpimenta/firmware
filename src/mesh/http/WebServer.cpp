@@ -344,6 +344,7 @@ int32_t WebServerThread::runOnce()
     handleWebResponse();
 
     if (requestRestart && (millis() / 1000) > requestRestart) {
+        notifyReboot.notifyObservers(NULL); // same chance to persist as Power::reboot()
         ESP.restart();
     }
 

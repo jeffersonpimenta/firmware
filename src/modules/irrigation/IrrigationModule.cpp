@@ -16,18 +16,26 @@
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "PowerStatus.h"
+#include "SPILock.h"
 #include "Throttle.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include "gps/RTC.h"
-#include "modules/irrigation/IrrigationBoardDefaults.h"
-#include "modules/irrigation/RemoteButtonEdge.h" // remoteToggleAction/resolveRemoteAction/FallbackRoute (free fns)
 #include "main.h"
 #include "mesh/Channels.h"
 #include "mesh/wifi/WiFiAPClient.h" // Fase 8b: triggerNtpUpdate/ntpLastRunMs (free functions)
+#include "modules/irrigation/IrrigationBoardDefaults.h"
+#include "modules/irrigation/RemoteButtonEdge.h" // remoteToggleAction/resolveRemoteAction/FallbackRoute (free fns)
+#include "modules/irrigation/StagedFile.h"
+#include "sleep.h"
 #include <string.h>
 
 // Default manual open duration when the user double-presses the station button (spec §5.2).
 static constexpr uint32_t DEFAULT_MANUAL_OPEN_S = 20 * 60; // 20 min
+
+// Fechar perdido deixa água correndo: insiste mais do que o mínimo configurado para abrir.
+static constexpr uint8_t CLOSE_ATTEMPTS = 3;
+static constexpr uint8_t INTERLOCK_CLOSE_ATTEMPTS = 5;
 
 static const char *ALLOWLIST_PATH = "/prefs/irrigation-allow.dat";
 static const char *ALLOWLIST_TMP = "/prefs/irrigation-allow.tmp";
@@ -35,6 +43,9 @@ static const char *ALLOWLIST_TMP = "/prefs/irrigation-allow.tmp";
 // Persistência do mini-log de auditoria (§8.9) — staged-write.
 static const char *AUDIT_LOG_PATH = "/prefs/irrigation_log.dat";
 static const char *AUDIT_LOG_TMP = "/prefs/irrigation_log.tmp";
+static const char *TXSEQ_PATH = "/prefs/irrigation-txseq.dat";
+static const char *TXSEQ_TMP = "/prefs/irrigation-txseq.tmp";
+static const char *AUDIT_FLASH_OLD_PATH = "/prefs/irrigation_audit.dat";
 
 // Persistência do estado gateway (Task 6, decisão §5) — staged-write em 4 arquivos.
 static const char *GW_STATIONS_PATH = "/prefs/irrigation-stations.dat";
@@ -112,11 +123,16 @@ static IrrigationSettings loadIrrigationSettingsOrDefault()
     return s;
 }
 
+#if defined(ARCH_ESP32)
+static portMUX_TYPE valvePulseMux = portMUX_INITIALIZER_UNLOCKED;
+#endif
+
 void GpioValveDriver::configure(const IrrigationSettings &s)
 {
+    flush(); // pulsos pendentes ainda saem no mapa de pinos antigo
     memcpy(pinsA, s.pinsHbridgeA, sizeof(pinsA));
     memcpy(pinsB, s.pinsHbridgeB, sizeof(pinsB));
-    pulseMs = s.pulseMs;
+    queue.setPulseMs(s.pulseMs);
 #ifndef ARCH_PORTDUINO
     for (uint8_t i = 0; i < IrrigationSettings::MAX_VALVES; i++) {
         if (pinsA[i] >= 0) {
@@ -129,6 +145,16 @@ void GpioValveDriver::configure(const IrrigationSettings &s)
         }
     }
 #endif
+#if defined(ARCH_ESP32)
+    if (!timer) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void *self) { static_cast<GpioValveDriver *>(self)->advance(); };
+        args.arg = this;
+        args.name = "valvePulse";
+        if (esp_timer_create(&args, &timer) != ESP_OK)
+            timer = nullptr; // advance() cai no modo bloqueante
+    }
+#endif
 }
 
 void GpioValveDriver::pulse(uint8_t index, bool open)
@@ -138,12 +164,57 @@ void GpioValveDriver::pulse(uint8_t index, bool open)
         LOG_WARN("Valve %d has no %s pin mapped", index, open ? "open" : "close");
         return;
     }
-#ifndef ARCH_PORTDUINO
-    digitalWrite(pin, HIGH);
-    delay(pulseMs);
-    digitalWrite(pin, LOW);
+#if defined(ARCH_ESP32)
+    portENTER_CRITICAL(&valvePulseMux);
+    bool start = queue.request(index, open);
+    portEXIT_CRITICAL(&valvePulseMux);
+    if (start)
+        advance();
+#elif !defined(ARCH_PORTDUINO)
+    if (queue.request(index, open))
+        advance();
 #endif
-    LOG_INFO("Valve %d pulsed %s", index, open ? "OPEN" : "CLOSE");
+    LOG_INFO("Valve %d pulse queued: %s", index, open ? "OPEN" : "CLOSE");
+}
+
+void GpioValveDriver::drive(uint8_t valve, bool open, bool on)
+{
+    int8_t pin = open ? pinsA[valve] : pinsB[valve];
+    if (pin < 0)
+        return;
+#if defined(ARCH_ESP32)
+    gpio_set_level((gpio_num_t)pin, on ? 1 : 0); // chamado dentro da seção crítica
+#elif !defined(ARCH_PORTDUINO)
+    digitalWrite(pin, on ? HIGH : LOW);
+#else
+    (void)on;
+#endif
+}
+
+void GpioValveDriver::advance()
+{
+#if defined(ARCH_ESP32)
+    for (;;) {
+        portENTER_CRITICAL(&valvePulseMux);
+        uint32_t ms = queue.step();
+        portEXIT_CRITICAL(&valvePulseMux);
+        if (ms == 0 || (timer && esp_timer_start_once(timer, (uint64_t)ms * 1000u) == ESP_OK))
+            return;
+        delay(ms); // sem timer: nunca deixar a bobina energizada
+    }
+#elif !defined(ARCH_PORTDUINO)
+    uint32_t ms;
+    while ((ms = queue.step()) != 0)
+        delay(ms);
+#endif
+}
+
+void GpioValveDriver::flush()
+{
+#if defined(ARCH_ESP32)
+    while (queue.busy())
+        delay(5);
+#endif
 }
 
 // Conta quantos GPOs têm pino configurado (pinsGpo[i] >= 0).
@@ -182,16 +253,41 @@ void GpioGpoDriver::set(uint8_t index, bool on)
     LOG_INFO("GPO %d %s", index, on ? "ON" : "OFF");
 }
 
-void IrrigationModule::configureSensorPins()
+#ifndef ARCH_PORTDUINO
+// GPIO34..39 do ESP32 clássico não têm pull-up interno: pedir INPUT_PULLUP neles faz o pinMode falhar.
+static void configureInput(int8_t pin, bool activeLow)
+{
+#if defined(ARCH_ESP32)
+    if (!GPIO_IS_VALID_OUTPUT_GPIO(pin))
+        activeLow = false;
+#endif
+    pinMode(pin, activeLow ? INPUT_PULLUP : INPUT);
+}
+#endif
+
+void IrrigationModule::configureInputPins()
 {
 #ifndef ARCH_PORTDUINO
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
+        if (settings.pinsDigitalIn[i] >= 0)
+            configureInput(settings.pinsDigitalIn[i], (settings.digitalInActiveLow >> i) & 1);
+#endif
+}
+
+void IrrigationModule::configureSensorPins()
+{
+    configureInputPins();
+#ifndef ARCH_PORTDUINO
+    for (int8_t pin : settings.pinsRemoteLed)
+        if (pin >= 0)
+            pinMode(pin, OUTPUT);
     for (uint8_t i = 0; i < IrrigationSettings::MAX_SENSORS; i++) {
         const auto &sl = settings.sensores[i];
         if (sl.pino < 0)
             continue;
         if (sl.tipo == 0) {
             // Digital: ativo-baixo usa pull-up interno
-            pinMode(sl.pino, (sl.flags & 1) ? INPUT_PULLUP : INPUT);
+            configureInput(sl.pino, sl.flags & 1);
         } else {
             // Analógico
             pinMode(sl.pino, INPUT);
@@ -199,14 +295,14 @@ void IrrigationModule::configureSensorPins()
     }
     if (settings.pinTamper >= 0) {
         // bit0 de hwFlags = ativo-baixo: usa pull-up interno
-        pinMode(settings.pinTamper, (settings.hwFlags & 1) ? INPUT_PULLUP : INPUT);
+        configureInput(settings.pinTamper, settings.hwFlags & 1);
     }
 #endif
 }
 
 // ---------------------------------------------------------------------------
 // IrrigationUiThread — polls GPIO button at 25 ms, drives LED GPIO.
-// Decision §4: only instantiated when pinBtn >= 0 || pinLed >= 0.
+// Also samples the digital inputs, so it always runs: at the module's 1 Hz tick short presses are lost.
 // In ARCH_PORTDUINO (native test environment) GPIO calls are compiled out.
 // Defined before the IrrigationModule constructor that calls `new` on it.
 // ---------------------------------------------------------------------------
@@ -219,7 +315,7 @@ class IrrigationUiThread : public concurrency::OSThread
     {
 #ifndef ARCH_PORTDUINO
         if (btn >= 0)
-            pinMode(btn, INPUT_PULLUP);
+            configureInput(btn, true);
         if (ledPin >= 0)
             pinMode(ledPin, OUTPUT);
 #endif
@@ -236,6 +332,7 @@ class IrrigationUiThread : public concurrency::OSThread
         auto ev = detector.update(pressed, millis());
         if (ev != ButtonGestureDetector::Event::NONE)
             module->onButtonEvent(ev);
+        module->pollInputs();
 #ifndef ARCH_PORTDUINO
         if (ledPin >= 0)
             digitalWrite(ledPin, module->ledOnNow() ? HIGH : LOW);
@@ -282,8 +379,15 @@ IrrigationModule::IrrigationModule()
         loadRemoteButtons();         // Modo Remoto (Task 6): associações botoeira→saída
         gwRebuildLocalInterlocks();  // Fase 6b Task 14b: monta réplicas locais v5 e empurra via epoch
         // Fase 6b Task 16: inicializa o log de auditoria persistente em flash do gateway.
-        auditFlashStore.ensureAllocated();
+#ifdef FSCom
+        {
+            concurrency::LockGuard g(spiLock);
+            if (FSCom.exists(AUDIT_FLASH_OLD_PATH))
+                FSCom.remove(AUDIT_FLASH_OLD_PATH); // formato antigo: libera 256 KB
+        }
+#endif
         auditFlash.begin();
+        flashWriter.attachRing(&auditFlash);
     }
     // Fase 8b: device SERVICO — cofre LittleFS + controlador (§11).
     if ((IrrigationRole)settings.role == IrrigationRole::SERVICO) {
@@ -308,6 +412,14 @@ IrrigationModule::IrrigationModule()
     }
     // §8.9: carrega o mini-log sobrevivente de reboot e registra o boot.
     loadAuditLog();
+    uint32_t savedSeq = 0;
+    if (stagedFileLoad(TXSEQ_PATH, TXSEQ_TMP, &savedSeq, sizeof(savedSeq)) != sizeof(savedSeq))
+        savedSeq = 0;
+    txSeq.begin(savedSeq);
+    reserveTxSeq();      // antes de start(): fica gravado antes do primeiro envio
+    flashWriter.start(); // depois das cargas: até aqui só o loop toca nestes arquivos
+    rebootObserver.observe(&notifyReboot);
+    deepSleepObserver.observe(&notifyDeepSleep);
     auditEvent(AuditOrigin::SISTEMA, AuditAction::REBOOT, /*target=*/0, AuditResult::OK);
     if (safeMode)
         auditEvent(AuditOrigin::SISTEMA, AuditAction::SAFE_MODE_IN, 0, AuditResult::OK);
@@ -317,10 +429,8 @@ IrrigationModule::IrrigationModule()
     lastAuditSaveMs = millis();
     LOG_INFO("IrrigationModule role=%d valves=%d gateway=0x%08x epoch=%u safe=%d", settings.role, settings.numValves,
              settings.boundGateway, settings.configEpoch, (int)safeMode);
-    // Spin up the GPIO button/LED thread only when at least one pin is wired (spec §8.6/§8.7).
     // The class is defined later in this translation unit; new'd here so it owns its own lifetime.
-    if (settings.pinBtn >= 0 || settings.pinLed >= 0)
-        new IrrigationUiThread(this, settings.pinBtn, settings.pinLed);
+    new IrrigationUiThread(this, settings.pinBtn, settings.pinLed);
     // Janela de acesso (spec 2026-08-11): TODO papel abre a janela Portal AP + BLE no
     // boot por um prazo determinado (PortalSession::PORTAL_TIMEOUT_MS); ela fecha por
     // inatividade e reabre a cada reboot. Sem isto, um gateway/serviço provisionado numa
@@ -332,6 +442,7 @@ IrrigationModule::IrrigationModule()
     {
         uint8_t reqMin = 0;
 #ifdef FSCom
+        concurrency::LockGuard g(spiLock);
         auto bwf = FSCom.open(BLE_WINDOW_PATH, FILE_O_READ);
         if (bwf) {
             bwf.read(&reqMin, 1);
@@ -374,7 +485,7 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         LOG_WARN("Irrigation: protocol version %d != %d from 0x%08x", h.version, VERSION, mp.from);
         // NACK somente para pacotes diretos (não broadcast) e dentro do rate-limit
         // para evitar amplificação de NACKs em versões incompatíveis na rede.
-        if (isToUs(&mp) && rateLimiter.allow(millis()))
+        if (isToUs(&mp) && probeLimiter.allow(millis()))
             sendAck(mp.from, h.seq, ACK_NACK, REASON_BAD_VERSION);
         return ProcessMessage::STOP;
     }
@@ -495,11 +606,6 @@ void IrrigationModule::handleCmdValvula(const meshtastic_MeshPacket &mp, const H
         LOG_WARN("Irrigation: replayed seq %u from 0x%08x", h.seq, mp.from);
         return; // replay: descarta em silêncio, não ACKa
     }
-    if (!rateLimiter.allow(millis())) {
-        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
-        auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_RATE_LIMIT, AuditResult::NACK, mp.from, h.seq);
-        return;
-    }
 
     CmdValvula cmd;
     if (!decodeCmdValvula(mp.decoded.payload.bytes, mp.decoded.payload.size, cmd)) {
@@ -511,6 +617,12 @@ void IrrigationModule::handleCmdValvula(const meshtastic_MeshPacket &mp, const H
     // P2P fallback: TOGGLE resolvido no alvo — inverte a saída local.
     if (cmd.action == IrrigationProto::ACTION_TOGGLE)
         cmd.action = remoteToggleAction(valves.isOpen(cmd.valveId));
+
+    if (!rateLimiter.allowCommand(cmd.action, millis())) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
+        auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_RATE_LIMIT, AuditResult::NACK, mp.from, h.seq);
+        return;
+    }
 
     if (safeMode && cmd.action == 1) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_SAFE_MODE);
@@ -535,6 +647,9 @@ void IrrigationModule::handleCmdValvula(const meshtastic_MeshPacket &mp, const H
     case ValveController::Result::BATTERY_LOW:
         reason = REASON_BATTERY_LOW;
         break;
+    case ValveController::Result::BLOCKED:
+        reason = REASON_INTERLOCKED;
+        break;
     }
     bool cmdOk = (reason == REASON_NONE);
     sendAck(mp.from, h.seq, cmdOk ? ACK_OK : ACK_NACK, reason);
@@ -557,11 +672,6 @@ void IrrigationModule::handleCmdGpo(const meshtastic_MeshPacket &mp, const Heade
         LOG_WARN("Irrigation: GPO seq repetido %u de 0x%08x", h.seq, mp.from);
         return;
     }
-    if (!rateLimiter.allow(millis())) {
-        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
-        auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_RATE_LIMIT, AuditResult::NACK, mp.from, h.seq);
-        return;
-    }
 
     CmdGpo cmd;
     if (!decodeCmdGpo(mp.decoded.payload.bytes, mp.decoded.payload.size, cmd)) {
@@ -573,6 +683,12 @@ void IrrigationModule::handleCmdGpo(const meshtastic_MeshPacket &mp, const Heade
     if (cmd.action == IrrigationProto::ACTION_TOGGLE)
         cmd.action = remoteToggleAction(gpos.isOn(cmd.gpoId));
 
+    if (!rateLimiter.allowCommand(cmd.action, millis())) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
+        auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_RATE_LIMIT, AuditResult::NACK, mp.from, h.seq);
+        return;
+    }
+
     // Modo seguro: bloqueia ativação de saídas (§5.5). Desligar continua permitido.
     if (safeMode && cmd.action == 1) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_SAFE_MODE);
@@ -580,11 +696,13 @@ void IrrigationModule::handleCmdGpo(const meshtastic_MeshPacket &mp, const Heade
         return;
     }
 
-    GpoController::Result r = gpos.command(cmd.gpoId, cmd.action, cmd.durationS, millis());
+    GpoController::Result r = gpos.command(cmd.gpoId, cmd.action, remoteGpoDuration(cmd.action, cmd.durationS), millis());
 
     uint8_t reason = REASON_NONE;
     if (r == GpoController::Result::INVALID_ID)
         reason = REASON_INVALID_ID;
+    else if (r == GpoController::Result::BLOCKED)
+        reason = REASON_INTERLOCKED;
     bool cmdOk = (reason == REASON_NONE);
     sendAck(mp.from, h.seq, cmdOk ? ACK_OK : ACK_NACK, reason);
     // §8.9: audita comando GPO recebido por rádio.
@@ -612,14 +730,8 @@ void IrrigationModule::handleCmdMaint(const meshtastic_MeshPacket &mp, const Hea
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_BAD_PAYLOAD, AuditResult::NACK, mp.from, h.seq);
         return;
     }
-    // Aplica janela de manutenção: 0 minutos = fechar imediatamente.
-    if (cmd.durationMin == 0) {
-        tamperMaintUntilMs = 0;
-        LOG_INFO("Irrigation: janela de manutenção do tamper fechada por 0x%08x", mp.from);
-    } else {
-        tamperMaintUntilMs = millis() + (uint32_t)cmd.durationMin * 60000UL;
-        LOG_INFO("Irrigation: janela de manutenção do tamper aberta por %u min (por 0x%08x)", cmd.durationMin, mp.from);
-    }
+    setTamperMaintWindow(cmd.durationMin);
+    LOG_INFO("Irrigation: janela de manutenção do tamper = %u min (por 0x%08x)", cmd.durationMin, mp.from);
     sendAck(mp.from, h.seq, ACK_OK, REASON_NONE);
     // §8.9: audita abertura/fechamento de janela de manutenção (ação TAMPER + origem PAINEL).
     auditEvent(AuditOrigin::PAINEL, AuditAction::TAMPER, cmd.durationMin > 0 ? 1 : 0, AuditResult::OK, mp.from, h.seq);
@@ -661,7 +773,7 @@ void IrrigationModule::handleResyncSeq(const meshtastic_MeshPacket &mp, const He
         return;
     }
     // Query read-only: NÃO passa pelo gate anti-replay (§11.5 — o remetente pode ter contador defasado).
-    if (!rateLimiter.allow(millis()))
+    if (!probeLimiter.allow(millis()))
         return;
     ResyncSeq reply = {};
     reply.kind = 1;
@@ -717,7 +829,7 @@ void IrrigationModule::handlePingSurvey(const meshtastic_MeshPacket &mp, const H
         return;
     }
     // Sonda broadcast, resposta só nodeinfo: isenta de auth/seq, mas rate-limited p/ proteger airtime.
-    if (!rateLimiter.allow(millis()))
+    if (!probeLimiter.allow(millis()))
         return;
     PingSurvey reply = {};
     reply.kind = 1;
@@ -765,6 +877,9 @@ void IrrigationModule::sendHeartbeat()
     hb.gpoStates = gpos.states();
     hb.vbatCentiV = batteryCentiV();
     hb.configEpoch = settings.configEpoch;
+    hb.snrQuarterDb = linkSnrQ;
+    hb.rssi = linkRssi;
+    hb.rebootCount = (uint16_t)myNodeInfo.reboot_count;
     hb.flags = safeMode ? HB_FLAG_SAFE_MODE : 0;
     if (tamperActive)
         hb.flags |= HB_FLAG_TAMPER;
@@ -797,8 +912,16 @@ uint16_t IrrigationModule::batteryCentiV() const
     return 0;
 }
 
+void IrrigationModule::setTamperMaintWindow(uint16_t minutes)
+{
+    tamperMaintSinceMs = millis();
+    tamperMaintMs = (uint32_t)minutes * 60000u; // 0 = fecha a janela
+}
+
 void IrrigationModule::tickTamper(uint32_t nowMs)
 {
+    if (tamperMaintMs != 0 && Throttle::hasElapsed(tamperMaintSinceMs, tamperMaintMs))
+        tamperMaintMs = 0;
     if (settings.pinTamper < 0)
         return;
     bool raw = sensorReader.readLevel(settings.pinTamper);
@@ -835,8 +958,9 @@ void IrrigationModule::tickTamper(uint32_t nowMs)
     // §8.9: tamper sempre auditado (mesmo quando EVENTO suprimido pela janela do portal ou manutenção — §8.12).
     auditEvent(AuditOrigin::SISTEMA, AuditAction::TAMPER, tamperActive ? 1 : 0, AuditResult::OK);
     // Portal aberto OU janela de manutenção ativa suprimem o EVENTO (§8.12); estado segue no heartbeat.
-    bool suprimido = portal.apShouldBeUp() || (tamperMaintUntilMs != 0 && millis() < tamperMaintUntilMs);
-    if (!suprimido)
+    bool suprimido = portal.apShouldBeUp() || tamperMaintMs != 0;
+    // O gateway é o destino do evento: difundi-lo pela malha não avisaria ninguém.
+    if (!suprimido && !gwIsGateway())
         sendEvento(IrrigationProto::EV_TAMPER, tamperActive ? 1 : 0);
 }
 
@@ -899,7 +1023,7 @@ void IrrigationModule::handleSetConfig(const meshtastic_MeshPacket &mp, const He
         LOG_WARN("Irrigation: replayed config seq %u from 0x%08x", h.seq, mp.from);
         return; // replay silencioso: sem NACK, sem auditoria
     }
-    if (!rateLimiter.allow(millis())) {
+    if (!configLimiter.allow(millis())) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_RATE_LIMIT, AuditResult::NACK, mp.from, h.seq);
         return;
@@ -967,7 +1091,7 @@ void IrrigationModule::handleGetConfig(const meshtastic_MeshPacket &mp, const He
     }
     if (!seqTable.checkAndUpdate(mp.from, h.seq))
         return;
-    if (!rateLimiter.allow(millis()))
+    if (!configLimiter.allow(millis()))
         return; // leitura: sem NACK, requisitante re-tenta
 
     // Resposta = o blob vigente no formato SET_CONFIG (leitura não altera epoch, §11.6)
@@ -995,6 +1119,67 @@ void IrrigationModule::handleGetConfig(const meshtastic_MeshPacket &mp, const He
             return;
         }
         txPacket(p);
+    }
+}
+
+void IrrigationModule::pollInputs()
+{
+    const IrrigationRole role = (IrrigationRole)settings.role;
+    if (role != IrrigationRole::ESTACAO && role != IrrigationRole::GATEWAY)
+        return;
+    // (Re)configura a política só quando o epoch muda: configure() reseta o debounce.
+    const bool reconfigInputs = (settings.configEpoch != _inputPolicyEpoch);
+    if (reconfigInputs) {
+        _inputPolicyEpoch = settings.configEpoch;
+        configureInputPins(); // a polaridade nova pode mudar o pull-up
+    }
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
+        if (settings.pinsDigitalIn[i] < 0 || settings.digitalInMode[i] == InputMode::OFF)
+            continue;
+#ifndef ARCH_PORTDUINO
+        bool rawHigh = (digitalRead(settings.pinsDigitalIn[i]) == HIGH);
+#else
+        bool rawHigh = false; // nativo: sem GPIO real
+#endif
+        if (reconfigInputs)
+            _inputPolicy[i].configure(settings.digitalInMode[i], (settings.digitalInActiveLow >> i) & 1);
+        InputActuationPolicy::Intent in = _inputPolicy[i].update(rawHigh, millis());
+        if (in == InputActuationPolicy::Intent::NONE)
+            continue;
+        uint8_t action = (in == InputActuationPolicy::Intent::OPEN)    ? RT_ACTION_OPEN
+                         : (in == InputActuationPolicy::Intent::CLOSE) ? RT_ACTION_CLOSE
+                                                                       : RT_ACTION_TOGGLE;
+        beginCmdFeedback(LedPatternController::Mode::CMD_INFLIGHT);
+        if (role == IrrigationRole::GATEWAY) {
+            // O LED só confirma quando a zona responder (ver confirmCommand).
+            uint8_t zone = gwFireRemote(nodeDB->getNodeNum(), i, action);
+            if (zone)
+                _zoneFeedback.arm(zone, millis());
+            else
+                beginCmdFeedback(LedPatternController::Mode::CMD_FAIL);
+        } else {
+            stationInputFired(i, action);
+        }
+    }
+}
+
+void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
+{
+    _inputLastAction[i] = action;
+    if (settings.boundGateway != 0) {
+        meshtastic_MeshPacket *p = allocDataPacket();
+        p->to = settings.boundGateway;
+        IrrigationProto::RemoteTrigger rt{i, action};
+        p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteTrigger(p->decoded.payload.bytes,
+                                                                                 sizeof(p->decoded.payload.bytes), ++txSeq, rt);
+        if (p->decoded.payload.size)
+            txPacket(p);
+        else
+            packetPool.release(p);
+    }
+    if (settings.btnFallbackNode[i] != 0) {
+        _fallback.setWindow(settings.remoteFallbackMs ? settings.remoteFallbackMs : REMOTE_FALLBACK_DEFAULT_MS);
+        _fallback.arm(i, millis());
     }
 }
 
@@ -1088,18 +1273,28 @@ int32_t IrrigationModule::runOnce()
         lastAuditSaveMs = millis();
     }
 
+    reserveTxSeq();
+
+    if (auditFlash.takeDue(millis()))
+        flashWriter.requestRingFlush();
+
     // Fase 8d — site survey (§8.5): emite beacon PING_SURVEY no intervalo, em qualquer papel que o iniciou.
     if (surveyBeacon.tick(millis()))
         emitSurveyBeacon();
 
-    if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO) {
-        if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY)
-            gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
-        refreshLedMode();
-        return 1000; // Task 6: cadência de 1 s (substitui 60 s/1 s condicional anterior)
-    }
+    // Proteções locais valem em todos os papéis: o gateway também aciona saídas próprias.
     uint16_t vbat = batteryCentiV();
-    valves.setBatteryLockout(vbat != 0 && vbat < settings.vbatMinAbrirCentiV);
+    const bool cutoff = batteryCutoff.update(vbat, settings.vbatCriticaCentiV, millis());
+    valves.setBatteryLockout(cutoff || (vbat != 0 && vbat < settings.vbatMinAbrirCentiV));
+    if (cutoff) {
+        for (uint8_t i = 0; i < ValveController::MAX_VALVES; i++) {
+            if (valves.isOpen(i)) {
+                LOG_WARN("Irrigation: battery critical (%u cV), closing valve %u", vbat, i);
+                valves.close(i);
+                auditEvent(AuditOrigin::SISTEMA, AuditAction::FECHAR, i, AuditResult::OK);
+            }
+        }
+    }
 
     sampler.tick(millis(), sensorReader);
     tickTamper(millis());
@@ -1114,6 +1309,8 @@ int32_t IrrigationModule::runOnce()
                                                  IrrigationSettings::MAX_LOCAL_INTERLOCKS,
                                                  rd, nrd,
                                                  localInterlockLatch);
+        valves.setBlocked(lr.bloquearValvMask);
+        gpos.setBlocked(lr.bloquearGpoMask);
         // Válvulas: fecha apenas as que passaram de 0→1 neste tick.
         uint8_t valvRising = lr.fecharValvMask & ~localFecharValvPrev;
         for (uint8_t i = 0; i < ValveController::MAX_VALVES; i++) {
@@ -1134,6 +1331,12 @@ int32_t IrrigationModule::runOnce()
         localFecharGpoPrev  = lr.fecharGpoMask;
     }
 
+    if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO) {
+        if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY)
+            gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
+        refreshLedMode();
+        return 1000; // Task 6: cadência de 1 s (substitui 60 s/1 s condicional anterior)
+    }
     if (sampler.earlyHeartbeatDue(millis()))
         sendHeartbeat(); // mudança significativa de sensor: reporte antecipado (rate-limited no sampler)
 
@@ -1162,47 +1365,6 @@ int32_t IrrigationModule::runOnce()
         }
     }
 
-    // --- Fonte de acionamento local da estação (política na fonte) ---
-    // (Re)configura a política só quando o epoch muda: configure() reseta o debounce.
-    bool reconfigInputs = (settings.configEpoch != _inputPolicyEpoch);
-    if (reconfigInputs)
-        _inputPolicyEpoch = settings.configEpoch;
-    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
-        if (settings.pinsDigitalIn[i] < 0 || settings.digitalInMode[i] == InputMode::OFF)
-            continue;
-#ifndef ARCH_PORTDUINO
-        bool rawHigh = (digitalRead(settings.pinsDigitalIn[i]) == HIGH);
-#else
-        bool rawHigh = false;
-#endif
-        bool activeLow = (settings.digitalInActiveLow >> i) & 1;
-        if (reconfigInputs)
-            _inputPolicy[i].configure(settings.digitalInMode[i], activeLow);
-        InputActuationPolicy::Intent in = _inputPolicy[i].update(rawHigh, millis());
-        if (in == InputActuationPolicy::Intent::NONE)
-            continue;
-        uint8_t action = (in == InputActuationPolicy::Intent::OPEN)    ? RT_ACTION_OPEN
-                         : (in == InputActuationPolicy::Intent::CLOSE) ? RT_ACTION_CLOSE
-                                                                       : RT_ACTION_TOGGLE;
-        _inputLastAction[i] = action;
-        beginCmdFeedback(LedPatternController::Mode::CMD_INFLIGHT);
-        if (settings.boundGateway != 0) {
-            meshtastic_MeshPacket *p = allocDataPacket();
-            p->to = settings.boundGateway;
-            IrrigationProto::RemoteTrigger rt{i, action};
-            p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteTrigger(
-                p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, rt);
-            if (p->decoded.payload.size)
-                txPacket(p);
-            else
-                packetPool.release(p);
-        }
-        if (settings.btnFallbackNode[i] != 0) {
-            _fallback.setWindow(settings.remoteFallbackMs ? settings.remoteFallbackMs : REMOTE_FALLBACK_DEFAULT_MS);
-            _fallback.arm(i, millis());
-        }
-    }
-
     // P2P fallback: gatilhos sem REMOTE_LED a tempo → comando direto ao nó alvo.
     {
         uint8_t exp[IrrigationSettings::MAX_DIGITAL_IN];
@@ -1218,15 +1380,16 @@ int32_t IrrigationModule::runOnce()
             uint8_t cmdAction = (rtAction == RT_ACTION_OPEN)    ? 1u
                                 : (rtAction == RT_ACTION_CLOSE) ? 0u
                                                                 : IrrigationProto::ACTION_TOGGLE;
+            const uint16_t durS = cmdAction ? btnFallbackDurationS(settings, i) : 0;
             meshtastic_MeshPacket *p = allocDataPacket();
             p->to = settings.btnFallbackNode[i];
             uint32_t seq = ++txSeq;
             if (kind == 1) {
-                IrrigationProto::CmdGpo c{settings.btnFallbackOutId[i], cmdAction, 0};
+                IrrigationProto::CmdGpo c{settings.btnFallbackOutId[i], cmdAction, durS};
                 p->decoded.payload.size = (uint16_t)IrrigationProto::encodeCmdGpo(
                     p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), seq, c);
             } else {
-                IrrigationProto::CmdValvula c{settings.btnFallbackOutId[i], cmdAction, 0};
+                IrrigationProto::CmdValvula c{settings.btnFallbackOutId[i], cmdAction, durS};
                 p->decoded.payload.size = (uint16_t)IrrigationProto::encodeCmdValvula(
                     p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), seq, c);
             }
@@ -1269,7 +1432,7 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
         LOG_WARN("Irrigation: replayed announce seq %u from 0x%08x", h.seq, mp.from);
         return;
     }
-    if (!rateLimiter.allow(millis()))
+    if (!probeLimiter.allow(millis()))
         return;
     PairAnnounce pa;
     if (!decodePairAnnounce(mp.decoded.payload.bytes, mp.decoded.payload.size, pa))
@@ -1336,7 +1499,7 @@ void IrrigationModule::handlePairGrant(const meshtastic_MeshPacket &mp, const He
         LOG_WARN("Irrigation: replayed grant seq %u from 0x%08x", h.seq, mp.from);
         return;
     }
-    if (!rateLimiter.allow(millis()))
+    if (!probeLimiter.allow(millis()))
         return;
     PairGrant g;
     if (!decodePairGrant(mp.decoded.payload.bytes, mp.decoded.payload.size, g))
@@ -1385,10 +1548,13 @@ void IrrigationModule::commitPairing()
 void IrrigationModule::startBleWindow(uint8_t minutes)
 {
 #ifdef FSCom
-    auto f = FSCom.open(BLE_WINDOW_PATH, FILE_O_WRITE);
-    if (f) {
-        f.write(&minutes, 1);
-        f.close();
+    {
+        concurrency::LockGuard g(spiLock);
+        auto f = FSCom.open(BLE_WINDOW_PATH, FILE_O_WRITE);
+        if (f) {
+            f.write(&minutes, 1);
+            f.close();
+        }
     }
 #endif
     LOG_INFO("Irrigation: janela BLE de %u min pedida; reboot em 3 s", (unsigned)minutes);
@@ -1399,6 +1565,7 @@ void IrrigationModule::factoryReset()
 {
     // pulsos saem no pin map atual; depois do wipe os pinos viram -1 e nada mais fecha fisicamente.
     valves.forceCloseAll();
+    driver.flush();
     gpos.allOff(); // §5.5 GPOs inativos em modo seguro
     LOG_WARN("Irrigation: factory reset by button");
     led.setMode(LedPatternController::Mode::PAIRING); // visual confirmation for 2 s before reboot
@@ -1414,12 +1581,16 @@ void IrrigationModule::factoryReset()
     def.pinLed = settings.pinLed;
     saveIrrigationSettings(def); // boundGateway=0, epoch=0: nó volta ao modo fábrica
 #ifdef FSCom
+    flashWriter.drain(); // uma gravação ainda na fila recriaria os arquivos apagados abaixo
+    spiLock->lock();
     FSCom.remove(ALLOWLIST_PATH);
     // §8.9: factory reset apaga o log — estação volta zerada (decisão de design:
     // log de auditoria é parte da identidade do nó; reset deve limpar tudo).
     audit.clear();
     auditDirty = false; // reset já apagou o arquivo; não deixa o debounce gravar anel vazio.
     FSCom.remove(AUDIT_LOG_PATH);
+    spiLock->unlock();
+    factoryResetDone = true;
 #endif
     rebootAtMsec = millis() + 2000;
 }
@@ -2026,6 +2197,12 @@ void IrrigationModule::beginCmdFeedback(LedPatternController::Mode m)
     _cmdFeedbackUntilMs = millis() + (m == LedPatternController::Mode::CMD_INFLIGHT ? 7000u : 4000u);
 }
 
+void IrrigationModule::resolveZoneFeedback(uint8_t zoneId, bool ok)
+{
+    if (_zoneFeedback.resolve(zoneId, millis()))
+        beginCmdFeedback(ok ? LedPatternController::Mode::CMD_OK : LedPatternController::Mode::CMD_FAIL);
+}
+
 void IrrigationModule::refreshLedMode()
 {
     using Mode = LedPatternController::Mode;
@@ -2062,47 +2239,16 @@ void IrrigationModule::refreshLedMode()
 
 bool IrrigationModule::loadAllowlist()
 {
-#ifdef FSCom
-    auto f = FSCom.open(ALLOWLIST_PATH, FILE_O_READ);
-    if (!f)
-        return false;
     uint8_t buf[6 + Allowlist::MAX * 4];
-    size_t n = f.read(buf, sizeof(buf));
-    f.close();
-    return allowlist.deserialize(buf, n);
-#else
-    return false;
-#endif
+    size_t n = stagedFileLoad(ALLOWLIST_PATH, ALLOWLIST_TMP, buf, sizeof(buf));
+    return n > 0 && allowlist.deserialize(buf, n);
 }
 
 bool IrrigationModule::saveAllowlist()
 {
-#ifdef FSCom
     uint8_t buf[6 + Allowlist::MAX * 4];
     size_t n = allowlist.serialize(buf, sizeof(buf));
-    if (n == 0)
-        return false;
-    // Staged write: write to .tmp then rename, so a power failure mid-write cannot
-    // corrupt the active file (same pattern as saveIrrigationSettings).
-    auto f = FSCom.open(ALLOWLIST_TMP, FILE_O_WRITE);
-    if (!f)
-        return false;
-    size_t w = f.write(buf, n);
-    f.close();
-    if (w != n) {
-        FSCom.remove(ALLOWLIST_TMP);
-        return false;
-    }
-    FSCom.remove(ALLOWLIST_PATH);
-    if (!renameFile(ALLOWLIST_TMP, ALLOWLIST_PATH)) {
-        LOG_ERROR("Irrigation allowlist rename failed");
-        FSCom.remove(ALLOWLIST_TMP);
-        return false;
-    }
-    return true;
-#else
-    return false;
-#endif
+    return flashWriter.save(ALLOWLIST_PATH, ALLOWLIST_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -2123,53 +2269,41 @@ void IrrigationModule::auditEvent(AuditOrigin o, AuditAction a, uint8_t target, 
     audit.append(r);
     auditDirty = true;
     // Fase 6b Task 16: persiste no log de flash do gateway (meses de histórico).
-    // O FlashAuditRing grava header a cada append — não passa pelo flush de 60s.
     if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY)
-        auditFlash.append(r);
+        auditFlash.append(r, millis());
 }
 
 bool IrrigationModule::loadAuditLog()
 {
-#ifdef FSCom
-    auto f = FSCom.open(AUDIT_LOG_PATH, FILE_O_READ);
-    if (!f)
-        return false;
     uint8_t raw[8 + AUDIT_CAP * 16 + 4];
-    size_t n = f.read(raw, sizeof(raw));
-    f.close();
-    return audit.deserialize(raw, n);
-#else
-    return false;
-#endif
+    size_t n = stagedFileLoad(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, sizeof(raw));
+    return n > 0 && audit.deserialize(raw, n);
 }
 
 bool IrrigationModule::saveAuditLog()
 {
-#ifdef FSCom
     uint8_t raw[8 + AUDIT_CAP * 16 + 4];
     size_t n = audit.serialize(raw, sizeof(raw));
-    if (n == 0)
-        return false;
-    // Staged write: grava em .tmp depois renomeia — falha de energia não corrompe o arquivo ativo.
-    auto f = FSCom.open(AUDIT_LOG_TMP, FILE_O_WRITE);
-    if (!f)
-        return false;
-    size_t w = f.write(raw, n);
-    f.close();
-    if (w != n) {
-        FSCom.remove(AUDIT_LOG_TMP);
-        return false;
+    return flashWriter.save(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, n);
+}
+
+void IrrigationModule::reserveTxSeq()
+{
+    uint32_t limit;
+    if (txSeq.takeReservation(limit))
+        flashWriter.save(TXSEQ_PATH, TXSEQ_TMP, &limit, sizeof(limit));
+}
+
+// Antes de reiniciar, dormir ou entrar em OTA: nada pode ficar só em RAM.
+int IrrigationModule::persistAll(void *)
+{
+    if (auditDirty && !factoryResetDone) {
+        saveAuditLog();
+        auditDirty = false;
     }
-    FSCom.remove(AUDIT_LOG_PATH);
-    if (!renameFile(AUDIT_LOG_TMP, AUDIT_LOG_PATH)) {
-        LOG_ERROR("Irrigation auditlog rename failed");
-        FSCom.remove(AUDIT_LOG_TMP);
-        return false;
-    }
-    return true;
-#else
-    return false;
-#endif
+    if (!flashWriter.drain())
+        LOG_ERROR("Irrigation: some state could not be saved before reboot");
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2177,54 +2311,17 @@ bool IrrigationModule::saveAuditLog()
 // Helper macro para não repetir o padrão 4×.
 // ---------------------------------------------------------------------------
 
-// Staged-write genérico: serializa com fn, grava em tmp, rename.
+// A gravação (staged-write) corre na task do FlashWriter; aqui só se serializa e enfileira.
 // Tamanho máximo dos buffers:
 //   stations: MAGIC(4)+ver(1)+count(1)+16*87 = 1398 bytes → 1400
 //   zones:    MAGIC(4)+ver(1)+count(1)+24*29 = 702 bytes (buffer = 6 + MAX*29)
 //   programs: MAGIC(4)+ver(1)+count(1)+8*... = ~600 bytes → 700
 //   mirror:   MAGIC(4)+ver(1)+1             = 6    bytes → 16
 
-static bool stagedWrite(const char *tmp, const char *path, const uint8_t *buf, size_t n)
+static bool stagedRead(const char *path, const char *tmp, uint8_t *buf, size_t cap, size_t &outN)
 {
-#ifdef FSCom
-    if (n == 0)
-        return false;
-    auto f = FSCom.open(tmp, FILE_O_WRITE);
-    if (!f)
-        return false;
-    size_t w = f.write(buf, n);
-    f.close();
-    if (w != n) {
-        FSCom.remove(tmp);
-        return false;
-    }
-    FSCom.remove(path);
-    if (!renameFile(tmp, path)) {
-        LOG_ERROR("Irrigation rename failed: %s", path);
-        FSCom.remove(tmp);
-        return false;
-    }
-    return true;
-#else
-    (void)tmp; (void)path; (void)buf; (void)n;
-    return false;
-#endif
-}
-
-static bool stagedRead(const char *path, uint8_t *buf, size_t cap, size_t &outN)
-{
-#ifdef FSCom
-    auto f = FSCom.open(path, FILE_O_READ);
-    if (!f)
-        return false;
-    outN = f.read(buf, cap);
-    f.close();
+    outN = stagedFileLoad(path, tmp, buf, cap);
     return outN > 0;
-#else
-    (void)path; (void)buf; (void)cap;
-    outN = 0;
-    return false;
-#endif
 }
 
 bool IrrigationModule::loadGatewayState()
@@ -2242,13 +2339,13 @@ bool IrrigationModule::loadGatewayState()
         return false;
 
     // Stations
-    if (stagedRead(GW_STATIONS_PATH, buf, StationRegistry::SERIALIZED_MAX, n))
+    if (stagedRead(GW_STATIONS_PATH, GW_STATIONS_TMP, buf, StationRegistry::SERIALIZED_MAX, n))
         ok &= gateway.stations.deserialize(buf, n);
     // Zones
-    if (stagedRead(GW_ZONES_PATH, buf, 6 + ZoneTable::MAX * 27, n))
+    if (stagedRead(GW_ZONES_PATH, GW_ZONES_TMP, buf, 6 + ZoneTable::MAX * 27, n))
         ok &= gateway.zones.deserialize(buf, n);
     // Programs
-    if (stagedRead(GW_PROGRAMS_PATH, buf, 700, n))
+    if (stagedRead(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, 700, n))
         ok &= gateway.scheduler.deserialize(buf, n);
 
     free(buf);
@@ -2265,15 +2362,15 @@ bool IrrigationModule::saveGatewayState()
         return false;
     {
         size_t n = gateway.stations.serialize(buf, StationRegistry::SERIALIZED_MAX);
-        ok &= stagedWrite(GW_STATIONS_TMP, GW_STATIONS_PATH, buf, n);
+        ok &= flashWriter.save(GW_STATIONS_PATH, GW_STATIONS_TMP, buf, n);
     }
     {
         size_t n = gateway.zones.serialize(buf, 6 + ZoneTable::MAX * 27);
-        ok &= stagedWrite(GW_ZONES_TMP, GW_ZONES_PATH, buf, n);
+        ok &= flashWriter.save(GW_ZONES_PATH, GW_ZONES_TMP, buf, n);
     }
     {
         size_t n = gateway.scheduler.serialize(buf, 700);
-        ok &= stagedWrite(GW_PROGRAMS_TMP, GW_PROGRAMS_PATH, buf, n);
+        ok &= flashWriter.save(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, n);
     }
     free(buf);
     ok &= saveRemoteButtons(); // Modo Remoto: persiste associações botoeira→saída
@@ -2288,7 +2385,7 @@ bool IrrigationModule::loadInterlocks()
 {
     size_t n = 0;
     uint8_t buf[6 + InterlockTable::MAX * 48]; // margem folgada para serialização futura
-    if (!stagedRead(GW_INTERLOCKS_PATH, buf, sizeof(buf), n))
+    if (!stagedRead(GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP, buf, sizeof(buf), n))
         return false; // arquivo ausente na primeira inicialização — ok, tabela vazia
     return gateway.interlocks.deserialize(buf, n);
 }
@@ -2297,7 +2394,7 @@ bool IrrigationModule::saveInterlocks()
 {
     uint8_t buf[6 + InterlockTable::MAX * 48];
     size_t n = gateway.interlocks.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_INTERLOCKS_TMP, GW_INTERLOCKS_PATH, buf, n);
+    return flashWriter.save(GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,7 +2406,7 @@ bool IrrigationModule::loadSensorNames()
 {
     size_t n = 0;
     uint8_t buf[4 + 2 + SensorNameTable::MAX * sizeof(SensorName) + 4]; // magic+count+MAX×entry+crc
-    if (!stagedRead(GW_SENSORNAMES_PATH, buf, sizeof(buf), n))
+    if (!stagedRead(GW_SENSORNAMES_PATH, GW_SENSORNAMES_TMP, buf, sizeof(buf), n))
         return false; // arquivo ausente na primeira inicialização — ok, tabela vazia
     return gateway.sensorNames.deserialize(buf, n);
 }
@@ -2318,7 +2415,7 @@ bool IrrigationModule::saveSensorNames()
 {
     uint8_t buf[4 + 2 + SensorNameTable::MAX * sizeof(SensorName) + 4];
     size_t n = gateway.sensorNames.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_SENSORNAMES_TMP, GW_SENSORNAMES_PATH, buf, n);
+    return flashWriter.save(GW_SENSORNAMES_PATH, GW_SENSORNAMES_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -2330,7 +2427,7 @@ bool IrrigationModule::loadGroups()
 {
     size_t n = 0;
     uint8_t buf[6 + HydraulicGroupTable::MAX * 41 + 4]; // margem folgada (entry real 39 B)
-    if (!stagedRead(GW_GRUPOS_PATH, buf, sizeof(buf), n))
+    if (!stagedRead(GW_GRUPOS_PATH, GW_GRUPOS_TMP, buf, sizeof(buf), n))
         return false; // ausente na 1ª init — ok, tabela vazia
     return gateway.groups.deserialize(buf, n);
 }
@@ -2339,7 +2436,7 @@ bool IrrigationModule::saveGroups()
 {
     uint8_t buf[6 + HydraulicGroupTable::MAX * 41 + 4];
     size_t n = gateway.groups.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_GRUPOS_TMP, GW_GRUPOS_PATH, buf, n);
+    return flashWriter.save(GW_GRUPOS_PATH, GW_GRUPOS_TMP, buf, n);
 }
 
 // Persistência da tabela de controle de nível (arquivo separado). Espelha loadGroups/saveGroups.
@@ -2347,7 +2444,7 @@ bool IrrigationModule::loadLevels()
 {
     size_t n = 0;
     uint8_t buf[6 + LevelControlTable::MAX * sizeof(LevelRule) + 4];
-    if (!stagedRead(GW_NIVEIS_PATH, buf, sizeof(buf), n))
+    if (!stagedRead(GW_NIVEIS_PATH, GW_NIVEIS_TMP, buf, sizeof(buf), n))
         return false; // ausente na 1ª init — ok, tabela vazia
     return gateway.levels.deserialize(buf, n);
 }
@@ -2356,7 +2453,7 @@ bool IrrigationModule::saveLevels()
 {
     uint8_t buf[6 + LevelControlTable::MAX * sizeof(LevelRule) + 4];
     size_t n = gateway.levels.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_NIVEIS_TMP, GW_NIVEIS_PATH, buf, n);
+    return flashWriter.save(GW_NIVEIS_PATH, GW_NIVEIS_TMP, buf, n);
 }
 
 // Persistência de clima (config + regras). Espelha loadLevels/saveLevels.
@@ -2366,12 +2463,12 @@ bool IrrigationModule::loadWeather()
     size_t n = 0;
     {
         uint8_t buf[WeatherConfig::SERIALIZED];
-        if (stagedRead(GW_WEATHERCFG_PATH, buf, sizeof(buf), n))
+        if (stagedRead(GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, buf, sizeof(buf), n))
             ok &= gateway.weatherConfig.deserialize(buf, n);
     }
     {
         uint8_t buf[4 + 2 + WeatherRuleTable::MAX * sizeof(WeatherRule) + 4];
-        if (stagedRead(GW_WEATHERRULES_PATH, buf, sizeof(buf), n))
+        if (stagedRead(GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, buf, sizeof(buf), n))
             ok &= gateway.weatherRules.deserialize(buf, n);
     }
     return ok;
@@ -2381,14 +2478,14 @@ bool IrrigationModule::saveWeatherConfig()
 {
     uint8_t buf[WeatherConfig::SERIALIZED];
     size_t n = gateway.weatherConfig.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_WEATHERCFG_TMP, GW_WEATHERCFG_PATH, buf, n);
+    return flashWriter.save(GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, buf, n);
 }
 
 bool IrrigationModule::saveWeatherRules()
 {
     uint8_t buf[4 + 2 + WeatherRuleTable::MAX * sizeof(WeatherRule) + 4];
     size_t n = gateway.weatherRules.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_WEATHERRULES_TMP, GW_WEATHERRULES_PATH, buf, n);
+    return flashWriter.save(GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, buf, n);
 }
 
 // Gate de supressão climática: retorna veredito para a zona (OR zona-direta + grupo-dono).
@@ -2469,6 +2566,15 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
                     break;
                 }
             in.fresh = ((uint32_t)(nowMs - t->atMs) <= (uint32_t)r->staleTimeoutS * 1000u);
+        } else if (r->sensorNode == nodeDB->getNodeNum()) {
+            IrrigationProto::SensorReading own[IrrigationSettings::MAX_SENSORS];
+            size_t nOwn = sampler.readings(own);
+            for (size_t k = 0; k < nOwn; k++)
+                if (own[k].id == r->sensorIdx) {
+                    in.present = in.fresh = true;
+                    in.active = (own[k].valueCenti != 0);
+                    break;
+                }
         }
         inputs[i] = in;
     }
@@ -2672,24 +2778,29 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
             auditEvent(origin, tipo == 1 ? AuditAction::GPO_ON : AuditAction::ABRIR, index, AuditResult::NACK, node);
             return 0;
         }
+        uint8_t reason = REASON_NONE;
         if (tipo == 1) {
-            gpos.command(index, action, durationS, millis());
-        } else if (action) {
-            valves.open(index, durationS, 0 /*teto compilado; clamp de maxMin já no chamador*/, millis());
+            GpoController::Result r = gpos.command(index, action, remoteGpoDuration(action, durationS), millis());
+            if (r != GpoController::Result::OK)
+                reason = (r == GpoController::Result::BLOCKED) ? REASON_INTERLOCKED : REASON_INVALID_ID;
         } else {
-            valves.close(index);
+            // teto compilado; clamp de maxMin já no chamador
+            ValveController::Result r = action ? valves.open(index, durationS, 0, millis()) : valves.close(index);
+            if (r != ValveController::Result::OK)
+                reason = (r == ValveController::Result::BATTERY_LOW) ? REASON_BATTERY_LOW
+                         : (r == ValveController::Result::BLOCKED)   ? REASON_INTERLOCKED
+                                                                     : REASON_INVALID_ID;
         }
         auditEvent(origin,
                    action ? (tipo == 1 ? AuditAction::GPO_ON : AuditAction::ABRIR)
                           : (tipo == 1 ? AuditAction::GPO_OFF : AuditAction::FECHAR),
-                   index, AuditResult::OK, node);
+                   index, reason == REASON_NONE ? AuditResult::OK : AuditResult::NACK, node);
         uint32_t usedSeq = ++txSeq;
         // Enfileira ACK sintético (drenado no gwTick, após noteSent do motor de grupos).
-        if (pendingLocalAckCount < 8) {
-            pendingLocalAck[pendingLocalAckCount].node = node;
-            pendingLocalAck[pendingLocalAckCount].seq = usedSeq;
-            pendingLocalAckCount++;
-        }
+        if (pendingLocalAckCount < sizeof(pendingLocalAck) / sizeof(pendingLocalAck[0]))
+            pendingLocalAck[pendingLocalAckCount++] = {node, usedSeq, zoneId, reason};
+        else
+            LOG_ERROR("Irrigation GW: local ACK queue full, zone=%u", zoneId);
         LOG_DEBUG("Irrigation GW: drive LOCAL zone=%u idx=%u tipo=%u action=%u dur=%u", zoneId, index, tipo, action,
                   durationS);
         return usedSeq;
@@ -2716,7 +2827,17 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
         return 0;
     }
     txPacket(p);
-    gateway.tracker.track(usedSeq, node, zoneId, action, durationS, attempts, millis());
+    if (action == 0 && attempts < CLOSE_ATTEMPTS)
+        attempts = CLOSE_ATTEMPTS;
+    // track() descarta a pendência anterior desta saída: libera o motor de grupos que a esperava.
+    uint8_t oldZone = 0, oldAction = 0;
+    bool superseded = gateway.tracker.pendingFor(node, index, tipo, oldZone, oldAction);
+    if (!gateway.tracker.track(usedSeq, node, zoneId, action, durationS, attempts, millis(), index, tipo)) {
+        LOG_ERROR("Irrigation GW: command tracker full, zone=%u will not be retried", zoneId);
+        gateway.alerts.push({AlertType::CMD_FAIL, node, zoneId, millis()});
+    }
+    if (superseded && (oldZone != zoneId || oldAction != action))
+        gateway.groupEngine.onCmdFailed(node, oldZone, oldAction);
     LOG_DEBUG("Irrigation GW: sent cmd zone=%u node=0x%08x action=%u dur=%u", zoneId, node, action, durationS);
     return usedSeq;
 }
@@ -2843,9 +2964,7 @@ bool IrrigationModule::gwWeatherRefresh()
 #if defined(ARCH_ESP32)
     if (!WiFi.isConnected())
         return false;
-    uint32_t nowLocal = 0;
-    computeLocalSecs(nowLocal);
-    return weatherClient.pollNow(gateway.weatherConfig, nowLocal, gateway.weatherCache);
+    return weatherClient.startPoll(gateway.weatherConfig);
 #else
     return false;
 #endif
@@ -2954,7 +3073,10 @@ bool IrrigationModule::gwApplySensorName(uint32_t node, uint8_t sensorIdx, const
 }
 void IrrigationModule::gwOpenMaintWindow(uint32_t node, uint16_t minutes)
 {
-    gwSendMaintWindow(node, minutes);
+    if (isLocalTarget(node, nodeDB->getNodeNum()))
+        setTamperMaintWindow(minutes);
+    else
+        gwSendMaintWindow(node, minutes);
 }
 
 bool IrrigationModule::gwHasRtc() const
@@ -3347,6 +3469,7 @@ bool IrrigationModule::portalOtaArm(const IrrigationWeb::OtaArmReq &r)
 
     // Defense-in-depth: força-fecha tudo antes de perder o app.
     valves.forceCloseAll();
+    driver.flush();
     gpos.allOff();
 
     if (!MeshtasticOTA::trySwitchToOTA()) {
@@ -3355,6 +3478,7 @@ bool IrrigationModule::portalOtaArm(const IrrigationWeb::OtaArmReq &r)
     }
     MeshtasticOTA::saveConfig(&config.network, meshtastic_OTAMode_OTA_BLE, (uint8_t *)r.hash);
     auditEvent(AuditOrigin::PAINEL, AuditAction::OTA_ARM, 0, AuditResult::OK);
+    persistAll(nullptr); // o próximo boot já é o loader
     LOG_INFO("Irrigation: OTA armado (BLE), reboot no loader em 2 s");
     rebootAtMsec = millis() + 2000;
     return true;
@@ -3580,28 +3704,49 @@ bool IrrigationModule::routeZoneToGroup(uint8_t zoneId, bool open, uint16_t dura
     return true;
 }
 
+uint32_t IrrigationModule::gwSensorStaleMs(uint32_t node) const
+{
+    const StationEntry *st = gateway.stations.byNode(node);
+    uint16_t silencioMin = st ? st->silencioAlertaMin : StationEntry{}.silencioAlertaMin;
+    IrrigationSettings cfg; // sem config adotada: valores de fábrica
+    if (st && st->desiredEpoch != 0)
+        migrateIrrigationSettings(st->blob, sizeof(st->blob), cfg);
+    uint32_t hbMin = cfg.hbMinutes;
+    // Canal congestionado: a estação espaça os heartbeats pelo mesmo fator.
+    if (cfg.hbBackoffEnabled() && airTime)
+        hbMin *= IrrigationAirtime::hbBackoffFactor(airTime->channelUtilizationPercent());
+    return sensorStaleAfterMs(silencioMin, (uint16_t)(hbMin > 0x5555 ? 0x5555 : hbMin));
+}
+
 // Decisão §2: loop principal do gateway — scheduler, espelho, retries, silêncio.
 void IrrigationModule::gwTick()
 {
     // Drena ACKs sintéticos do drive local: confirma DEPOIS que o loop de emissão
     // do motor de grupos registrou noteSent (evita reentrância).
     for (uint8_t i = 0; i < pendingLocalAckCount; i++)
-        confirmCommand(pendingLocalAck[i].node, pendingLocalAck[i].seq, 0 /*reason*/, true /*ok*/);
+        confirmLocalCommand(pendingLocalAck[i]);
     pendingLocalAckCount = 0;
 
     // --- Fase 6b: motor de intertravamentos — avaliação 1×/tick, antes do scheduler ---
     {
         // Monta snapshot de sensores a partir do cache de telemetria das estações.
-        SensorSnapshot snaps[StationTelemetryCache::MAX * IrrigationProto::HB_MAX_SENSORS];
+        SensorSnapshot snaps[StationTelemetryCache::MAX * IrrigationProto::HB_MAX_SENSORS + IrrigationSettings::MAX_SENSORS];
         size_t ns = 0;
         for (size_t i = 0; i < StationTelemetryCache::MAX; i++) {
             const StationTelemetry *t = gateway.telemetry.entryAt(i);
             if (!t || !t->node)
                 continue;
+            const bool stale = t->sensorCount > 0 && Throttle::hasElapsed(t->atMs, gwSensorStaleMs(t->node));
             for (uint8_t k = 0; k < t->sensorCount && k < IrrigationProto::HB_MAX_SENSORS; k++)
-                snaps[ns++] = SensorSnapshot{t->node, t->sensors[k].id, true,
-                                             t->sensors[k].valueCenti != 0, (int32_t)t->sensors[k].valueCenti};
+                snaps[ns++] = SensorSnapshot{
+                    t->node, t->sensors[k].id, true, t->sensors[k].valueCenti != 0, (int32_t)t->sensors[k].valueCenti, stale};
         }
+        // Sensores ligados ao próprio gateway: lidos aqui, sem heartbeat.
+        IrrigationProto::SensorReading own[IrrigationSettings::MAX_SENSORS];
+        size_t nOwn = sampler.readings(own);
+        for (size_t k = 0; k < nOwn; k++)
+            snaps[ns++] =
+                SensorSnapshot{nodeDB->getNodeNum(), own[k].id, true, own[k].valueCenti != 0, (int32_t)own[k].valueCenti, false};
         // Avalia regras; cap == 0 = sem limite de simultaneidade.
         uint8_t cap = gateway.interlockEngine.evaluate(gateway.interlocks, snaps, ns);
         gateway.openGate.setCap(cap);
@@ -3626,7 +3771,7 @@ void IrrigationModule::gwTick()
                         gateway.groupEngine.setDesired(hg->id, z->id, false, 0);
                     } else {
                         // Borda de subida: envia FECHAR direto (zona não agrupada).
-                        gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1);
+                        gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, INTERLOCK_CLOSE_ATTEMPTS);
                     }
                     auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::FECHAR, z->id, AuditResult::OK, z->node);
                     interlockClosedMask[byteIdx] |= bitMask;
@@ -3706,6 +3851,11 @@ void IrrigationModule::gwTick()
         }
     }
 
+    while (uint8_t skippedId = gateway.scheduler.takeSkipped()) {
+        LOG_WARN("Irrigation GW: program %u skipped, waited too long in queue", skippedId);
+        auditEvent(AuditOrigin::CRONOGRAMA, AuditAction::CMD_REJEITADO, skippedId, AuditResult::NACK);
+    }
+
     // --- Supressão meteorológica: tick do client (2×/dia + seed pós-boot) ---
     {
 #if defined(ARCH_ESP32)
@@ -3766,35 +3916,6 @@ void IrrigationModule::gwTick()
         }
     }
 
-    // --- Fonte de acionamento local do gateway (política na fonte) ---
-    // (Re)configura só quando o epoch muda: configure() reseta o debounce.
-    bool reconfigInputs = (settings.configEpoch != _inputPolicyEpoch);
-    if (reconfigInputs)
-        _inputPolicyEpoch = settings.configEpoch;
-    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
-        if (settings.pinsDigitalIn[i] < 0 || settings.digitalInMode[i] == InputMode::OFF)
-            continue;
-#ifndef ARCH_PORTDUINO
-        bool rawHigh = (digitalRead(settings.pinsDigitalIn[i]) == HIGH);
-#else
-        bool rawHigh = false; // nativo: sem GPIO real
-#endif
-        bool activeLow = (settings.digitalInActiveLow >> i) & 1;
-        if (reconfigInputs)
-            _inputPolicy[i].configure(settings.digitalInMode[i], activeLow);
-        InputActuationPolicy::Intent in = _inputPolicy[i].update(rawHigh, millis());
-        if (in == InputActuationPolicy::Intent::NONE)
-            continue;
-        uint8_t action = (in == InputActuationPolicy::Intent::OPEN)    ? RT_ACTION_OPEN
-                         : (in == InputActuationPolicy::Intent::CLOSE) ? RT_ACTION_CLOSE
-                                                                       : RT_ACTION_TOGGLE;
-        _inputLastAction[i] = action;
-        beginCmdFeedback(LedPatternController::Mode::CMD_INFLIGHT);
-        gwFireRemote(nodeDB->getNodeNum(), i, action);
-        // Acionamento local do gateway resolve de imediato: sinaliza confirmação.
-        beginCmdFeedback(LedPatternController::Mode::CMD_OK);
-    }
-
     // --- Retries (tracker) ---
     for (;;) {
         CommandTracker::Retry r = gateway.tracker.poll(millis());
@@ -3802,20 +3923,17 @@ void IrrigationModule::gwTick()
             break;
         if (r.what == CommandTracker::Retry::What::RESEND) {
             LOG_DEBUG("Irrigation GW: RESEND node=0x%08x zone=%u attempts_left=%u", r.node, r.zoneId, r.attemptsLeft);
-            const Zone *z = gateway.zones.byId(r.zoneId);
-            uint8_t idx = z ? z->index : 0;
-            uint8_t tp = z ? z->tipo : 0;
             meshtastic_MeshPacket *p = allocDataPacket();
             p->to = r.node;
-            if (tp == 1) {
+            if (r.tipo == 1) {
                 CmdGpo cmd = {};
-                cmd.gpoId = idx;
+                cmd.gpoId = r.index;
                 cmd.action = r.action;
                 cmd.durationS = r.durationS;
                 p->decoded.payload.size = (uint16_t)encodeCmdGpo(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, cmd);
             } else {
                 CmdValvula cmd = {};
-                cmd.valveId = idx;
+                cmd.valveId = r.index;
                 cmd.action = r.action;
                 cmd.durationS = r.durationS;
                 p->decoded.payload.size = (uint16_t)encodeCmdValvula(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, cmd);
@@ -3837,6 +3955,7 @@ void IrrigationModule::gwTick()
             gateway.alerts.push(a);
             // Fase 7a: notifica o motor de grupos p/ tratar falha de comando da zona.
             gateway.groupEngine.onCmdFailed(r.node, r.zoneId, r.action);
+            resolveZoneFeedback(r.zoneId, false);
         }
     }
 
@@ -3869,6 +3988,7 @@ void IrrigationModule::gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSe
 {
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
         // default: sem fallback / "nenhum"
+        setBtnFallbackMinutes(cfg, i, 0);
         cfg.btnFallbackNode[i] = 0;
         cfg.btnFallbackOutId[i] = 0;
         cfg.btnFallbackKind = (uint8_t)((cfg.btnFallbackKind & ~(0x3u << (2 * i))) | (0x3u << (2 * i)));
@@ -3890,6 +4010,8 @@ void IrrigationModule::gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSe
             continue; // grupo/zona inválida → mantém "nenhum"
         cfg.btnFallbackNode[i] = r.node;
         cfg.btnFallbackOutId[i] = r.outputId;
+        uint16_t minutes = z->padraoMin > 0 ? z->padraoMin : FALLBACK_DEFAULT_MIN;
+        setBtnFallbackMinutes(cfg, i, (z->maxMin > 0 && minutes > z->maxMin) ? z->maxMin : minutes);
         cfg.btnFallbackKind = (uint8_t)((cfg.btnFallbackKind & ~(0x3u << (2 * i))) | ((r.kind & 0x3u) << (2 * i)));
     }
     cfg.remoteFallbackMs = 0; // usa o default compilado (REMOTE_FALLBACK_DEFAULT_MS)
@@ -3993,13 +4115,13 @@ void IrrigationModule::handleRemoteCmd(const meshtastic_MeshPacket &mp, const He
         LOG_WARN("Irrigation GW: replayed remote-cmd seq %u from 0x%08x", h.seq, mp.from);
         return;
     }
-    if (!rateLimiter.allow(millis())) {
-        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
-        return;
-    }
     RemoteCmd cmd;
     if (!decodeRemoteCmd(mp.decoded.payload.bytes, mp.decoded.payload.size, cmd)) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_BAD_PAYLOAD);
+        return;
+    }
+    if (!rateLimiter.allowCommand(cmd.action, millis())) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_RATE_LIMIT);
         return;
     }
     IrrigationWeb::NetCommand nc = {};
@@ -4010,9 +4132,23 @@ void IrrigationModule::handleRemoteCmd(const meshtastic_MeshPacket &mp, const He
     sendAck(mp.from, h.seq, ok ? ACK_OK : ACK_NACK, ok ? REASON_NONE : REASON_INVALID_ID);
 }
 
+void IrrigationModule::confirmLocalCommand(const LocalAck &a)
+{
+    const bool ok = (a.reason == REASON_NONE);
+    if (!ok)
+        gateway.alerts.push({AlertType::CMD_FAIL, a.node, a.reason, millis()});
+    confirmCommand(a.node, a.seq, a.reason, ok); // sem pendência no tracker: só o motor de grupos reage
+    resolveZoneFeedback(a.zoneId, ok);
+}
+
 // Decisão §3: MSG_ACK recebido pelo gateway.
 void IrrigationModule::confirmCommand(uint32_t node, uint32_t seq, uint8_t reason, bool ok)
 {
+    uint8_t ackZoneId = 0, ackAction_ = 0;
+    // Peek zoneId ANTES de onAck remover o slot.
+    bool hadPending = gateway.tracker.peekZone(node, seq, ackZoneId, ackAction_);
+    if (hadPending)
+        resolveZoneFeedback(ackZoneId, ok);
     if (!ok) {
         // Task 6, decisão §6: NACK é resposta definitiva — remove pendência e alerta.
         // onAck remove a pendência independente do status.
@@ -4031,10 +4167,6 @@ void IrrigationModule::confirmCommand(uint32_t node, uint32_t seq, uint8_t reaso
         // Fase 7a: NACK é FALHA — o motor de grupos NÃO deve avançar como se tivesse ligado.
         gateway.groupEngine.onNack(node, seq);
     } else {
-        // Peek zoneId ANTES de onAck remover o slot (para gwPushRemoteLed abaixo).
-        uint8_t ackZoneId = 0, ackAction_ = 0; // ackAction_ não usado; peek precisa do out-param
-        bool hadPending = gateway.tracker.peekZone(node, seq, ackZoneId, ackAction_);
-        (void)ackAction_;
         gateway.tracker.onAck(node, seq);
         // Fase 7a: só o ACK OK avança o handshake do motor de grupos.
         gateway.groupEngine.onAck(node, seq);
@@ -4095,6 +4227,10 @@ void IrrigationModule::handleGwHeartbeat(const meshtastic_MeshPacket &mp, const 
     tel.vpanelCentiV = hb.vpanelCentiV;
     tel.snrQuarterDb = hb.snrQuarterDb;
     tel.rssiDbm = hb.rssi;
+    if (hb.rssi == 0) { // estação ainda não mediu o enlace: usa o que o gateway ouviu
+        tel.snrQuarterDb = (int8_t)(mp.rx_snr * 4);
+        tel.rssiDbm = (int16_t)mp.rx_rssi;
+    }
     tel.rebootCount = hb.rebootCount;
     tel.flags = hb.flags;
     tel.configEpoch = hb.configEpoch;
@@ -4277,7 +4413,7 @@ bool IrrigationModule::loadRemoteButtons()
 {
     size_t n = 0;
     uint8_t buf[6 + RemoteButtonTable::MAX * 27];
-    if (!stagedRead(GW_REMOTE_PATH, buf, sizeof(buf), n))
+    if (!stagedRead(GW_REMOTE_PATH, GW_REMOTE_TMP, buf, sizeof(buf), n))
         return false; // arquivo ausente na primeira inicialização — ok, tabela vazia
     return gateway.remoteButtons.deserialize(buf, n);
 }
@@ -4286,7 +4422,7 @@ bool IrrigationModule::saveRemoteButtons()
 {
     uint8_t buf[6 + RemoteButtonTable::MAX * 27];
     size_t n = gateway.remoteButtons.serialize(buf, sizeof(buf));
-    return stagedWrite(GW_REMOTE_TMP, GW_REMOTE_PATH, buf, n);
+    return flashWriter.save(GW_REMOTE_PATH, GW_REMOTE_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -4358,10 +4494,10 @@ void IrrigationModule::handleRemoteTrigger(const meshtastic_MeshPacket &mp, cons
     }
     if (!senderAuthorized(mp.from, h.flags))
         return;
-    if (!rateLimiter.allow(millis()))
-        return;
     IrrigationProto::RemoteTrigger rt;
     if (!decodeRemoteTrigger(mp.decoded.payload.bytes, mp.decoded.payload.size, rt))
+        return;
+    if (!rateLimiter.allowCommand(gwRemoteWouldOpen(mp.from, rt.inputIdx, rt.action), millis()))
         return;
     gwFireRemote(mp.from, rt.inputIdx, rt.action);
 }
@@ -4370,38 +4506,45 @@ void IrrigationModule::handleRemoteTrigger(const meshtastic_MeshPacket &mp, cons
 // Modo Remoto (Task 6 Step 5): resolve associações e toggla saída.
 // ---------------------------------------------------------------------------
 
-void IrrigationModule::gwRunCommandOpen(uint8_t zoneId)
+bool IrrigationModule::gwRunCommandOpen(uint8_t zoneId)
 {
     const Zone *z = gateway.zones.byId(zoneId);
-    if (!z)
-        return;
-    if (safeMode)
-        return;
-    if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada)
-        return;
+    if (!z || safeMode || gateway.interlockEngine.zoneVerdict(z->id).bloqueada)
+        return false;
     uint16_t dur = z->padraoMin > 0 ? (uint16_t)(z->padraoMin * 60) : DEFAULT_MANUAL_OPEN_S;
     if (z->maxMin > 0 && dur > (uint16_t)(z->maxMin * 60))
         dur = (uint16_t)(z->maxMin * 60);
     if (routeZoneToGroup(z->id, true, dur))
-        return;
+        return true;
     const StationEntry *st = gateway.stations.byNode(z->node);
     uint8_t attempts = (st && st->retries > 0) ? st->retries : 3;
-    gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts, AuditOrigin::MODO_REMOTO);
+    return gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts, AuditOrigin::MODO_REMOTO) != 0;
 }
 
-void IrrigationModule::gwRunCommandClose(uint8_t zoneId)
+bool IrrigationModule::gwRunCommandClose(uint8_t zoneId)
 {
     const Zone *z = gateway.zones.byId(zoneId);
     if (!z)
-        return;
+        return false;
     if (routeZoneToGroup(z->id, false, 0))
-        return;
+        return true;
     gateway.openGate.release(z->id);
-    gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1, AuditOrigin::MODO_REMOTO);
+    return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1, AuditOrigin::MODO_REMOTO) != 0;
 }
 
-void IrrigationModule::gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t action)
+uint8_t IrrigationModule::gwRemoteWouldOpen(uint32_t node, uint8_t inputIdx, uint8_t action) const
 {
+    const RemoteAssoc *hits[RemoteButtonTable::MAX];
+    size_t k = gateway.remoteButtons.findByTrigger(node, inputIdx, hits, RemoteButtonTable::MAX);
+    for (size_t i = 0; i < k; i++)
+        if (hits[i]->enabled && resolveRemoteAction(action, gwZoneIsOpen(hits[i]->targetZoneId)) == 1)
+            return 1;
+    return 0;
+}
+
+uint8_t IrrigationModule::gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t action)
+{
+    uint8_t firstZone = 0;
     const RemoteAssoc *hits[RemoteButtonTable::MAX];
     size_t k = gateway.remoteButtons.findByTrigger(node, inputIdx, hits, RemoteButtonTable::MAX);
     for (size_t i = 0; i < k; i++) {
@@ -4411,12 +4554,12 @@ void IrrigationModule::gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t act
         if (!gateway.zones.byId(a->targetZoneId))
             continue;
         uint8_t act = resolveRemoteAction(action, gwZoneIsOpen(a->targetZoneId));
-        if (act == 1)
-            gwRunCommandOpen(a->targetZoneId);
-        else
-            gwRunCommandClose(a->targetZoneId);
+        bool sent = (act == 1) ? gwRunCommandOpen(a->targetZoneId) : gwRunCommandClose(a->targetZoneId);
+        if (sent && firstZone == 0)
+            firstZone = a->targetZoneId;
         gwPushRemoteLed();
     }
+    return firstZone;
 }
 
 // ---------------------------------------------------------------------------

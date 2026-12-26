@@ -7,7 +7,7 @@
 //   <base>/<id>.seq     packed anti-replay counters
 //   <base>/active       active client id
 // Writes use staging + rename (atomic, §11.2). Without FSCom every method is a no-op
-// returning false/0 — native builds compile it away exactly like LittleFsByteStore.
+// returning false/0 - native builds compile it away exactly like LittleFsSegmentStore.
 class LittleFsProfileStore : public IProfileStore {
   public:
     explicit LittleFsProfileStore(const char *base = "/clientes") : base_(base) {}

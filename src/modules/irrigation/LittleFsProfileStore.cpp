@@ -1,40 +1,26 @@
 #include "modules/irrigation/LittleFsProfileStore.h"
 #include "FSCommon.h"
+#include "SPILock.h"
+#include "concurrency/LockGuard.h"
+#include "modules/irrigation/StagedFile.h"
 #include <stdio.h>
 #include <string.h>
 
 #ifdef FSCom
 
-// Staged write: tmp → rename. Returns true on success.
 static bool fsWrite(const char *path, const void *buf, size_t n)
 {
-    char tmp[80];
+    char tmp[84];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    auto f = FSCom.open(tmp, FILE_O_WRITE);
-    if (!f)
-        return false;
-    size_t w = f.write((const uint8_t *)buf, n);
-    f.close();
-    if (w != n) {
-        FSCom.remove(tmp);
-        return false;
-    }
-    FSCom.remove(path);
-    if (!renameFile(tmp, path)) {
-        FSCom.remove(tmp);
-        return false;
-    }
-    return true;
+    return stagedFileSave(path, tmp, buf, n);
 }
 
 static bool fsRead(const char *path, void *buf, size_t cap, size_t &outN)
 {
-    auto f = FSCom.open(path, FILE_O_READ);
-    if (!f)
-        return false;
-    outN = f.read((uint8_t *)buf, cap);
-    f.close();
-    return true;
+    char tmp[84];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    outN = stagedFileLoad(path, tmp, buf, cap);
+    return outN > 0;
 }
 
 static void joinPath(char *dst, size_t cap, const char *base, const char *id, const char *ext)
@@ -47,6 +33,7 @@ static void joinPath(char *dst, size_t cap, const char *base, const char *id, co
 void LittleFsProfileStore::ensureDir()
 {
 #ifdef FSCom
+    concurrency::LockGuard g(spiLock);
     FSCom.mkdir(base_);
 #endif
 }
@@ -116,9 +103,11 @@ bool LittleFsProfileStore::removeProfile(const char *id)
 #ifdef FSCom
     char path[80];
     joinPath(path, sizeof path, base_, id, ".json");
+    spiLock->lock();
     FSCom.remove(path);
     joinPath(path, sizeof path, base_, id, ".seq");
     FSCom.remove(path);
+    spiLock->unlock();
     indexRemove(id);
     return true;
 #else
@@ -190,6 +179,7 @@ bool LittleFsProfileStore::appendLog(const char *line)
 #ifdef FSCom
     char path[80];
     snprintf(path, sizeof path, "%s/servico.jsonl", base_);
+    concurrency::LockGuard g(spiLock);
     auto f = FSCom.open(path, "a"); // append (rotação = follow-on; o reader só lê o tail)
     if (!f)
         return false;
@@ -208,17 +198,21 @@ void LittleFsProfileStore::LogReader::forEachLine(size_t maxLines, void *ctx, vo
 #ifdef FSCom
     char path[80];
     snprintf(path, sizeof path, "%s/servico.jsonl", s->base_);
-    auto f = FSCom.open(path, FILE_O_READ);
-    if (!f)
-        return;
     const size_t CAP = 8192;
-    size_t sz = f.size();
-    size_t off = (sz > CAP) ? sz - CAP : 0; // lê só o tail
-    if (off)
-        f.seek(off);
     static char buf[CAP + 1];
-    size_t n = f.read((uint8_t *)buf, CAP);
-    f.close();
+    size_t off, n;
+    {
+        concurrency::LockGuard g(spiLock);
+        auto f = FSCom.open(path, FILE_O_READ);
+        if (!f)
+            return;
+        size_t sz = f.size();
+        off = (sz > CAP) ? sz - CAP : 0; // lê só o tail
+        if (off)
+            f.seek(off);
+        n = f.read((uint8_t *)buf, CAP);
+        f.close();
+    }
     buf[n] = 0;
     char *p = buf;
     if (off) { // descarta 1ª linha parcial

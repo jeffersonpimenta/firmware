@@ -75,7 +75,8 @@ static void test_firesOncePerMinute_notOnWrongDay()
     TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 86400 + 480 * 60).type);
 }
 
-static void test_secondProgramIgnoredWhileRunning()
+// A program due while another runs used to be dropped without notice: the crop was simply not watered.
+static void test_overlapping_program_waits_its_turn()
 {
     ProgramScheduler s;
     s.upsert(mkProg(1, 480, 1));
@@ -83,8 +84,86 @@ static void test_secondProgramIgnoredWhileRunning()
     p2.steps[0].zoneId = 99;
     s.upsert(p2);
     TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 480 * 60).type);
-    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 481 * 60).type); // p2 ignorado
-    TEST_ASSERT_TRUE(s.running());
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 481 * 60).type);
+    TEST_ASSERT_EQUAL(T::CLOSE, s.tick(MONDAY + 482 * 60).type);
+    SchedAction o = s.tick(MONDAY + 482 * 60);
+    TEST_ASSERT_EQUAL(T::OPEN, o.type);
+    TEST_ASSERT_EQUAL_UINT8(99, o.zoneId);
+}
+
+static void test_programs_with_same_start_both_run()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    s.upsert(mkProg(2, 480, 1));
+    s.tick(MONDAY + 480 * 60);
+    TEST_ASSERT_EQUAL_UINT8(1, s.runningProgramId());
+    s.tick(MONDAY + 482 * 60);
+    s.tick(MONDAY + 482 * 60);
+    TEST_ASSERT_EQUAL_UINT8(2, s.runningProgramId());
+}
+
+static void test_start_minute_missed_by_a_stalled_loop_still_runs()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    s.tick(MONDAY + 479 * 60);
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 482 * 60).type);
+}
+
+static void test_reboot_across_start_minute_still_runs()
+{
+    ProgramScheduler s; // fresh object = after reboot
+    s.upsert(mkProg(1, 480, 1));
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 481 * 60).type);
+}
+
+// Setting the clock is not the passage of time.
+static void test_clock_jump_does_not_replay_programs()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    s.tick(MONDAY + 300 * 60);
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 490 * 60).type);
+}
+
+static void test_small_backward_clock_correction_does_not_refire()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 480 * 60 + 5).type);
+    s.abort();
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 479 * 60 + 58).type);
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 480 * 60 + 1).type);
+}
+
+static void test_program_that_waited_too_long_is_reported_as_skipped()
+{
+    ProgramScheduler s;
+    Program longP = mkProg(1, 480, 1);
+    longP.steps[0].durationMin = ProgramScheduler::MAX_WAIT_MIN + 10;
+    s.upsert(longP);
+    s.upsert(mkProg(2, 481, 1));
+    s.tick(MONDAY + 480 * 60);
+    s.tick(MONDAY + 481 * 60);
+    uint32_t end = MONDAY + (480 + ProgramScheduler::MAX_WAIT_MIN + 10) * 60;
+    TEST_ASSERT_EQUAL_UINT8(0, s.takeSkipped());
+    TEST_ASSERT_EQUAL(T::CLOSE, s.tick(end).type);
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(end).type);
+    TEST_ASSERT_EQUAL_UINT8(2, s.takeSkipped());
+    TEST_ASSERT_EQUAL_UINT8(0, s.takeSkipped());
+}
+
+static void test_removed_program_leaves_the_queue()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    s.upsert(mkProg(2, 481, 1));
+    s.tick(MONDAY + 480 * 60);
+    s.tick(MONDAY + 481 * 60);
+    s.removeById(2);
+    s.tick(MONDAY + 482 * 60);
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 482 * 60).type);
 }
 
 static void test_disabledAndZeroTimeIgnored()
@@ -128,7 +207,14 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_firesOnDayAndMinute_runsSequence);
     RUN_TEST(test_firesOncePerMinute_notOnWrongDay);
-    RUN_TEST(test_secondProgramIgnoredWhileRunning);
+    RUN_TEST(test_overlapping_program_waits_its_turn);
+    RUN_TEST(test_programs_with_same_start_both_run);
+    RUN_TEST(test_start_minute_missed_by_a_stalled_loop_still_runs);
+    RUN_TEST(test_reboot_across_start_minute_still_runs);
+    RUN_TEST(test_clock_jump_does_not_replay_programs);
+    RUN_TEST(test_small_backward_clock_correction_does_not_refire);
+    RUN_TEST(test_program_that_waited_too_long_is_reported_as_skipped);
+    RUN_TEST(test_removed_program_leaves_the_queue);
     RUN_TEST(test_disabledAndZeroTimeIgnored);
     RUN_TEST(test_abortStopsRun);
     RUN_TEST(test_serializeRoundTrip);

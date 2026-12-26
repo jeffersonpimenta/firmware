@@ -180,7 +180,7 @@ static void test_buildStationConfig_emits_digitalInMode()
     IrrigationSettings s;
     s.digitalInMode[0] = InputMode::FOLLOW;
     s.digitalInMode[1] = InputMode::EDGE_TOGGLE;
-    s.digitalInMode[2] = InputMode::DISABLED;
+    s.digitalInMode[2] = InputMode::OFF;
     s.digitalInMode[3] = InputMode::EDGE_CLOSE;
     char buf[3072];
     size_t n = buildStationConfig(s, buf, sizeof buf);
@@ -225,9 +225,9 @@ static void test_parseStationConfig_digitalInMode_clampsInvalid()
     ParseResult r = parseStationConfig(js, strlen(js), b);
     TEST_ASSERT_TRUE(r.ok);
     TEST_ASSERT_EQUAL_INT((int)InputMode::FOLLOW,    (int)b.digitalInMode[0]);
-    TEST_ASSERT_EQUAL_INT((int)InputMode::DISABLED,  (int)b.digitalInMode[1]); // clamped
+    TEST_ASSERT_EQUAL_INT((int)InputMode::OFF, (int)b.digitalInMode[1]); // clamped
     TEST_ASSERT_EQUAL_INT((int)InputMode::EDGE_TOGGLE, (int)b.digitalInMode[2]);
-    TEST_ASSERT_EQUAL_INT((int)InputMode::DISABLED,  (int)b.digitalInMode[3]);
+    TEST_ASSERT_EQUAL_INT((int)InputMode::OFF, (int)b.digitalInMode[3]);
 }
 
 // ── Backup round-trip do próprio settings ────────────────────────────────────

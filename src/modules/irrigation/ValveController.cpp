@@ -8,6 +8,8 @@ ValveController::Result ValveController::open(uint8_t id, uint32_t durationS, ui
         return Result::ZERO_DURATION;
     if (batteryLockout)
         return Result::BATTERY_LOW;
+    if (blocked >> id & 1)
+        return Result::BLOCKED;
 
     uint32_t effectiveS = durationS;
     if (configMaxS != 0 && configMaxS < effectiveS)
@@ -27,17 +29,16 @@ ValveController::Result ValveController::close(uint8_t id)
 {
     if (id >= numValves)
         return Result::INVALID_ID;
-    if (slots[id].open) {
-        driver.pulse(id, false);
-        slots[id].open = false;
-    }
+    driver.pulse(id, false);
+    slots[id].open = false;
     return Result::OK;
 }
 
 void ValveController::closeAll()
 {
     for (uint8_t i = 0; i < numValves; i++)
-        close(i);
+        if (slots[i].open)
+            close(i);
 }
 
 void ValveController::forceCloseAll()

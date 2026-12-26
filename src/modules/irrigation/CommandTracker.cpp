@@ -1,11 +1,15 @@
 #include "CommandTracker.h"
 
-bool CommandTracker::track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t action, uint16_t durationS,
-                           uint8_t attempts, uint32_t nowMs)
+bool CommandTracker::track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t action, uint16_t durationS, uint8_t attempts,
+                           uint32_t nowMs, uint8_t index, uint8_t tipo)
 {
     // Clamp attempts: 0 could create a phantom FAILED timeout on the first poll
     if (attempts == 0)
         attempts = 1;
+
+    for (auto &slot : slots)
+        if (slot.inUse && slot.node == node && slot.index == index && slot.tipo == tipo)
+            slot.inUse = false;
 
     // Procura slot vazio
     for (auto &slot : slots) {
@@ -18,10 +22,24 @@ bool CommandTracker::track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t 
             slot.durationS = durationS;
             slot.attemptsLeft = attempts;
             slot.sentAtMs = nowMs;
+            slot.index = index;
+            slot.tipo = tipo;
             return true;
         }
     }
     return false; // fila cheia
+}
+
+bool CommandTracker::pendingFor(uint32_t node, uint8_t index, uint8_t tipo, uint8_t &zoneIdOut, uint8_t &actionOut) const
+{
+    for (const auto &slot : slots) {
+        if (slot.inUse && slot.node == node && slot.index == index && slot.tipo == tipo) {
+            zoneIdOut = slot.zoneId;
+            actionOut = slot.action;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CommandTracker::onAck(uint32_t node, uint32_t ackedSeq)
@@ -61,6 +79,8 @@ bool CommandTracker::retrack(uint32_t newSeq, const Retry &r, uint32_t nowMs)
             slot.durationS = r.durationS;
             slot.attemptsLeft = r.attemptsLeft;
             slot.sentAtMs = nowMs;
+            slot.index = r.index;
+            slot.tipo = r.tipo;
             return true;
         }
     }
@@ -85,6 +105,8 @@ CommandTracker::Retry CommandTracker::poll(uint32_t nowMs)
                 result.zoneId = slot.zoneId;
                 result.action = slot.action;
                 result.durationS = slot.durationS;
+                result.index = slot.index;
+                result.tipo = slot.tipo;
                 result.attemptsLeft = slot.attemptsLeft - 1;
                 slot.inUse = false; // remove slot
                 return result;
@@ -95,6 +117,8 @@ CommandTracker::Retry CommandTracker::poll(uint32_t nowMs)
                 result.zoneId = slot.zoneId;
                 result.action = slot.action;
                 result.durationS = slot.durationS;
+                result.index = slot.index;
+                result.tipo = slot.tipo;
                 result.attemptsLeft = slot.attemptsLeft;
                 slot.inUse = false; // remove slot
                 return result;

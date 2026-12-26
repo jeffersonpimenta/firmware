@@ -2,6 +2,8 @@
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
 
 #include "FSCommon.h"
+#include "SPILock.h"
+#include "concurrency/LockGuard.h"
 #include "modules/irrigation/IrrigationEndpointHelpers.h" // sendJson/sendParseErrors/readBody
 #include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/ServicePortalApi.h"
@@ -250,7 +252,9 @@ static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
 #ifdef FSCom
     // Stream do corpo POST → arquivo de staging (não segura o envelope inteiro na pilha); valida antes de aplicar.
     const char *staging = "/clientes/import.tmp";
+    spiLock->lock();
     auto f = FSCom.open(staging, FILE_O_WRITE);
+    spiLock->unlock();
     if (!f) {
         res->setStatusCode(500);
         return;
@@ -261,28 +265,37 @@ static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
         size_t r = req->readBytes(reinterpret_cast<byte *>(chunk), sizeof chunk);
         if (r == 0)
             break;
+        spiLock->lock();
         f.write(chunk, r);
+        spiLock->unlock();
         total += r;
         if (total > 65536) {
+            spiLock->lock();
             f.close();
             FSCom.remove(staging);
+            spiLock->unlock();
             sendJson(res, "{\"errors\":[\"import >64KB\"]}", 413);
             return;
         }
     }
+    spiLock->lock();
     f.close();
+    spiLock->unlock();
     char *buf = (char *)malloc(total + 1);
     if (!buf) {
+        concurrency::LockGuard g(spiLock);
         FSCom.remove(staging);
         res->setStatusCode(500);
         return;
     }
+    spiLock->lock();
     auto rf = FSCom.open(staging, FILE_O_READ);
     size_t got = rf ? rf.read((uint8_t *)buf, total) : 0;
     if (rf)
         rf.close();
     buf[got] = 0;
     FSCom.remove(staging);
+    spiLock->unlock();
     char err[64] = {0};
     bool ok = irrigationModule->svcPortalImport(buf, got, replace, err, sizeof err);
     free(buf);

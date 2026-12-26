@@ -1,4 +1,5 @@
 #include "Arduino.h"
+#include "FSCommon.h"
 #include "TestUtil.h"
 #include "modules/irrigation/IrrigationSettings.h"
 #include <new>
@@ -185,7 +186,7 @@ static void test_digitalInMode_defaults_disabled()
 {
     IrrigationSettings s;
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
-        TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::DISABLED, (uint8_t)s.digitalInMode[i]);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::OFF, (uint8_t)s.digitalInMode[i]);
 }
 
 static void test_digitalInMode_roundtrip_via_migrate()
@@ -201,8 +202,8 @@ static void test_digitalInMode_roundtrip_via_migrate()
     TEST_ASSERT_TRUE(migrateIrrigationSettings(raw, sizeof(raw), out));
     TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::FOLLOW, (uint8_t)out.digitalInMode[1]);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::EDGE_BOTH, (uint8_t)out.digitalInMode[2]);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::DISABLED, (uint8_t)out.digitalInMode[0]);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::DISABLED, (uint8_t)out.digitalInMode[3]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::OFF, (uint8_t)out.digitalInMode[0]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)InputMode::OFF, (uint8_t)out.digitalInMode[3]);
     TEST_ASSERT_EQUAL_UINT8(0b0010, out.digitalInActiveLow);
 }
 
@@ -248,6 +249,54 @@ static void test_digitalInLedSlot_still_works()
     TEST_ASSERT_EQUAL_UINT8(3u, digitalInLedSlot(s, 1));
 }
 
+// Per-input default run time for the peer-to-peer fallback, stored in bytes that were padding (always 0) in v9.
+static void test_fallback_minutes_use_former_padding()
+{
+    IrrigationSettings s;
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
+        TEST_ASSERT_EQUAL_UINT16(20 * 60, btnFallbackDurationS(s, i)); // blob from older firmware
+    setBtnFallbackMinutes(s, 0, 5);
+    setBtnFallbackMinutes(s, 1, 6);
+    setBtnFallbackMinutes(s, 2, 7);
+    setBtnFallbackMinutes(s, 3, 600); // does not fit a byte: clamp, never wrap
+    TEST_ASSERT_EQUAL_UINT16(5 * 60, btnFallbackDurationS(s, 0));
+    TEST_ASSERT_EQUAL_UINT16(6 * 60, btnFallbackDurationS(s, 1));
+    TEST_ASSERT_EQUAL_UINT16(7 * 60, btnFallbackDurationS(s, 2));
+    TEST_ASSERT_EQUAL_UINT16(120 * 60, btnFallbackDurationS(s, 3));
+    TEST_ASSERT_EQUAL_UINT16(10, s.cmdRatePerMin); // neighbours untouched
+    TEST_ASSERT_EQUAL_UINT16(60, s.pulseMs);
+    TEST_ASSERT_EQUAL_INT8(-1, s.pinLed);
+}
+
+// Older firmware removed the live file before renaming the staged one; power loss in between left only .tmp.
+static void test_load_recovers_staged_file_left_by_power_loss()
+{
+    FSCom.mkdir("/prefs"); // NodeDB creates it on a device
+    IrrigationSettings s;
+    s.boundGateway = 0x12345678;
+    TEST_ASSERT_TRUE(saveIrrigationSettings(s));
+    TEST_ASSERT_TRUE(FSCom.rename("/prefs/irrigation.dat", "/prefs/irrigation.tmp"));
+    IrrigationSettings r;
+    TEST_ASSERT_TRUE(loadIrrigationSettings(r));
+    TEST_ASSERT_EQUAL_UINT32(0x12345678, r.boundGateway);
+    TEST_ASSERT_TRUE(FSCom.exists("/prefs/irrigation.dat"));
+    FSCom.remove("/prefs/irrigation.dat");
+}
+
+static void test_save_replaces_existing_file()
+{
+    FSCom.mkdir("/prefs"); // NodeDB creates it on a device
+    IrrigationSettings s;
+    s.boundGateway = 1;
+    TEST_ASSERT_TRUE(saveIrrigationSettings(s));
+    s.boundGateway = 2;
+    TEST_ASSERT_TRUE(saveIrrigationSettings(s));
+    IrrigationSettings r;
+    TEST_ASSERT_TRUE(loadIrrigationSettings(r));
+    TEST_ASSERT_EQUAL_UINT32(2, r.boundGateway);
+    FSCom.remove("/prefs/irrigation.dat");
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -267,6 +316,9 @@ void setup()
     RUN_TEST(test_digitalInIsButton_uses_mode);
     RUN_TEST(test_digitalInMode_offset_and_size);
     RUN_TEST(test_digitalInLedSlot_still_works);
+    RUN_TEST(test_fallback_minutes_use_former_padding);
+    RUN_TEST(test_load_recovers_staged_file_left_by_power_loss);
+    RUN_TEST(test_save_replaces_existing_file);
     exit(UNITY_END());
 }
 

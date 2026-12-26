@@ -23,7 +23,7 @@ static Intent settle(InputActuationPolicy &p, bool rawHigh, uint32_t from, uint3
 static void test_disabled_never_fires()
 {
     InputActuationPolicy p;
-    p.configure(InputMode::DISABLED, false);
+    p.configure(InputMode::OFF, false);
     TEST_ASSERT_EQUAL(Intent::NONE, settle(p, true, 1000));
     TEST_ASSERT_FALSE(p.active());
 }

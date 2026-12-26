@@ -3,6 +3,9 @@
 // Para a board real: trocar `board` no platformio.ini, os defines de HARDWARE abaixo
 // (LoRa/OLED/ADC conforme a board) e o bloco IRRIGATION_* pelos pinos do L298N/relé.
 
+#ifdef IRRIGACAO_MESH_WROOM
+#include "board_mesh_wroom.h"
+#else
 // ================= HARDWARE (Heltec V2, sem GPS) =================
 #define HAS_GPS 0 // sem GPS → GPIO33 e GPIO36 ficam livres para irrigação
 
@@ -47,6 +50,8 @@
 // Opcional — sensor analógico 0 no ADC1 (GPIO36, livre sem GPS). Descomentar p/ ativar:
 // #define IRRIGATION_PIN_SENSOR0    36
 // GPO1 e válvulas 2..7: sem pino seguro livre na Heltec V2 — ativar na board real.
+
+#endif // IRRIGACAO_MESH_WROOM
 
 // ================= CONFIG MESHTASTIC BAKED (WROOM mesh-core) =================
 // Fatos de fabrica aplicados no 1o boot / factory reset. Admin cortado + sem

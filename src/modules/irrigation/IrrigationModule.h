@@ -3,28 +3,37 @@
 #include "concurrency/OSThread.h"
 #include "modules/irrigation/Allowlist.h"
 #include "modules/irrigation/AuditLog.h"
+#include "modules/irrigation/BatteryCutoff.h"
 #include "modules/irrigation/ButtonGesture.h"
 #include "modules/irrigation/FlashAuditRing.h"
+#include "modules/irrigation/FlashWriter.h"
 #include "modules/irrigation/FragmentReassembler.h"
+#include "modules/irrigation/GpoController.h"
 #include "modules/irrigation/IrrigationGateway.h"
 #include "modules/irrigation/IrrigationProtocol.h"
 #include "modules/irrigation/IrrigationSettings.h"
 #include "modules/irrigation/LedPattern.h"
+#include "modules/irrigation/LittleFsProfileStore.h"
+#include "modules/irrigation/LittleFsSegmentStore.h"
 #include "modules/irrigation/Pairing.h"
-#include "modules/irrigation/RateLimiter.h"
-#include "modules/irrigation/SeqTable.h"
 #include "modules/irrigation/PortalSession.h"
-#include "modules/irrigation/GpoController.h"
-#include "modules/irrigation/ValveController.h"
+#include "modules/irrigation/RateLimiter.h"
+#include "modules/irrigation/RemoteFallbackTracker.h"
 #include "modules/irrigation/SensorSampler.h"
-#include "modules/irrigation/SurveyBeacon.h"
-#include "modules/irrigation/SurveyLog.h"
-#include "modules/irrigation/LittleFsByteStore.h"
+#include "modules/irrigation/SeqTable.h"
 #include "modules/irrigation/ServiceController.h"
 #include "modules/irrigation/ServicePortalApi.h" // Fase 8c: tipos/builders do portal SERVICO
-#include "modules/irrigation/LittleFsProfileStore.h"
+#include "modules/irrigation/SurveyBeacon.h"
+#include "modules/irrigation/SurveyLog.h"
+#include "modules/irrigation/TxSequence.h"
+#include "modules/irrigation/ValveController.h"
+#include "modules/irrigation/ValvePulseQueue.h"
 #include "modules/irrigation/WeatherClient.h"
-#include "modules/irrigation/RemoteFallbackTracker.h"
+#include "modules/irrigation/ZoneFeedback.h"
+#if defined(ARCH_ESP32)
+#include <driver/gpio.h>
+#include <esp_timer.h>
+#endif
 
 // Forward-decl da cola web (definida em IrrigationWebApi.h, incluída só no .cpp).
 namespace IrrigationWeb
@@ -64,16 +73,23 @@ class GpioGpoDriver : public IGpoDriver
 };
 
 // Ponte H latching: pulso em A abre, pulso em B fecha.
-class GpioValveDriver : public IValveDriver
+// No ESP32 a duração do pulso é contada por esp_timer: não bloqueia o loop nem depende dele para terminar.
+class GpioValveDriver : public IValveDriver, private IValveCoils
 {
   public:
     void configure(const IrrigationSettings &s);
     void pulse(uint8_t index, bool open) override;
+    void flush(); // espera os pulsos enfileirados terminarem
 
   private:
     int8_t pinsA[IrrigationSettings::MAX_VALVES];
     int8_t pinsB[IrrigationSettings::MAX_VALVES];
-    uint16_t pulseMs = 60;
+    ValvePulseQueue queue{*this};
+#if defined(ARCH_ESP32)
+    esp_timer_handle_t timer = nullptr;
+#endif
+    void drive(uint8_t valve, bool open, bool on) override;
+    void advance();
 };
 
 class IrrigationModule : public SinglePortModule, private concurrency::OSThread
@@ -86,6 +102,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Janela de acesso (spec 2026-08-11): aplica a ação de SHORT press (reabre a
     // janela ou agenda reboot conforme o BLE já ter sido liberado neste boot).
     void applyAccessWindowShort();
+    void pollInputs(); // Called by IrrigationUiThread (25 ms poll)
     // Called by IrrigationUiThread to read current LED state (pure function of time).
     bool ledOnNow() { return led.ledOn(millis()); }
 
@@ -177,7 +194,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwWeatherSetConfig(uint8_t enabled, int32_t latE7, int32_t lonE7);
     uint8_t gwWeatherUpsertRule(const WeatherRule &r); // retorna id atribuído (0=falha/sem espaço)
     bool gwWeatherDeleteRule(uint8_t id);
-    bool gwWeatherRefresh(); // poll imediato; false se sem WiFi ou config desabilitada
+    bool gwWeatherRefresh(); // inicia o poll em segundo plano; false se sem WiFi ou sem memória
     const WeatherConfig    &gwWeatherConfig() const { return gateway.weatherConfig; }
     const WeatherRuleTable &gwWeatherRules()  const { return gateway.weatherRules;  }
     const WeatherCache     &gwWeatherCache()  const { return gateway.weatherCache;  }
@@ -256,10 +273,15 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
 
     // Fase 6b Task 16: log de auditoria persistente em flash no gateway (~5 meses, 256 KB).
     // Somente usado quando role == GATEWAY; inicializado em loadGatewayState().
-    static constexpr size_t AUDIT_FLASH_CAP = 16384; // slots
-    static constexpr size_t AUDIT_FLASH_SIZE = FlashAuditRing::HEADER + AUDIT_FLASH_CAP * FlashAuditRing::REC;
-    LittleFsByteStore auditFlashStore{"/prefs/irrigation_audit.dat", AUDIT_FLASH_SIZE};
-    FlashAuditRing auditFlash{auditFlashStore};
+    LittleFsSegmentStore auditFlashStore{"/prefs/irrig_audit_", FlashAuditRing::MAX_SEGMENTS};
+    FlashAuditRing auditFlash{auditFlashStore, 1024}; // 16 segmentos x 1024 registros
+
+    FlashWriter flashWriter;
+    BatteryCutoff batteryCutoff;
+    bool factoryResetDone = false; // não regravar o mini-log que o reset acabou de apagar
+    int persistAll(void *);
+    CallbackObserver<IrrigationModule, void *> rebootObserver{this, &IrrigationModule::persistAll};
+    CallbackObserver<IrrigationModule, void *> deepSleepObserver{this, &IrrigationModule::persistAll};
 
     void handleCmdValvula(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleCmdGpo(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
@@ -291,6 +313,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void handleGwHeartbeat(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleGwEvento(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleGwSetConfig(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
+    uint32_t gwSensorStaleMs(uint32_t node) const; // validade da leitura de sensor de uma estação
     void gwTick(); // chamado no runOnce do GATEWAY 1×/s
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;
@@ -314,6 +337,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void tickTamper(uint32_t nowMs);
     void resetTamperState();
     void configureSensorPins();
+    void configureInputPins();
+    void stationInputFired(uint8_t i, uint8_t action); // avisa o gateway e arma o fallback P2P
     bool loadAllowlist();
     bool saveAllowlist();
     bool loadGatewayState();
@@ -350,7 +375,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     GpioGpoDriver gpoDriver;
     GpoController gpos;
     SeqTable seqTable;
-    RateLimiter rateLimiter;
+    RateLimiter rateLimiter;       // comandos de saída (cmdRatePerMin)
+    RateLimiter configLimiter{20}; // SET/GET_CONFIG: não competem com comandos
+    RateLimiter probeLimiter{10};  // sondas, pareamento e resync
     FragmentReassembler reasm;
     StationPairing stationPairing;
     GatewayPairing gatewayPairing;
@@ -370,15 +397,19 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
         uint32_t lastMs = 0;
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
-    uint32_t txSeq = 0;
+    TxSequence txSeq;
+    void reserveTxSeq(); // salva o próximo bloco quando o atual está acabando
     // ACK sintético do drive local: confirmado no próximo gwTick para não reentrar no
     // loop de emissão do motor de grupos (noteSent roda depois de gwSendValveCmd).
     struct LocalAck {
         uint32_t node = 0;
         uint32_t seq = 0;
+        uint8_t zoneId = 0;
+        uint8_t reason = 0; // REASON_NONE = acionou
     };
-    LocalAck pendingLocalAck[8];
+    LocalAck pendingLocalAck[ZoneTable::MAX];
     uint8_t pendingLocalAckCount = 0;
+    void confirmLocalCommand(const LocalAck &a);
     uint32_t lastHeartbeatMs = 0;
     uint32_t hbJitterMs = 0;           // offset de jitter atual (reavaliado no epoch)
     uint32_t hbSeedEpoch = 0xFFFFFFFF; // epoch com que hbJitterMs foi semeado
@@ -426,9 +457,11 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool tamperRawLast = false;
     uint32_t tamperRawSinceMs = 0;
     bool tamperInit = false;
-    // Janela de manutenção do tamper (Fase 6b Task 15): suprime EV_TAMPER até este instante.
-    // 0 = janela fechada. Combinado com portal.apShouldBeUp() por OR.
-    uint32_t tamperMaintUntilMs = 0;
+    // Janela de manutenção do tamper (Fase 6b Task 15): suprime EV_TAMPER enquanto durar.
+    // tamperMaintMs == 0 = janela fechada. Combinado com portal.apShouldBeUp() por OR.
+    uint32_t tamperMaintSinceMs = 0;
+    uint32_t tamperMaintMs = 0;
+    void setTamperMaintWindow(uint16_t minutes);
 
     // ── Modo Remoto (Task 6/7) ────────────────────────────────────────────────
     // Política de acionamento por entrada (fonte): aplica polaridade, debounce,
@@ -443,6 +476,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     uint32_t _cmdFeedbackUntilMs = 0;
     LedPatternController::Mode _cmdFeedbackMode = LedPatternController::Mode::CMD_OK;
     void beginCmdFeedback(LedPatternController::Mode m);
+    ZoneFeedback _zoneFeedback; // zona acionada por entrada local do gateway, à espera do ACK
+    void resolveZoneFeedback(uint8_t zoneId, bool ok);
     RemoteFallbackTracker _fallback{REMOTE_FALLBACK_DEFAULT_MS};
     // casamento ACK direto → feedback de comando: seq do comando direto P2P emitido por entrada.
     struct PendingDirect { uint32_t seq = 0; bool armed = false; };
@@ -464,7 +499,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Handlers de botoeira remota.
     void handleRemoteLed(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleRemoteTrigger(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
-    void gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t action);
+    // Retorna a 1ª zona comandada; 0 = nenhuma associação ou tudo bloqueado.
+    uint8_t gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t action);
+    uint8_t gwRemoteWouldOpen(uint32_t node, uint8_t inputIdx, uint8_t action) const; // 0 = só fecha
     void gwPushRemoteLed();
     void applyLocalRemoteLeds(uint8_t states);
     // Apply-helpers chamados pelo CRUD de associações (endpoints Task 8).
@@ -478,8 +515,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwPushStationInputConfig(uint32_t node, const uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN],
                                   uint8_t activeLow);
     // Abertura/fechamento pelo caminho manual (extrai helper para reuso sem duplicar coreografia).
-    void gwRunCommandOpen(uint8_t zoneId);
-    void gwRunCommandClose(uint8_t zoneId);
+    bool gwRunCommandOpen(uint8_t zoneId);
+    bool gwRunCommandClose(uint8_t zoneId);
 };
 
 extern IrrigationModule *irrigationModule;

@@ -63,6 +63,11 @@ bool ProgramScheduler::removeById(uint8_t id)
         if (s.id == id && id != 0) {
             if (activeProgram == id)
                 abort();
+            for (uint8_t i = 0; i < queueLen; i++)
+                if (queue[i].id == id) {
+                    dequeueAt(i);
+                    break;
+                }
             s = Program{};
             s.id = 0;
             return true;
@@ -98,7 +103,52 @@ void ProgramScheduler::abort()
     curStep = 0;
     curZone = 0;
     pendingOpenNext = false;
-    // lastFireKey fica: o mesmo minuto não pode redisparar. Não "consertar".
+    // lastMinute fica: o mesmo minuto não pode redisparar. Não "consertar".
+}
+
+void ProgramScheduler::dequeueAt(uint8_t i)
+{
+    for (; i + 1 < queueLen; i++)
+        queue[i] = queue[i + 1];
+    queueLen--;
+}
+
+uint8_t ProgramScheduler::takeSkipped()
+{
+    return skippedLen ? skipped[--skippedLen] : 0;
+}
+
+void ProgramScheduler::enqueueDue(uint32_t minuteKey)
+{
+    uint8_t weekday = (uint8_t)((minuteKey / 1440 + 4) % 7);
+    uint16_t minuteOfDay = (uint16_t)(minuteKey % 1440);
+    for (auto &p : programs) {
+        if (p.id == 0 || !p.enabled || p.stepCount == 0)
+            continue;
+        if (!(p.daysMask & (1u << weekday)) || p.startMinute != minuteOfDay)
+            continue;
+        bool queued = false;
+        for (uint8_t i = 0; i < queueLen; i++)
+            queued |= (queue[i].id == p.id);
+        if (!queued && queueLen < MAX_PROGRAMS)
+            queue[queueLen++] = {p.id, minuteKey};
+    }
+}
+
+void ProgramScheduler::evaluateMinutes(uint32_t now)
+{
+    uint32_t from;
+    if (lastMinute == 0)
+        from = now - BOOT_CATCHUP_MIN;
+    else if (now > lastMinute && now - lastMinute <= CATCHUP_MIN)
+        from = lastMinute + 1;
+    else if (now <= lastMinute && lastMinute - now <= CATCHUP_MIN)
+        return; // mesmo minuto, ou relógio corrigido um pouco para trás: já avaliado
+    else
+        from = now; // relógio reajustado: não reexecuta o intervalo pulado
+    for (uint32_t m = from; m <= now; m++)
+        enqueueDue(m);
+    lastMinute = now;
 }
 
 SchedAction ProgramScheduler::tick(uint32_t epochLocalSecs)
@@ -106,6 +156,9 @@ SchedAction ProgramScheduler::tick(uint32_t epochLocalSecs)
     SchedAction none;
     if (epochLocalSecs == 0)
         return none;
+
+    uint32_t minuteKey = epochLocalSecs / 60;
+    evaluateMinutes(minuteKey);
 
     if (activeProgram != 0) {
         const Program *p = nullptr;
@@ -135,22 +188,23 @@ SchedAction ProgramScheduler::tick(uint32_t epochLocalSecs)
         return none;
     }
 
-    uint32_t minuteKey = epochLocalSecs / 60;
-    if (minuteKey == lastFireKey)
-        return none;
-    uint8_t weekday = (uint8_t)(((epochLocalSecs / 86400) + 4) % 7);
-    uint16_t minuteOfDay = (uint16_t)((epochLocalSecs % 86400) / 60);
-    for (auto &p : programs) {
-        if (p.id == 0 || !p.enabled || p.stepCount == 0)
+    while (queueLen > 0) {
+        Queued q = queue[0];
+        dequeueAt(0);
+        if (minuteKey > q.dueMinute + MAX_WAIT_MIN) {
+            if (skippedLen < MAX_PROGRAMS)
+                skipped[skippedLen++] = q.id;
             continue;
-        if (!(p.daysMask & (1u << weekday)) || p.startMinute != minuteOfDay)
-            continue;
-        lastFireKey = minuteKey;
-        activeProgram = p.id;
-        curStep = 0;
-        curZone = p.steps[0].zoneId;
-        stepEndSecs = epochLocalSecs + (uint32_t)p.steps[0].durationMin * 60;
-        return {SchedAction::Type::OPEN, curZone, (uint16_t)(p.steps[0].durationMin * 60)};
+        }
+        for (auto &p : programs) {
+            if (p.id != q.id || !p.enabled || p.stepCount == 0)
+                continue;
+            activeProgram = p.id;
+            curStep = 0;
+            curZone = p.steps[0].zoneId;
+            stepEndSecs = epochLocalSecs + (uint32_t)p.steps[0].durationMin * 60;
+            return {SchedAction::Type::OPEN, curZone, (uint16_t)(p.steps[0].durationMin * 60)};
+        }
     }
     return none;
 }

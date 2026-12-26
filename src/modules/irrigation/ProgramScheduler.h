@@ -25,6 +25,9 @@ class ProgramScheduler {
   public:
     static constexpr size_t MAX_PROGRAMS = 8;
     static constexpr uint32_t MAGIC = 0x49505231; // "IPR1"
+    static constexpr uint32_t CATCHUP_MIN = 5;    // atraso do loop ainda coberto
+    static constexpr uint32_t BOOT_CATCHUP_MIN = 2; // idem no 1º tick: cobre um reboot no minuto de início
+    static constexpr uint32_t MAX_WAIT_MIN = 240;   // espera máxima na fila; além disso o programa é pulado
 
     bool upsert(const Program &p);
     bool removeById(uint8_t id);
@@ -35,6 +38,8 @@ class ProgramScheduler {
     SchedAction tick(uint32_t epochLocalSecs);
     bool running() const { return activeProgram != 0; }
     uint8_t runningProgramId() const { return activeProgram; } // id do programa em execução (0 = nenhum)
+    // Id de um programa que venceu na fila sem rodar (0 = nenhum). Consome.
+    uint8_t takeSkipped();
     void abort(); // glue fecha a zona corrente antes (usa currentZone())
     uint8_t currentZone() const { return running() ? curZone : 0; }
     size_t serialize(uint8_t *buf, size_t cap) const;
@@ -46,6 +51,16 @@ class ProgramScheduler {
     uint8_t curStep = 0;
     uint8_t curZone = 0;
     uint32_t stepEndSecs = 0;
-    uint32_t lastFireKey = 0;
+    uint32_t lastMinute = 0; // último minuto avaliado; 0 = nenhum tick ainda
+    struct Queued {
+        uint8_t id = 0;
+        uint32_t dueMinute = 0;
+    } queue[MAX_PROGRAMS];
+    uint8_t queueLen = 0;
+    uint8_t skipped[MAX_PROGRAMS] = {0};
+    uint8_t skippedLen = 0;
+    void enqueueDue(uint32_t minuteKey);
+    void dequeueAt(uint8_t i);
+    void evaluateMinutes(uint32_t nowMinute);
     bool pendingOpenNext = false;
 };

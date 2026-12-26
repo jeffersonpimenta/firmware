@@ -14,7 +14,9 @@ class GpoController
   public:
     static constexpr uint8_t MAX_GPO = 2;
 
-    enum class Result : uint8_t { OK, INVALID_ID };
+    static constexpr uint16_t REMOTE_MAX_ON_S = 120 * 60; // teto quando o rádio liga sem duração
+
+    enum class Result : uint8_t { OK, INVALID_ID, BLOCKED };
 
     GpoController(IGpoDriver &driver, uint8_t numGpos);
 
@@ -24,6 +26,7 @@ class GpoController
     void allOff();             // modo seguro / factory reset
     bool isOn(uint8_t id) const { return id < numGpos && slots[id].on; }
     uint8_t states() const;
+    void setBlocked(uint8_t mask) { blocked = mask; } // intertravamento local: impede ligar e renovar
     void setNumGpos(uint8_t n); // reconfig runtime: encolher desliga as removidas
 
   private:
@@ -33,5 +36,12 @@ class GpoController
     };
     IGpoDriver &driver;
     uint8_t numGpos;
+    uint8_t blocked = 0;
     Slot slots[MAX_GPO];
 };
+
+// Biestável só pelo portal local, com confirmação. Pelo rádio, ligar sem duração recebe o teto compilado.
+inline uint16_t remoteGpoDuration(uint8_t action, uint16_t durationS)
+{
+    return (action && durationS == 0) ? GpoController::REMOTE_MAX_ON_S : durationS;
+}

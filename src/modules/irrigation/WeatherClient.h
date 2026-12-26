@@ -1,21 +1,29 @@
 #pragma once
 #include "modules/irrigation/WeatherConfig.h"
 #include "modules/irrigation/WeatherForecast.h"
+#include "modules/irrigation/WeatherPollSchedule.h"
+#include <atomic>
 #include <stdint.h>
 
-// Cliente de rede da Open-Meteo. Sem estado persistido: preenche WeatherCache.
-// Todo o corpo de rede é guardado por ARCH_ESP32; no nativo vira no-op.
-class WeatherClient {
+// Cliente de rede da Open-Meteo. A consulta corre numa task própria (DNS + TLS levam segundos) e o
+// resultado é recolhido por tick(). No nativo vira no-op.
+class WeatherClient
+{
   public:
-    // Chamar ~1×/s com hora local válida. Dispara poll nas horas configuradas
-    // (pollHourA/B), uma vez por ocorrência, e um poll único ~30s após WiFi up.
-    // Retorna true se atualizou o cache neste tick.
+    // Chamar ~1×/s. Inicia as consultas agendadas e recolhe a que terminou. true = `out` atualizado.
     bool tick(const WeatherConfig &cfg, uint32_t nowLocalSecs, bool staUp, WeatherCache &out);
-    // Força um poll imediato (usado pelo botão "Atualizar"). Retorna sucesso.
-    bool pollNow(const WeatherConfig &cfg, uint32_t nowEpoch, WeatherCache &out);
+    // Inicia uma consulta já (botão "Atualizar"). true = em curso; o resultado chega por tick().
+    bool startPoll(const WeatherConfig &cfg);
 
   private:
-    uint32_t lastPollKey = 0;   // (dia*100 + hora) do último poll agendado
-    bool seededAfterBoot = false;
-    uint32_t staUpSinceMs = 0;
+    enum class State : uint8_t { IDLE, RUNNING, DONE };
+    WeatherPollSchedule schedule;
+    // A task só toca em path/result/error enquanto RUNNING; o loop, só fora disso.
+    std::atomic<State> state{State::IDLE};
+    char path[400] = {0};
+    WeatherCache result;
+    const char *error = nullptr; // nullptr = sucesso
+
+    static void taskMain(void *self);
+    void fetch();
 };

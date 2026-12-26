@@ -2517,7 +2517,10 @@ function mtWire() {
     if (ref) ref.addEventListener('click', async () => {
       const r = await postJson('/weather/refresh', {});
       if (r.ok) {
-        renderMeteo().catch(() => {});
+        // A consulta corre em segundo plano no gateway: relê enquanto a lista estiver aberta.
+        [3000, 8000, 20000].forEach((ms) => setTimeout(() => {
+          if (q('#mt-refresh')) renderMeteo().catch(() => {});
+        }, ms));
       } else {
         const msg = q('#mt-refresh-msg');
         if (msg) { msg.textContent = 'Falha: ' + (r.body && r.body.reason ? r.body.reason : 'sem WiFi'); msg.classList.remove('hidden'); }

@@ -156,6 +156,39 @@ static void test_setNumValves_growPulsesNewClosed()
     TEST_ASSERT_EQUAL(ValveController::Result::OK, vc.open(2, 60, 0, 0));
 }
 
+// A latching solenoid can miss a pulse. The user pressing "close" again must reach the coil, even though the
+// controller already believes the valve is closed.
+static void test_explicit_close_always_pulses()
+{
+    MockDriver d;
+    ValveController vc(d, 2);
+    vc.open(0, 60, 0, 0);
+    vc.close(0);
+    vc.close(0);
+    TEST_ASSERT_EQUAL_INT(2, d.closes[0]);
+    vc.tick(60000); // the timer only acts on open valves
+    TEST_ASSERT_EQUAL_INT(2, d.closes[0]);
+    TEST_ASSERT_EQUAL_INT(0, d.closes[1]);
+}
+
+// Local interlock (tank empty, line pressure...): no path may open or extend a blocked output.
+static void test_blocked_valve_rejects_open_and_renewal_but_closes()
+{
+    MockDriver d;
+    ValveController vc(d, 2);
+    vc.open(0, 60, 0, 0);
+    vc.setBlocked(0b01);
+    TEST_ASSERT_EQUAL(ValveController::Result::BLOCKED, vc.open(0, 60, 0, 30000));
+    vc.tick(60000); // rejected renewal did not extend the timer
+    TEST_ASSERT_FALSE(vc.isOpen(0));
+    TEST_ASSERT_EQUAL(ValveController::Result::BLOCKED, vc.open(0, 60, 0, 61000));
+    TEST_ASSERT_EQUAL_INT(1, d.opens[0]);
+    TEST_ASSERT_EQUAL(ValveController::Result::OK, vc.open(1, 60, 0, 61000)); // others unaffected
+    TEST_ASSERT_EQUAL(ValveController::Result::OK, vc.close(0));
+    vc.setBlocked(0);
+    TEST_ASSERT_EQUAL(ValveController::Result::OK, vc.open(0, 60, 0, 62000));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -172,6 +205,8 @@ void setup()
     RUN_TEST(test_forceCloseAll_pulsesEveryValveOnFreshController);
     RUN_TEST(test_setNumValves_shrinkForceClosesRemoved);
     RUN_TEST(test_setNumValves_growPulsesNewClosed);
+    RUN_TEST(test_explicit_close_always_pulses);
+    RUN_TEST(test_blocked_valve_rejects_open_and_renewal_but_closes);
     exit(UNITY_END());
 }
 

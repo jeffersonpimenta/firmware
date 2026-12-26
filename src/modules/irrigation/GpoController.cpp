@@ -10,6 +10,9 @@ GpoController::Result GpoController::command(uint8_t id, uint8_t action, uint16_
     if (id >= numGpos)
         return Result::INVALID_ID;
 
+    if (action && (blocked >> id & 1))
+        return Result::BLOCKED;
+
     if (action) {
         uint32_t deadline = durationS ? nowMs + (uint32_t)durationS * 1000u : 0u;
         // Sentinel: offAtMs==0 significa biestável. Se o cálculo do deadline resultar

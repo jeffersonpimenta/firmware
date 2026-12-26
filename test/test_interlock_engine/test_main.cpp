@@ -171,6 +171,67 @@ static void test_local_replica_gpo()
     TEST_ASSERT_EQUAL_UINT8(0, o.fecharValvMask);
 }
 
+// A station that went silent used to leave its last good reading in force, so a pump could run dry behind an
+// interlock that looked healthy. Stale data now trips the rule.
+static InterlockRule stale_rule(uint8_t acao)
+{
+    InterlockRule r;
+    r.id = 1;
+    r.tipo = IL_SENSOR;
+    r.node = 0xAA;
+    r.condicao = COND_MENOR_QUE;
+    r.valorCenti = 150;
+    r.histereseCenti = 10;
+    r.acao = acao;
+    r.zoneIds[0] = 4;
+    return r;
+}
+
+static void test_engine_stale_sensor_fails_closed()
+{
+    InterlockTable tbl;
+    tbl.upsert(stale_rule(ACAO_FECHAR_E_BLOQUEAR));
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, false, 500};
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_FALSE(eng.zoneVerdict(4).bloqueada);
+    s.stale = true;
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_TRUE(eng.zoneVerdict(4).deveFechar);
+}
+
+static void test_engine_stale_sensor_respects_block_only_action()
+{
+    InterlockTable tbl;
+    tbl.upsert(stale_rule(ACAO_BLOQUEAR_ABERTURA));
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, false, 500};
+    s.stale = true;
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_TRUE(eng.zoneVerdict(4).bloqueada);
+    TEST_ASSERT_FALSE(eng.zoneVerdict(4).deveFechar);
+}
+
+static void test_engine_recovers_when_reading_is_fresh_again()
+{
+    InterlockTable tbl;
+    tbl.upsert(stale_rule(ACAO_FECHAR_E_BLOQUEAR));
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, false, 155}; // inside the hysteresis band, never tripped
+    eng.evaluate(tbl, &s, 1);
+    s.stale = true;
+    eng.evaluate(tbl, &s, 1);
+    s.stale = false;
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_FALSE(eng.zoneVerdict(4).bloqueada); // staleness must not set the hysteresis latch
+}
+
+static void test_stale_deadline_follows_station_settings()
+{
+    TEST_ASSERT_EQUAL_UINT32(35u * 60000u, sensorStaleAfterMs(35, 10));
+    TEST_ASSERT_EQUAL_UINT32(180u * 60000u, sensorStaleAfterMs(35, 60)); // slow heartbeat is not silence
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -188,6 +249,10 @@ void setup()
     RUN_TEST(test_local_replica_fecha_e_bloqueia);
     RUN_TEST(test_local_replica_slot_inativo_ignorado);
     RUN_TEST(test_local_replica_gpo);
+    RUN_TEST(test_engine_stale_sensor_fails_closed);
+    RUN_TEST(test_engine_stale_sensor_respects_block_only_action);
+    RUN_TEST(test_engine_recovers_when_reading_is_fresh_again);
+    RUN_TEST(test_stale_deadline_follows_station_settings);
     exit(UNITY_END());
 }
 void loop() {}

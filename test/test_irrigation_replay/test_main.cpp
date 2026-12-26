@@ -86,6 +86,34 @@ static void test_senderAuthorized_serviceFlag_bypassesBinding()
     TEST_ASSERT_TRUE(senderAuthorizedBy(FLAG_FROM_SERVICE, 0xBBBB, 0xAAAA)); // marca dispensa vínculo
 }
 
+// A gateway serves up to 16 stations plus service devices. With fewer slots the table forgets a sender and
+// its old packets become acceptable again.
+static void test_table_holds_every_station_of_a_full_farm()
+{
+    SeqTable t;
+    for (uint32_t i = 0; i < 20; i++)
+        t.checkAndUpdate(0x1000 + i, 100 + i);
+    for (uint32_t i = 0; i < 20; i++)
+        TEST_ASSERT_FALSE(t.checkAndUpdate(0x1000 + i, 100 + i));
+}
+
+// Rate limiting protects against floods of opens; refusing a close leaves water running.
+static void test_rateLimiter_never_refuses_close()
+{
+    RateLimiter rl(1);
+    TEST_ASSERT_TRUE(rl.allowCommand(1, 1000));
+    TEST_ASSERT_FALSE(rl.allowCommand(1, 1001));
+    TEST_ASSERT_TRUE(rl.allowCommand(0, 1002));
+    TEST_ASSERT_TRUE(rl.allowCommand(0, 1003));
+}
+
+static void test_rateLimiter_close_does_not_use_quota()
+{
+    RateLimiter rl(1);
+    rl.allowCommand(0, 1000);
+    TEST_ASSERT_TRUE(rl.allowCommand(1, 1001));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -100,6 +128,9 @@ void setup()
     RUN_TEST(test_senderAuthorized_unbound_acceptsAny);
     RUN_TEST(test_senderAuthorized_bound_onlyGateway);
     RUN_TEST(test_senderAuthorized_serviceFlag_bypassesBinding);
+    RUN_TEST(test_table_holds_every_station_of_a_full_farm);
+    RUN_TEST(test_rateLimiter_never_refuses_close);
+    RUN_TEST(test_rateLimiter_close_does_not_use_quota);
     exit(UNITY_END());
 }
 

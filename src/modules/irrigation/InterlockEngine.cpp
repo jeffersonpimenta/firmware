@@ -46,6 +46,10 @@ uint8_t InterlockEngine::evaluate(const InterlockTable &tbl, const SensorSnapsho
         }
         const SensorSnapshot *sn = findSnap(snaps, nSnaps, r->node, r->sensorIdx);
         if (!sn || !sn->present) { latched[i] = false; continue; } // sem dado = não dispara
+        if (sn->stale) {
+            fired[i] = true;
+            continue;
+        } // não toca o latch da histerese
         fired[i] = evalCondition(r->condicao, sn->active, sn->valueCenti,
                                  r->valorCenti, r->histereseCenti, latched[i]);
     }

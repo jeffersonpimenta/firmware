@@ -17,6 +17,11 @@
 #define IRRIGATION_PIN_BTN           0
 #define IRRIGATION_PIN_LED           25
 
+#define IRRIGATION_PIN_DIN2 36
+#define IRRIGATION_PIN_DIN3 15
+#define IRRIGATION_PIN_SENSOR0 34
+#define IRRIGATION_PIN_SENSOR1 35
+
 #include "modules/irrigation/IrrigationBoardDefaults.h"
 #include <unity.h>
 
@@ -50,7 +55,19 @@ static void test_sentinels_untouched()
     TEST_ASSERT_EQUAL_INT8(-1, s.pinsHbridgeA[2]); // válvula não mapeada
     TEST_ASSERT_EQUAL_INT8(-1, s.pinsHbridgeB[7]);
     TEST_ASSERT_EQUAL_INT8(-1, s.pinsGpo[1]);       // GPO1 não mapeado
-    TEST_ASSERT_EQUAL_INT8(-1, s.pinsDigitalIn[2]); // entrada não mapeada
+    TEST_ASSERT_EQUAL_INT8(-1, s.sensores[2].pino); // sensor não mapeado
+}
+
+// The Irrigacao_mesh board has four inputs and two analog sensors; the mapper used to stop at two and one.
+static void test_all_board_inputs_and_sensors_mapped()
+{
+    IrrigationSettings s;
+    applyBoardIrrigationDefaults(s);
+    TEST_ASSERT_EQUAL_INT8(36, s.pinsDigitalIn[2]);
+    TEST_ASSERT_EQUAL_INT8(15, s.pinsDigitalIn[3]);
+    TEST_ASSERT_EQUAL_INT8(34, s.sensores[0].pino);
+    TEST_ASSERT_EQUAL_INT8(35, s.sensores[1].pino);
+    TEST_ASSERT_EQUAL_UINT8(1, s.sensores[1].tipo);
 }
 
 static void test_non_pin_fields_preserved()
@@ -71,6 +88,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_heltec_map_pins);
     RUN_TEST(test_sentinels_untouched);
+    RUN_TEST(test_all_board_inputs_and_sensors_mapped);
     RUN_TEST(test_non_pin_fields_preserved);
     exit(UNITY_END());
 }

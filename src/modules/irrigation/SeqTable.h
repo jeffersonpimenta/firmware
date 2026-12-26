@@ -7,7 +7,7 @@
 class SeqTable
 {
   public:
-    static constexpr size_t MAX_PEERS = 8;
+    static constexpr size_t MAX_PEERS = 24; // 16 estações + serviço/portais, com folga
 
     // true = seq nova (aceita e registrada); false = replay/antiga (descartar).
     bool checkAndUpdate(uint32_t sender, uint32_t seq);

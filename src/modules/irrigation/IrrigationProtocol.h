@@ -66,6 +66,7 @@ enum NackReason : uint8_t {
     REASON_CONFIG_TOO_BIG = 9,
     REASON_FRAG_INVALID = 10,
     REASON_COMMIT_FAIL = 11,
+    REASON_INTERLOCKED = 12, // intertravamento local da estação ativo
 };
 
 enum HbFlags : uint8_t {
