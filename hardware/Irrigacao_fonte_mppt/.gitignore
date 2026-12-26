@@ -1,0 +1,7 @@
+.history/
+.mcp-backups/
+*.kicad_prl
+*-backups/
+*.lck
+/fonte_mppt/
+/netlist.net

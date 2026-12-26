@@ -1,0 +1,11 @@
+(footprint "SolderPad_6.5x9mm_D2.0mm"
+	(version 20241229)
+	(generator "pcbnew")
+	(layer "F.Cu")
+	(descr "Pad de solda de fio de bateria, 6.5x9mm, furo 2.0mm, com alivio termico largo")
+	(property "Reference" "REF**" (at 0 -5.4 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+	(property "Value" "SolderPad" (at 0 5.6 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+	(attr through_hole exclude_from_pos_files)
+	(fp_rect (start -3.5 -4.75) (end 3.5 4.75) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))
+	(pad "1" thru_hole rect (at 0 0) (size 6.5 9) (drill 2) (layers "*.Cu" "*.Mask") (thermal_bridge_width 2.5) (thermal_gap 0.5))
+)
