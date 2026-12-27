@@ -87,7 +87,10 @@ size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap)
     w.keyNum("stationCount", ctx.stationCount);
     w.keyNum("running", ctx.running);
     w.keyNum("runningZoneId", ctx.runningZoneId);
-    w.keyNum("runningRemainMin", ctx.runningRemainMin);
+    w.keyNum("runningRemainMin", (ctx.runningRemainS + 59) / 60);
+    w.keyNum("runningRemainS", ctx.runningRemainS);
+    w.keyNum("openCount", ctx.openCount);
+    w.keyNum("nowEpoch", (int64_t)ctx.nowEpoch);
     w.keyNum("alertCount", ctx.alertCount);
     w.keyBool("pairingPending", ctx.pairingPending);
     w.keyNum("pairingNodeId", (int64_t)ctx.pairingNodeId);
@@ -197,6 +200,7 @@ size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap)
         w.keyNum("node", (int64_t)v.node);
         w.keyStr("name", v.name);
         w.keyStr("sync", syncLabel(v.sync));
+        w.keyBool("heard", v.heard);
         w.keyNum("secsSinceHeard", v.secsSinceHeard);
         w.keyNum("vbatCentiV", v.vbatCentiV);
         w.keyNum("vpanelCentiV", v.vpanelCentiV);
@@ -224,7 +228,7 @@ size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap)
     return w.done();
 }
 
-size_t buildZones(const ZoneTable &zones, char *buf, size_t cap)
+size_t buildZones(const ZoneTable &zones, const ZoneLive *live, char *buf, size_t cap)
 {
     JsonWriter w(buf, cap);
     w.beginArray();
@@ -239,6 +243,10 @@ size_t buildZones(const ZoneTable &zones, char *buf, size_t cap)
         w.keyNum("index", z->index);
         w.keyNum("maxMin", z->maxMin);
         w.keyNum("padraoMin", z->padraoMin);
+        if (live) {
+            w.keyBool("aberta", live[i].open);
+            w.keyNum("restanteS", live[i].remainS);
+        }
         w.endObject();
     }
     w.endArray();
@@ -498,6 +506,8 @@ ParseResult parseCommand(const char *json, size_t len, WebCommand &out)
         c.kind = CmdKind::ACK_ALERT; // node/zoneId identificam o alerta
     } else if (strcmp(kind, "approve_pairing") == 0) {
         c.kind = CmdKind::APPROVE_PAIRING;
+    } else if (strcmp(kind, "close_all") == 0) {
+        c.kind = CmdKind::CLOSE_ALL;
     } else {
         r.fail("kind desconhecido");
     }

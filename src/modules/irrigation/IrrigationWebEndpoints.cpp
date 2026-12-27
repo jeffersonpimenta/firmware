@@ -1,6 +1,7 @@
 #include "modules/irrigation/IrrigationWebEndpoints.h"
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
 
+#include "gps/RTC.h"
 #include "modules/irrigation/IrrigationEndpointHelpers.h" // sendJson/sendParseErrors/readBody
 #include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/IrrigationSettings.h" // migrateIrrigationSettings (hStations lê o blob)
@@ -44,7 +45,9 @@ template <class Build> static void sendBuilt(HTTPResponse *res, Build build)
 
 static void sendZones(HTTPResponse *res)
 {
-    sendBuilt(res, [](char *b, size_t cap) { return buildZones(irrigationModule->gwState().zones, b, cap); });
+    ZoneLive live[ZoneTable::MAX];
+    irrigationModule->gwFillZonesLive(live);
+    sendBuilt(res, [&](char *b, size_t cap) { return buildZones(irrigationModule->gwState().zones, live, b, cap); });
 }
 
 static void sendPrograms(HTTPResponse *res)
@@ -99,6 +102,10 @@ static void hOverview(HTTPRequest *req, HTTPResponse *res)
     c.stationCount = (uint16_t)g.stations.count();
     c.running = g.scheduler.running() ? 1 : 0;
     c.runningZoneId = g.scheduler.currentZone();
+    c.runningRemainS = g.scheduler.remainingS(irrigationModule->gwLocalSecs());
+    ZoneLive live[ZoneTable::MAX];
+    c.openCount = irrigationModule->gwFillZonesLive(live);
+    c.nowEpoch = getValidTime(RTCQualityDevice, false);
     c.alertCount = irrigationModule->gwUnackedAlertCount(); // pendentes (não o total do ring)
     // Fase 9: estado de pareamento pendente (§6) — announce recebido com a janela fechada.
     c.pairingPending = irrigationModule->gwPairingPending();
@@ -144,6 +151,7 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
         v.node = e->node;
         v.name = e->name;
         v.sync = computeSync(e->desiredEpoch, tel ? tel->configEpoch : 0, silent);
+        v.heard = lastHeard != 0;
         v.secsSinceHeard = secsSinceHeard;
         v.vbatCentiV = tel ? tel->vbatCentiV : 0;
         v.vpanelCentiV = tel ? tel->vpanelCentiV : 0;
@@ -395,6 +403,17 @@ static void hCommand(HTTPRequest *req, HTTPResponse *res)
     ParseResult pr = parseCommand(body, nb, cmd);
     if (!pr.ok) {
         sendParseErrors(res, pr);
+        return;
+    }
+    if (cmd.kind == CmdKind::CLOSE_ALL) {
+        uint8_t sent = 0;
+        if (!irrigationModule->gwCloseAll(sent)) {
+            sendJson(res, "{\"errors\":[\"rádio desligado: há zonas remotas que não foram fechadas\"]}", 400);
+            return;
+        }
+        char out[40];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"sent\":%u}", sent);
+        sendJson(res, out);
         return;
     }
     if (!irrigationModule->gwRunCommand(cmd)) {

@@ -7,21 +7,20 @@
   <link rel="stylesheet" href="/irrigacao/shared/style.css" />
 </head>
 <body class="field-portal">
-  <!-- Wizard de 1º boot (§6): revelado por app.js quando node-state reporta provisioned=false.
-       Aparece só uma vez; trocar de papel depois = reset de fábrica. -->
+  <!-- 1º acesso: app.js mostra quando o nó ainda não tem papel definido. -->
   <div id="wizard" class="wizard hidden">
     <div class="wizard-card">
       <h1>Configurar dispositivo</h1>
-      <p class="muted">Primeiro acesso — escolha o papel deste nó na rede. Esta tela aparece só uma vez; para mudar depois, faça o reset de fábrica.</p>
+      <p class="muted">Primeiro acesso: escolha o papel deste nó na rede. Para mudar depois, é preciso fazer o reset de fábrica.</p>
       <div class="wz-roles">
-        <button type="button" class="wz-role active" data-role="1">Gateway<small>Controlador central: painel web, cronograma, coordenação</small></button>
-        <button type="button" class="wz-role" data-role="0">Estação<small>Válvulas e sensores no campo (energia solar)</small></button>
-        <button type="button" class="wz-role" data-role="3">Serviço<small>Manutenção itinerante multi-cliente</small></button>
-        <button type="button" class="wz-role" data-role="2">Repetidor<small>Só retransmite o canal da fazenda</small></button>
+        <button type="button" class="wz-role active" aria-pressed="true" data-role="1">Gateway<small>Controlador central: painel web, cronograma, coordenação</small></button>
+        <button type="button" class="wz-role" aria-pressed="false" data-role="0">Estação<small>Válvulas e sensores no campo (energia solar)</small></button>
+        <button type="button" class="wz-role" aria-pressed="false" data-role="3">Serviço<small>Manutenção itinerante de vários clientes</small></button>
+        <button type="button" class="wz-role" aria-pressed="false" data-role="2">Repetidor<small>Só retransmite o canal da fazenda</small></button>
       </div>
-      <label id="wz-farm-wrap">Nome da fazenda <input id="wz-farm" maxlength="12" placeholder="Ex.: Bela Vista" /></label>
+      <label id="wz-farm-wrap">Nome da fazenda (opcional) <input id="wz-farm" maxlength="12" placeholder="Ex.: Bela Vista" /></label>
       <button type="button" id="wz-go">Continuar</button>
-      <p id="wz-msg" class="muted"></p>
+      <p id="wz-msg" class="muted" role="status"></p>
     </div>
   </div>
 
@@ -30,251 +29,224 @@
       <div class="farm" id="hdrName">Portal do Nó</div>
       <div class="sub" id="hdrSub">canal privado</div>
     </div>
-    <span id="apLeft" class="chip gray hidden"></span>
+    <span id="apLeft" class="chip gray hidden" title="Tempo até este portal desligar o Wi-Fi"></span>
   </header>
+  <div id="netBanner" class="fp-banner hidden"><b role="alert"></b><span></span></div>
 
   <main class="portal-main">
     <section id="tab-node" class="panel">
       <div id="nodeState" class="card">Carregando…</div>
-      <div id="sensorsCard" class="card">
-        <h2>Sensores</h2>
-        <div id="sensorsList" class="muted">—</div>
-      </div>
-      <div id="gposCard" class="card hidden">
-        <h2>Saídas (GPO)</h2>
-        <div id="gposList"></div>
-        <span id="gpoMsg" class="muted"></span>
-      </div>
-      <div id="logCard" class="card">
-        <h2>Auditoria <button type="button" id="logRefresh" class="btn ghost sm">Atualizar</button></h2>
-        <div id="logList" class="muted">—</div>
-      </div>
-      <div id="pulseForm" class="card stack">
+      <form id="pulseForm" class="card stack hidden" novalidate>
         <h2>Teste de pulso</h2>
         <div><div class="fp-lbl">Válvula</div><div class="fp-pills" id="pulsePills"></div></div>
-        <label>Duração (s) <input type="number" id="pulseDur" min="1" max="7200" value="10" /></label>
         <div id="pulseState"></div>
-        <button type="button" id="pulseGo" class="btn solid sm">Abrir</button>
-        <span id="pulseMsg" class="muted"></span>
+        <label id="pulseDurWrap">Duração (segundos, até 7200) <input type="number" id="pulseDur" min="1" max="7200" value="10" required /></label>
+        <button type="submit" id="pulseGo" class="btn solid big">Abrir</button>
+        <div id="pulseMsg" class="fp-err" role="alert"></div>
+      </form>
+      <div id="sensorsCard" class="card">
+        <h2>Sensores</h2>
+        <div id="sensorsList"><span class="muted">Carregando…</span></div>
+      </div>
+      <div id="gposCard" class="card hidden">
+        <h2>Saídas auxiliares</h2>
+        <div id="gposList" class="stack"></div>
+        <div id="gpoConfirm" class="hidden"></div>
+      </div>
+      <div id="logCard" class="card">
+        <h2>Histórico <button type="button" id="logRefresh" class="btn ghost sm">Atualizar</button></h2>
+        <div id="logList"><span class="muted">Carregando…</span></div>
       </div>
     </section>
 
     <section id="tab-net" class="panel hidden">
-      <div id="netForm" class="card stack">
-        <h2>Comandar zona (via gateway)</h2>
-        <div><div class="fp-lbl">Zona</div><div class="fp-pills" id="netPills"></div></div>
-        <div class="fp-seg" id="netSeg">
-          <button type="button" data-act="open" class="sel">Abrir</button>
-          <button type="button" data-act="close">Fechar</button>
+      <form id="netForm" class="card stack" novalidate>
+        <h2>Comandar zona pelo gateway</h2>
+        <div>
+          <div class="fp-lbl">Zona</div>
+          <div class="fp-pills" id="netPills"></div>
+          <div class="muted" id="netInfo"></div>
         </div>
-        <label>Duração (s) <input type="number" id="netDur" min="1" max="7200" value="300" /></label>
-        <button type="button" id="netGo" class="btn solid sm">Enviar</button>
-        <span id="netMsg" class="muted"></span>
-      </div>
-    </section>
-
-    <!-- Fase 8d — modo cobertura (site survey §8.5); visível a estação + device SERVICO. -->
-    <section id="tab-survey" class="panel hidden">
-      <form id="surveyForm" class="card">
-        <h2>Modo cobertura (site survey)</h2>
-        <p class="muted">Emite beacons periódicos; o gateway registra SNR/RSSI de cada ponto.</p>
-        <label>Intervalo (s) <input type="number" id="svInterval" min="1" max="3600" value="5" /></label>
-        <label>Timeout (min) <input type="number" id="svTimeout" min="1" max="60" value="5" /></label>
-        <label>Latitude <input type="number" id="svLat" step="0.0000001" value="0" /></label>
-        <label>Longitude <input type="number" id="svLon" step="0.0000001" value="0" /></label>
-        <button type="submit" class="btn solid sm">Iniciar</button>
-        <button type="button" id="svStop" class="btn ghost sm">Parar</button>
-        <span id="svMsg" class="muted"></span>
+        <button type="button" id="netRetry" class="btn ghost sm hidden">Tentar de novo</button>
+        <label id="netManual" class="hidden">Número da zona <input type="number" id="netZoneNum" min="1" max="255" required /></label>
+        <div class="fp-seg" id="netSeg">
+          <button type="button" data-act="open" class="sel" aria-pressed="true">Abrir</button>
+          <button type="button" data-act="close" aria-pressed="false">Fechar</button>
+        </div>
+        <label id="netDurWrap">Duração (segundos, até 7200) <input type="number" id="netDur" min="1" max="7200" value="300" required /></label>
+        <button type="submit" id="netGo" class="btn solid big">Enviar</button>
       </form>
     </section>
 
-    <!-- Fase 8c — abas do device SERVICO (§11.8), reveladas por app.js quando role==Serviço. -->
+    <section id="tab-survey" class="panel hidden">
+      <form id="surveyForm" class="card stack" novalidate>
+        <h2>Teste de cobertura</h2>
+        <p class="muted">Transmite sinais periódicos enquanto você caminha com este nó; o gateway registra a qualidade do sinal em cada ponto.</p>
+        <label>Intervalo entre sinais (s) <input type="number" id="svInterval" min="1" max="3600" value="5" required /></label>
+        <label>Parar após (min) <input type="number" id="svTimeout" min="1" max="60" value="5" required /></label>
+        <label>Latitude (opcional) <input type="number" id="svLat" step="any" min="-90" max="90" placeholder="Ex.: -22,1234567" /></label>
+        <label>Longitude (opcional) <input type="number" id="svLon" step="any" min="-180" max="180" placeholder="Ex.: -47,6543210" /></label>
+        <div class="fp-btns">
+          <button type="button" id="svStop" class="btn ghost sm">Parar</button>
+          <button type="submit" id="svGo" class="btn solid sm">Iniciar</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Abas do papel Serviço -->
     <section id="tab-svcclients" class="panel hidden">
       <div class="card">
-        <h2>Clientes do cofre</h2>
-        <div id="clientsList" class="muted">—</div>
-        <span id="clientsMsg" class="muted"></span>
+        <h2>Clientes</h2>
+        <div id="clientsList" class="stack"><span class="muted">Carregando…</span></div>
+        <div id="clientsConfirm" class="hidden"></div>
       </div>
-      <div class="card">
-        <h2>Import / Export (§11.7)</h2>
-        <button type="button" id="exportBtn" class="btn solid sm">Exportar cofre (.json)</button>
-        <hr />
-        <input type="file" id="importFile" accept="application/json" />
-        <button type="button" id="importBtn" class="btn outline sm">Importar (merge)</button>
-        <button type="button" id="importReplaceBtn" class="btn ghost sm">Importar (substituir)</button>
+      <div class="card stack">
+        <h2>Cofre de clientes</h2>
+        <button type="button" id="exportBtn" class="btn solid big">Exportar cofre (.json)</button>
+        <label>Arquivo para importar <input type="file" id="importFile" accept=".json,application/json" /></label>
+        <div class="fp-btns">
+          <button type="button" id="importBtn" class="btn outline sm">Importar e juntar</button>
+          <button type="button" id="importReplaceBtn" class="btn dangerline">Importar e substituir</button>
+        </div>
+        <div id="importConfirm" class="hidden"></div>
       </div>
     </section>
 
     <section id="tab-svcnet" class="panel hidden">
       <div class="card">
-        <h2>Rede do cliente ativo <button type="button" id="svcScanBtn" class="btn ghost sm">Varredura</button></h2>
-        <div id="svcNodes" class="muted">—</div>
-        <span id="svcnetMsg" class="muted"></span>
+        <h2>Nós do cliente ativo <button type="button" id="svcScanBtn" class="btn ghost sm">Varredura</button></h2>
+        <div id="svcAct"></div>
+        <div id="svcNodes" class="stack"><span class="muted">Carregando…</span></div>
       </div>
-      <div class="card">
-        <h2>Editor de config</h2>
-        <div id="cfgEditor" class="hidden"></div>
-        <span id="cfgMsg" class="muted"></span>
+      <div id="cfgCard" class="card stack hidden">
+        <h2>Editor de configuração</h2>
+        <p id="cfgMsg" class="muted" role="status"></p>
+        <form id="cfgEditor" class="stack hidden" novalidate>
+          <p id="cfgInfo" class="muted"></p>
+          <div id="cfgFields" class="stack"></div>
+          <div class="fp-btns">
+            <button type="button" id="cfgCancel" class="btn ghost sm">Fechar editor</button>
+            <button type="submit" id="cfgSave" class="btn solid sm">Gravar no nó</button>
+          </div>
+        </form>
       </div>
     </section>
 
     <section id="tab-svclog" class="panel hidden">
       <div class="card">
-        <h2>Log de serviço <button type="button" id="svcLogRefresh" class="btn ghost sm">Atualizar</button></h2>
-        <div id="svcLogList" class="muted">—</div>
+        <h2>Registro de serviço <button type="button" id="svcLogRefresh" class="btn ghost sm">Atualizar</button></h2>
+        <div id="svcLogList"><span class="muted">Carregando…</span></div>
       </div>
     </section>
 
     <section id="tab-mais" class="panel hidden">
-      <!-- Lista de navegação do "Mais" -->
       <div id="mais-list">
-        <div class="card navrow" onclick="showMaisSub('enlace')">
-          <div class="navinfo">
-            <div class="name">Enlace e vizinhos</div>
-            <div class="sub">SNR, RSSI e nós da malha</div>
-          </div>
-          <span class="chev">›</span>
-        </div>
-        <div class="card navrow" onclick="showMaisSub('coords')">
-          <div class="navinfo">
-            <div class="name">Coordenadas locais</div>
-            <div class="sub">Latitude e longitude deste nó</div>
-          </div>
-          <span class="chev">›</span>
-        </div>
-        <div class="card navrow" onclick="showMaisSub('firmware')">
-          <div class="navinfo">
-            <div class="name">Firmware</div>
-            <div class="sub">Atualização OTA via BLE</div>
-          </div>
-          <span class="chev">›</span>
-        </div>
-        <div class="card navrow" onclick="showMaisSub('sistema')">
-          <div class="navinfo">
-            <div class="name">Sistema</div>
-            <div class="sub">Configurações gerais do dispositivo</div>
-          </div>
-          <span class="chev">›</span>
-        </div>
+        <button type="button" class="card navrow" data-open="enlace">
+          <span class="navinfo"><span class="name">Sinal e vizinhos</span><span class="sub">Qualidade do rádio e nós próximos</span></span><span class="chev" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="card navrow" data-open="coords">
+          <span class="navinfo"><span class="name">Coordenadas</span><span class="sub">Latitude e longitude deste nó</span></span><span class="chev" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="card navrow" data-open="firmware">
+          <span class="navinfo"><span class="name">Firmware</span><span class="sub">Atualização por Bluetooth</span></span><span class="chev" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="card navrow" data-open="sistema">
+          <span class="navinfo"><span class="name">Sistema</span><span class="sub">Bluetooth, backup, reinício e reset</span></span><span class="chev" aria-hidden="true">›</span>
+        </button>
       </div>
 
-      <!-- Container de subtelas -->
       <div id="mais-sub" class="hidden">
-        <!-- Subtela: Enlace e vizinhos -->
         <div data-sub="enlace" class="hidden">
-          <div class="subbar">
-            <button type="button" class="subback" onclick="backToMais()">‹ Mais</button>
-            <span class="subtitle">Enlace e vizinhos</span>
-          </div>
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Sinal e vizinhos</span></div>
           <div class="card">
-            <h2>Qualidade do enlace</h2>
+            <h2>Qualidade do sinal</h2>
             <div class="fp-grid">
               <div class="fp-stat"><div class="lbl">SNR</div><div class="val" id="enlSnr">—</div></div>
               <div class="fp-stat"><div class="lbl">RSSI</div><div class="val" id="enlRssi">—</div></div>
             </div>
-            <div class="fp-spark" id="enlSpark"></div>
-            <div class="muted" style="font-size:11px;margin-top:6px;">SNR nas últimas leituras · atualiza a cada heartbeat</div>
+            <div class="fp-spark" id="enlSpark" aria-hidden="true"></div>
+            <div class="muted mt8" id="enlRange"></div>
           </div>
           <div class="card">
             <h2>Vizinhos na malha</h2>
-            <div id="enlNeighbors" class="stack"><span class="muted">—</span></div>
+            <div id="enlNeighbors" class="stack"><span class="muted">Carregando…</span></div>
           </div>
         </div>
 
-        <!-- Subtela: Coordenadas -->
         <div data-sub="coords" class="hidden">
-          <div class="subbar">
-            <button type="button" class="subback" onclick="backToMais()">‹ Mais</button>
-            <span class="subtitle">Coordenadas locais</span>
-          </div>
-          <form id="coordsForm" class="card">
-            <h2>Coordenadas locais</h2>
-            <label>Latitude <input type="number" id="coordLat" step="0.0000001" value="0" /></label>
-            <label>Longitude <input type="number" id="coordLon" step="0.0000001" value="0" /></label>
-            <button type="submit" class="btn solid sm">Salvar</button>
-            <span id="coordMsg" class="muted"></span>
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Coordenadas</span></div>
+          <form id="coordsForm" class="card stack" novalidate>
+            <h2>Posição deste nó</h2>
+            <label>Latitude (graus) <input type="number" id="coordLat" step="any" min="-90" max="90" required /></label>
+            <label>Longitude (graus) <input type="number" id="coordLon" step="any" min="-180" max="180" required /></label>
+            <button type="submit" id="coordGo" class="btn solid big">Salvar</button>
           </form>
         </div>
 
-        <!-- Subtela: Firmware (bloco único — reaproveitado por Serviço via showMaisSub) -->
         <div data-sub="firmware" class="hidden">
-          <div class="subbar">
-            <button type="button" class="subback" onclick="backToMais()">‹ Mais</button>
-            <span class="subtitle">Firmware</span>
-          </div>
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Firmware</span></div>
           <div class="card stack">
             <h2>Atualização de firmware</h2>
             <p>Versão atual: <strong id="fw-version">—</strong></p>
-            <p id="fw-loader" class="muted">Verificando loader…</p>
-            <button type="button" id="fw-arm" disabled>Entrar em modo atualização (BLE)</button>
+            <p id="fw-loader" class="muted" role="status">Verificando…</p>
+            <button type="button" id="fw-arm" class="btn solid big" disabled>Entrar em modo atualização</button>
+            <div id="fw-confirm" class="hidden"></div>
             <p class="muted">
-              Após confirmar, o nó reinicia em modo atualização. Abra o app
-              <strong>Meshtastic</strong> oficial, conecte por Bluetooth a este nó e envie
-              o arquivo <code>.bin</code>. O nó fica ~5–15 min atualizando e volta sozinho.
-              <strong>Feche todas as zonas antes de atualizar.</strong>
+              O nó reinicia em modo atualização. Abra o app <strong>Meshtastic</strong>, conecte por Bluetooth a este nó
+              e envie o arquivo <code>.bin</code>. A atualização leva de 5 a 15 min e o nó volta sozinho.
+              <strong>Feche todas as válvulas antes de atualizar.</strong>
             </p>
           </div>
         </div>
 
-        <!-- Subtela: Sistema (BLE, backup, restaurar, reiniciar/reset) -->
         <div data-sub="sistema" class="hidden">
-          <div class="subbar">
-            <button type="button" class="subback" onclick="backToMais()">‹ Mais</button>
-            <span class="subtitle">Sistema</span>
-          </div>
-
-          <!-- Card: Bluetooth (BLE) -->
-          <div class="card stack" id="sis-ble-card">
-            <h2>Bluetooth (BLE)</h2>
-            <p>Abre uma janela BLE para emparelhar este nó pelo app. <b>O Wi-Fi do portal cai durante a janela</b> e volta sozinho ao fim do tempo.</p>
-            <div id="sis-ble-btns" class="fp-pills">
-              <button type="button" class="btn outline sm" data-blemin="5">BLE 5 min</button>
-              <button type="button" class="btn outline sm" data-blemin="10">BLE 10 min</button>
-              <button type="button" class="btn outline sm" data-blemin="15">BLE 15 min</button>
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Sistema</span></div>
+          <div class="card stack">
+            <h2>Bluetooth</h2>
+            <p>Liga o Bluetooth por alguns minutos para usar o app Meshtastic com este nó. <b>O Wi-Fi do portal desliga durante a janela</b> e volta sozinho no fim do tempo.</p>
+            <div id="sis-ble-btns" class="fp-btns">
+              <button type="button" class="btn outline sm" data-blemin="5">5 min</button>
+              <button type="button" class="btn outline sm" data-blemin="10">10 min</button>
+              <button type="button" class="btn outline sm" data-blemin="15">15 min</button>
             </div>
             <div id="sis-ble-confirm" class="hidden"></div>
-            <div id="sis-ble-active" class="hidden"></div>
+            <div id="sis-ble-active" class="fp-note hidden" role="status"></div>
           </div>
-
-          <!-- Card: Backup -->
-          <div class="card stack" id="sis-backup-card">
+          <div class="card stack">
             <h2>Backup</h2>
             <p>Baixa a configuração deste nó: válvulas, sensores, pinos, intertravamentos locais e coordenadas. <b>Não inclui a chave da rede.</b></p>
             <button type="button" id="sis-backup-btn" class="btn solid big">Baixar backup (.json)</button>
-            <span id="sis-backup-msg" class="muted"></span>
           </div>
-
-          <!-- Card: Restaurar -->
-          <div class="card stack" id="sis-restore-card">
+          <div class="card stack">
             <h2>Restaurar</h2>
-            <p>Reaplica um backup neste nó. Mantém o vínculo com o gateway; a config sobe de epoch e o gateway é avisado.</p>
-            <input type="file" id="sis-restore-file" accept="application/json" />
+            <p>Reaplica um backup neste nó. O vínculo com o gateway é mantido e ele é avisado da mudança.</p>
+            <label>Arquivo de backup <input type="file" id="sis-restore-file" accept=".json,application/json" /></label>
             <button type="button" id="sis-restore-btn" class="btn outline big">Restaurar backup</button>
-            <div id="sis-restore-msg" class="hidden fp-pulseopen"></div>
+            <div id="sis-restore-confirm" class="hidden"></div>
           </div>
-
-          <!-- Card: Reiniciar e resetar -->
-          <div class="card stack" id="sis-reboot-card">
+          <div class="card stack">
             <h2>Reiniciar e resetar</h2>
-            <button type="button" id="sis-reboot-btn" class="btn ghost">Reiniciar nó</button>
-            <span id="sis-reboot-msg" class="muted hidden"></span>
-            <div id="sis-reset-confirm" class="hidden"></div>
+            <div id="sis-note" class="fp-note hidden" role="status"></div>
+            <button type="button" id="sis-reboot-btn" class="btn ghost big">Reiniciar nó</button>
             <button type="button" id="sis-reset-btn" class="btn dangerline">Reset de fábrica</button>
+            <div id="sis-reset-confirm" class="hidden"></div>
           </div>
         </div>
       </div>
     </section>
   </main>
 
-  <nav class="tabs">
-    <button data-tab="node" class="tab active">Este&nbsp;nó</button>
-    <button data-tab="net" class="tab">Rede</button>
-    <button data-tab="survey" class="tab survey-tab">Cobertura</button>
-    <button data-tab="mais" class="tab node-mais hidden">Mais</button>
-    <button data-tab="svcclients" class="tab svc-only hidden">Clientes</button>
-    <button data-tab="svcnet" class="tab svc-only hidden">Rede&nbsp;(cli.)</button>
-    <button data-tab="svclog" class="tab svc-only hidden">Log</button>
-    <button data-tab="mais" class="tab svc-firmware hidden">Firmware</button>
+  <div id="toast" class="fp-toast" role="status" aria-live="polite"></div>
+
+  <nav class="tabs" aria-label="Seções">
+    <button type="button" data-tab="svcclients" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.5 2.5-6 6-6s6 2.5 6 6M16 5a3.5 3.5 0 0 1 0 6.5M18 14.5c2 .8 3 2.8 3 5.5"/></svg>Clientes</button>
+    <button type="button" data-tab="node" class="tab active" aria-current="page"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>Este&nbsp;nó</button>
+    <button type="button" data-tab="net" class="tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>Rede</button>
+    <button type="button" data-tab="svcnet" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>Rede</button>
+    <button type="button" data-tab="survey" class="tab survey-tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a5.7 5.7 0 0 0 0 8M16 8a5.7 5.7 0 0 1 0 8"/><circle cx="12" cy="12" r="1.5"/></svg>Cobertura</button>
+    <button type="button" data-tab="mais" class="tab node-mais"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Mais</button>
+    <button type="button" data-tab="svclog" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 11h7M9 15h7"/></svg>Registro</button>
+    <button type="button" data-tab="fw" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>Firmware</button>
   </nav>
 
   <script>if(new URLSearchParams(location.search).has('mock')){document.write('<script src="/irrigacao/dev/mock.js"><\/script>');}</script>

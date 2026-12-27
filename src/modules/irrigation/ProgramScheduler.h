@@ -41,7 +41,9 @@ class ProgramScheduler {
     // Id de um programa que venceu na fila sem rodar (0 = nenhum). Consome.
     uint8_t takeSkipped();
     void abort(); // glue fecha a zona corrente antes (usa currentZone())
+    void dropQueued(); // desiste dos programas à espera na fila; saem por takeSkipped()
     uint8_t currentZone() const { return running() ? curZone : 0; }
+    uint32_t remainingS(uint32_t epochLocalSecs) const; // resto da etapa corrente; 0 = nada em execução ou sem relógio
     size_t serialize(uint8_t *buf, size_t cap) const;
     bool deserialize(const uint8_t *buf, size_t n);
 

@@ -73,6 +73,14 @@ void ValveController::setNumValves(uint8_t n)
     numValves = n;
 }
 
+uint32_t ValveController::remainingS(uint8_t id, uint32_t nowMs) const
+{
+    if (!isOpen(id))
+        return 0;
+    const int32_t leftMs = (int32_t)(slots[id].closeAtMs - nowMs);
+    return leftMs > 0 ? ((uint32_t)leftMs + 999) / 1000 : 1;
+}
+
 uint8_t ValveController::stateBitmap() const
 {
     uint8_t bm = 0;

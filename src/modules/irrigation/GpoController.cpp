@@ -54,6 +54,14 @@ void GpoController::allOff()
     }
 }
 
+uint32_t GpoController::remainingS(uint8_t id, uint32_t nowMs) const
+{
+    if (!isOn(id) || slots[id].offAtMs == 0)
+        return 0;
+    const int32_t leftMs = (int32_t)(slots[id].offAtMs - nowMs);
+    return leftMs > 0 ? ((uint32_t)leftMs + 999) / 1000 : 1;
+}
+
 uint8_t GpoController::states() const
 {
     uint8_t bm = 0;

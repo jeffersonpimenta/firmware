@@ -493,6 +493,84 @@ static void test_pump_start_falha_fecha_tudo()
     TEST_ASSERT_FALSE(e.pumpOn(1)); // bomba nunca ligou
 }
 
+// Stopping before the pump started used to switch the pump on just to switch it off again.
+static void test_stop_before_pump_start_never_starts_it()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.reset();
+    e.setDesired(1, 1, true, 600);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1);
+    e.setDesired(1, 1, false, 0);
+    tickNone(e, t, z, 6000); // the pump was due here
+    GroupEmit c = tick1(e, t, z, 14000);
+    TEST_ASSERT_EQUAL_UINT8(1, c.zoneId);
+    TEST_ASSERT_EQUAL_UINT8(0, c.action);
+    e.noteSent(NODE, 1, 0, 2);
+    e.onAck(NODE, 2);
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+}
+
+// The cycle used to end after the first close, leaving the other valves open.
+static void test_stop_closes_every_open_valve()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroup g = grp();
+    g.minOpen = g.maxOpen = 2;
+    HydraulicGroupTable t;
+    t.upsert(g);
+    HydraulicGroupEngine e;
+    e.reset();
+    e.setDesired(1, 1, true, 600);
+    e.setDesired(1, 2, true, 600);
+    for (uint32_t seq = 1; seq <= 3; seq++) { // two valves, then the pump
+        GroupEmit em = tick1(e, t, z, 6000 * seq);
+        e.noteSent(NODE, em.zoneId, 1, seq);
+        e.onAck(NODE, seq);
+    }
+    TEST_ASSERT_TRUE(e.pumpOn(1));
+    e.setDesired(1, 1, false, 0);
+    e.setDesired(1, 2, false, 0);
+    GroupEmit off = tick1(e, t, z, 100000);
+    TEST_ASSERT_EQUAL_UINT8(9, off.zoneId);
+    e.noteSent(NODE, 9, 0, 4);
+    e.onAck(NODE, 4);
+    GroupEmit c1 = tick1(e, t, z, 108000);
+    e.noteSent(NODE, c1.zoneId, 0, 5);
+    e.onAck(NODE, 5);
+    GroupEmit c2 = tick1(e, t, z, 109000);
+    TEST_ASSERT_EQUAL_UINT8(0, c2.action);
+    TEST_ASSERT_NOT_EQUAL(c1.zoneId, c2.zoneId);
+    e.noteSent(NODE, c2.zoneId, 0, 6);
+    e.onAck(NODE, 6);
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+}
+
+// A failed open is retried by renewing the current zone. After a stop there is nothing to renew.
+static void test_failed_open_after_stop_does_not_reopen()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.reset();
+    e.setDesired(1, 1, true, 600);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.setDesired(1, 1, false, 0);
+    e.onCmdFailed(NODE, 1, 1);
+    for (uint32_t ms = 25000; ms < 60000; ms += 1000)
+        tickNone(e, t, z, ms);
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -512,6 +590,9 @@ void setup()
     RUN_TEST(test_nack_bomba_nao_liga);
     RUN_TEST(test_pump_start_falha_fecha_tudo);
     RUN_TEST(test_getters_currentZone_openCount);
+    RUN_TEST(test_stop_before_pump_start_never_starts_it);
+    RUN_TEST(test_stop_closes_every_open_valve);
+    RUN_TEST(test_failed_open_after_stop_does_not_reopen);
     exit(UNITY_END());
 }
 void loop() {}

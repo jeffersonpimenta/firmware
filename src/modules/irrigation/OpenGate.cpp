@@ -34,3 +34,43 @@ OpenGate::Pending OpenGate::nextAdmittable() {
     Pending p = queue[qHead]; qHead = (qHead + 1) % MAX_QUEUE; qSize--;
     return p; // glue chama request(p.zoneId, p.durationS) em seguida p/ registrar a abertura
 }
+void OpenGate::dropQueued()
+{
+    qHead = qTail = qSize = 0;
+}
+
+bool CloseQueue::push(uint8_t zoneId, bool radio, uint8_t pumpZoneId, uint16_t drainS)
+{
+    if (has(zoneId))
+        return true;
+    if (zoneId == 0 || count >= MAX)
+        return false;
+    Item &it = items[count++];
+    it.zoneId = zoneId;
+    it.radio = radio;
+    it.pumpZoneId = pumpZoneId;
+    it.drainS = pumpZoneId ? drainS : 0; // sem bomba a esperar, fecha já
+    it.sinceMs = 0;
+    return true;
+}
+void CloseQueue::cancel(uint8_t zoneId)
+{
+    for (size_t i = 0; i < count; i++)
+        if (items[i].zoneId == zoneId) {
+            removeAt(i);
+            return;
+        }
+}
+bool CloseQueue::has(uint8_t zoneId) const
+{
+    for (size_t i = 0; i < count; i++)
+        if (items[i].zoneId == zoneId)
+            return true;
+    return false;
+}
+void CloseQueue::removeAt(size_t i)
+{
+    for (; i + 1 < count; i++)
+        items[i] = items[i + 1];
+    count--;
+}

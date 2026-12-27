@@ -4,23 +4,54 @@
 // window.fetch antes deste arquivo ser executado.
 'use strict';
 
-// Gateway helper — usa a constante API definida pelo app que carrega este arquivo.
-// getJson: retorna o JSON parseado diretamente (compatível com app.js).
-async function getJson(path) {
-  const r = await fetch(API + path);
-  if (!r.ok) throw new Error(r.status);
-  return r.json();
+// O ESP32 atende só 3 conexões: no máximo 2 GETs por vez, sobra 1 para comandos.
+const getAborts = new Set();
+const getQueue = [];
+let getActive = 0;
+
+// Cancela os GETs em curso e na fila (a tela que os pediu já saiu).
+function abortGets() {
+  getAborts.forEach((a) => a.abort());
 }
 
-// postJson: retorna { ok, body } (compatível com app.js).
+// Gateway helper — usa a constante API definida pelo app que carrega este arquivo.
+// getJson: retorna o JSON parseado diretamente; lança em erro HTTP, de rede ou após `ms` (10 s).
+async function getJson(path, ms) {
+  const ac = new AbortController();
+  getAborts.add(ac);
+  if (getActive >= 2) await new Promise((go) => getQueue.push(go));
+  else getActive++;
+  const t = setTimeout(() => ac.abort(), ms || 10000);
+  try {
+    if (ac.signal.aborted) throw new Error('cancelado');
+    const r = await fetch(API + path, { signal: ac.signal });
+    if (!r.ok) throw new Error(r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(t);
+    getAborts.delete(ac);
+    const next = getQueue.shift(); // passa a vaga adiante
+    if (next) next();
+    else getActive--;
+  }
+}
+
+// postJson: retorna { ok, status, body }; lança em erro de rede ou após 15 s.
 async function postJson(path, body) {
-  const r = await fetch(API + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const b = await r.json().catch(() => ({}));
-  return { ok: r.ok, body: b };
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), 15000);
+  try {
+    const r = await fetch(API + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ac.signal,
+    });
+    const b = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, body: b };
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 // Portal helper — recebe URL completa + options (compatível com portal/app.js).

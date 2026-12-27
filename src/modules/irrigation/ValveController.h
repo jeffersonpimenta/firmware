@@ -34,6 +34,7 @@ class ValveController
     void forceCloseAll(); // pulsa TODOS incondicionalmente (uso: boot após reset com solenóide latching aberto)
     void tick(uint32_t nowMs); // fecha válvulas com timer expirado
     bool isOpen(uint8_t id) const { return id < numValves && slots[id].open; }
+    uint32_t remainingS(uint8_t id, uint32_t nowMs) const; // até o fail-safe fechar (>= 1 se aberta); 0 = fechada
     uint8_t stateBitmap() const;
     void setBatteryLockout(bool locked) { batteryLockout = locked; }
     void setBlocked(uint8_t mask) { blocked = mask; } // intertravamento local: impede abrir e renovar

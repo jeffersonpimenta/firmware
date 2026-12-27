@@ -6,18 +6,21 @@ const elStub = () => ({
   addEventListener() {}, removeEventListener() {},
   classList: { add() {}, remove() {}, toggle() { return false; } },
   querySelectorAll() { return []; }, querySelector() { return null; },
+  setAttribute() {}, focus() {},
   appendChild() {}, replaceWith() {}, scrollIntoView() {},
   set innerHTML(_) {}, get innerHTML() { return ''; },
   dataset: {}, textContent: '', firstElementChild: null,
 });
-global.document = { getElementById: elStub, querySelectorAll: () => [], createElement: elStub };
+global.document = { getElementById: elStub, querySelectorAll: () => [], createElement: elStub, addEventListener() {}, body: elStub() };
+global.abortGets = () => {}; // vem do api.js no navegador
+global.getJson = () => Promise.resolve([]);
 global.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
 global.window = { location: { search: '' } }; global.location = { search: '' };
 global.confirm = () => true; global.alert = () => {};
 
 // Captura as funções puras (eval estrito não vaza declarações; Object.assign no fim, mesmo escopo).
 global.L = {};
-eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, polarityText, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
+eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
 
 const stations = [
   { node: 0xa1b2c3d4, name: 'Horta Norte' },
@@ -36,16 +39,26 @@ let fail = 0;
 const t = (cond, msg) => { if (!cond) { console.error('FAIL:', msg); fail++; } };
 
 // ---- helpers puros de valor ----
-t(L.fmtDur(300) === '5m', 'fmtDur 300 -> 5m');
-t(L.fmtDur(90) === '90s', 'fmtDur 90 -> 90s');
-t(L.fmtDur(3600) === '1h', 'fmtDur 3600 -> 1h');
-t(L.fmtDur(0) === '0s', 'fmtDur 0 -> 0s');
+t(L.fmtDur(300) === '5 min', 'fmtDur 300');
+t(L.fmtDur(90) === '90 s', 'fmtDur 90');
+t(L.fmtDur(3600) === '1 h', 'fmtDur 3600');
+t(L.fmtDur(0) === '0 s', 'fmtDur 0');
+t(L.fmtLeft(9) === '9 s' && L.fmtLeft(245) === '4:05' && L.fmtLeft(4800) === '1 h 20 min', 'fmtLeft');
 t(L.sensorName(sensors, 0xa1b2c3d4, 1) === 'Nível', 'sensorName resolve nome');
 t(L.sensorName(sensors, 0xa1b2c3d4, 9) === 's9', 'sensorName fallback s{idx}');
 t(L.zoneName(zones, 3) === 'Pastagem', 'zoneName resolve nome');
 t(L.zoneName(zones, 99) === 'zona 99', 'zoneName fallback');
-t(L.polarityText(true).startsWith('ATIVA'), 'polarityText true -> ATIVA');
-t(L.polarityText(false).startsWith('INATIVA'), 'polarityText false -> INATIVA');
+t(L.nextId(zones) === 2 && L.nextId([]) === 1, 'nextId: menor id livre, nunca 0 (o gateway recusa)');
+
+// ---- tempo: sempre no relógio e fuso do gateway ----
+t(L.posixHours('<-03>3') === -3 && L.posixHours('GMT0') == 0 && L.posixHours('') === 0, 'posixHours');
+t(L.fmtEpoch(0) === 'sem relógio', 'fmtEpoch sem relógio');
+t(L.fmtEpoch(Date.UTC(2026, 0, 2, 6, 5) / 1000) === '02/01/2026 06:05', 'fmtEpoch: epoch local, sem somar fuso');
+const seg0600 = new Date(Date.UTC(2026, 0, 5, 6, 0)); // segunda-feira
+t(L.nextFireMinutes(127, 420, seg0600) === 60, 'próxima: hoje');
+t(L.nextFireMinutes(127, 360, seg0600) === 1440, 'próxima: já passou, amanhã');
+t(L.nextFireMinutes(2, 300, seg0600) === 7 * 1440 - 60, 'próxima: só segunda, semana que vem');
+t(L.nextFireMinutes(0, 300, seg0600) === Infinity, 'próxima: sem dias nunca roda');
 
 // ---- nvDigitalSensors: só tipo 0 ----
 const digs = L.nvDigitalSensors(sensors, 0xa1b2c3d4);
@@ -53,62 +66,34 @@ t(digs.length === 1 && digs[0].nome === 'Nível', 'nvDigitalSensors filtra só d
 t(L.nvDigitalSensors(sensors, 0xd1e2f3a4).length === 0, 'nvDigitalSensors vazio p/ nó sem sensores');
 
 // ---- card da lista ----
-const card = L.nvCardHtml(rule, stations, zones, sensors);
+const d = { stations, zones, sensors, rules: [rule] };
+const card = L.nvCardHtml(rule, d);
 t(card.includes('Horta Norte') && card.includes('Nível'), 'card mostra estação/boia');
-t(card.includes('Horta') && card.includes('ativa'), 'card mostra bomba e polaridade');
-t(card.includes('min 5m/10m') && card.includes('sem sinal 1h'), 'card mostra durações formatadas');
-t(card.includes('lvl-cardbody'), 'card tem corpo do card');
-t(card.includes('data-nedit="1"'), 'card é clicável p/ editar (data-nedit)');
+t(card.includes('Liga Horta quando a boia está ativa'), 'card mostra bomba e polaridade');
+t(card.includes('ligada 5 min, desligada 10 min') && card.includes('após 1 h sem sinal'), 'card mostra durações formatadas');
+t(card.includes('data-nedit="1"') && card.includes('role="button"'), 'card editável, também por teclado');
 t(!/0x[0-9a-f]+/.test(card), 'card não mostra hex cru quando há nomes');
-
-// XSS / escaping (constraint esc())
-const xssSensors = [{ node: 0xa1b2c3d4, sensores: [{ idx: 1, nome: '<img onerror=1>', tipo: 0 }] }];
-const xssCard = L.nvCardHtml({ id: 9, sensorNode: 0xa1b2c3d4, sensorIdx: 1, ligaQuandoAtivo: true, targetZoneId: 1, minOnS: 30, minOffS: 30, staleTimeoutS: 90, mensagem: '' }, stations, zones, xssSensors);
+const xss = [{ node: 0xa1b2c3d4, sensores: [{ idx: 1, nome: '<img onerror=1>', tipo: 0 }] }];
+const xssCard = L.nvCardHtml(rule, { ...d, sensors: xss });
 t(xssCard.includes('&lt;img onerror=1&gt;') && !xssCard.includes('<img onerror=1>'), 'card escapa nome de sensor (XSS)');
 
 // ---- tela lista ----
-const listHtml = L.nvListHtml({ stations, zones, sensors, rules: [rule] });
-t(listHtml.includes('Controle de nível') && listHtml.includes('+ Nova regra'), 'lista tem título + botão nova');
-t(listHtml.includes('data-nedit="1"'), 'lista renderiza o card da regra');
-const listEmpty = L.nvListHtml({ stations, zones, sensors, rules: [] });
-t(listEmpty.includes('Nenhuma regra de nível.'), 'lista vazia');
-const listFull = L.nvListHtml({ stations, zones, sensors, rules: [rule, rule, rule, rule] });
+const listHtml = L.nvListHtml(d);
+t(listHtml.includes('+ Nova regra') && listHtml.includes('data-nedit="1"'), 'lista: botão nova + card');
+t(L.nvListHtml({ ...d, rules: [] }).includes('Nenhuma regra de nível.'), 'lista vazia');
+const listFull = L.nvListHtml({ ...d, rules: [rule, rule, rule, rule] });
 t(listFull.includes('Limite de 4 regras atingido.') && !listFull.includes('+ Nova regra'), 'lista no limite esconde nova regra');
 
-// ---- tela edição (editando) ----
-const draftEdit = { id: 1, sensorNode: 0xa1b2c3d4, sensorIdx: 1, ligaQuandoAtivo: true, targetZoneId: 1, minOnS: 300, minOffS: 600, staleTimeoutS: 600, mensagem: 'oi', advancedOpen: true };
-const uiPlain = { errors: [], deleteConfirm: false };
-const editHtml = L.nvEditHtml(draftEdit, { stations, zones, sensors }, uiPlain);
-t(editHtml.includes('Editar regra'), 'edição: título editar');
-t(editHtml.includes(`lvl-pill sel" data-nvst="${A}"`), 'edição: estação selecionada marcada');
-t(editHtml.includes('lvl-pill sel" data-nvboia="1"'), 'edição: boia selecionada marcada');
-t(editHtml.includes('Nível') && !editHtml.includes('Pressão'), 'edição: boia lista só digitais');
-t(editHtml.includes('lvl-polbtn sel" data-nvpol="1"'), 'edição: polaridade ativa marcada');
-t(editHtml.includes('lvl-pill sel" data-nvzone="1"'), 'edição: bomba selecionada marcada');
-t(editHtml.includes('reservatório baixo'), 'edição: hint de polaridade');
-t(editHtml.includes('2/23'), 'edição: contador de mensagem');
-t(editHtml.includes('Excluir regra'), 'edição de regra existente tem excluir');
-
-// polaridade inativa
-const editInativa = L.nvEditHtml({ ...draftEdit, ligaQuandoAtivo: false }, { stations, zones, sensors }, uiPlain);
-t(editInativa.includes('lvl-polbtn sel" data-nvpol="0"'), 'edição: polaridade inativa marcada');
-
-// boia inexistente (nó sem sensores digitais)
-const editSemBoia = L.nvEditHtml({ ...draftEdit, sensorNode: 0xd1e2f3a4, sensorIdx: '' }, { stations, zones, sensors }, uiPlain);
-t(editSemBoia.includes('Nenhuma boia (sensor digital) nesta estação.'), 'edição: estado sem boia');
-
-// caixa de erros
-const editErro = L.nvEditHtml(draftEdit, { stations, zones, sensors }, { errors: ['Selecione a bomba a ser acionada.'], deleteConfirm: false });
-t(editErro.includes('lvl-errbox') && editErro.includes('Selecione a bomba a ser acionada.'), 'edição: caixa de erros');
-
-// confirmação de exclusão inline
-const editDel = L.nvEditHtml(draftEdit, { stations, zones, sensors }, { errors: [], deleteConfirm: true });
-t(editDel.includes('Excluir esta regra de nível?'), 'edição: confirmação de exclusão inline');
-
-// nova regra
-const draftNew = { id: 0, sensorNode: 0xa1b2c3d4, sensorIdx: 1, ligaQuandoAtivo: true, targetZoneId: null, minOnS: 60, minOffS: 60, staleTimeoutS: 600, mensagem: '', advancedOpen: false };
-const editNew = L.nvEditHtml(draftNew, { stations, zones, sensors }, uiPlain);
-t(editNew.includes('Nova regra') && !editNew.includes('Excluir regra'), 'nova regra: título + sem excluir');
+// ---- formulário ----
+const edit = L.nvEditHtml(rule, d);
+t(edit.includes(`pill active" data-set="sensorNode:${A}"`), 'edição: estação selecionada');
+t(edit.includes('pill active" data-set="sensorIdx:1"'), 'edição: boia selecionada');
+t(edit.includes('Nível') && !edit.includes('Pressão'), 'edição: boia lista só digitais');
+t(edit.includes('seg active" data-set="ligaQuandoAtivo:1"'), 'edição: polaridade ativa');
+t(edit.includes('pill active" data-set="targetZoneId:1"'), 'edição: bomba selecionada');
+t(edit.includes('Reservatório baixo'), 'edição: explica a polaridade');
+t(L.nvEditHtml({ ...rule, ligaQuandoAtivo: false }, d).includes('seg active" data-set="ligaQuandoAtivo:0"'), 'edição: polaridade inativa');
+t(L.nvEditHtml({ ...rule, sensorNode: 0xd1e2f3a4, sensorIdx: '' }, d).includes('Nenhuma boia (sensor digital) nesta estação.'), 'edição: estado sem boia');
 
 if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }
 console.log('OK: helpers de nível');

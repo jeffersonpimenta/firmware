@@ -118,6 +118,40 @@ static void test_every_zone_can_be_pending_at_once()
         TEST_ASSERT_TRUE(t.track(z, z, z, 0, 0, 3, 0, 0, 0));
 }
 
+// The gateway counts a zone's time from the transmission the station answered, so a resend moves the start.
+static void test_sent_time_follows_the_last_resend()
+{
+    CommandTracker t;
+    CommandTracker::Retry c;
+    uint32_t sentAt = 0;
+    t.track(100, 0x11, 7, 1, 600, 3, 1000, 2, 1);
+    TEST_ASSERT_TRUE(t.peekSent(0x11, 100, c, sentAt));
+    TEST_ASSERT_EQUAL_UINT32(1000, sentAt);
+    t.retrack(101, t.poll(9000), 9000);
+    TEST_ASSERT_FALSE(t.peekSent(0x11, 100, c, sentAt));
+    TEST_ASSERT_TRUE(t.peekSent(0x11, 101, c, sentAt));
+    TEST_ASSERT_EQUAL_UINT32(9000, sentAt);
+    TEST_ASSERT_EQUAL_UINT16(600, c.durationS);
+    TEST_ASSERT_EQUAL_UINT8(1, c.action);
+    TEST_ASSERT_EQUAL_UINT8(2, c.index);
+    TEST_ASSERT_EQUAL_UINT8(1, c.tipo);
+}
+
+// A close waiting its turn must not be undone by the retry of an older, unanswered open.
+static void test_dropOpen_stops_the_retry_but_keeps_closes()
+{
+    CommandTracker t;
+    t.track(100, 0x11, 1, 1, 600, 3, 0, 0, 0);
+    t.track(101, 0x11, 2, 0, 0, 3, 0, 1, 0);
+    TEST_ASSERT_EQUAL_UINT(2, t.pendingCount());
+    t.dropOpen(0x11, 0, 0);
+    t.dropOpen(0x11, 1, 0); // a close
+    TEST_ASSERT_EQUAL_UINT(1, t.pendingCount());
+    auto r = t.poll(8000);
+    TEST_ASSERT_EQUAL(What::RESEND, r.what);
+    TEST_ASSERT_EQUAL_UINT8(2, r.zoneId);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -132,6 +166,8 @@ void setup()
     RUN_TEST(test_other_outputs_of_the_node_keep_their_retry);
     RUN_TEST(test_pending_command_of_an_output_can_be_looked_up);
     RUN_TEST(test_every_zone_can_be_pending_at_once);
+    RUN_TEST(test_sent_time_follows_the_last_resend);
+    RUN_TEST(test_dropOpen_stops_the_retry_but_keeps_closes);
     exit(UNITY_END());
 }
 

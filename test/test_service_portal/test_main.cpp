@@ -325,6 +325,50 @@ static void test_buildServiceLog()
     TEST_ASSERT_NOT_NULL(strstr(buf, "},{")); // duas entradas separadas por vírgula
 }
 
+// The portal polls a config read until the station answers. Every poll used to transmit again and restart the
+// fragment reassembly, so a slow answer never completed.
+static void test_config_read_polls_do_not_resend()
+{
+    ConfigReadState r;
+    const uint32_t t0 = 0xFFFFFF00u; // crosses the millis() wrap
+    TEST_ASSERT_TRUE(r.sendDue(0x11, t0));
+    TEST_ASSERT_TRUE(r.sent(0x11, t0));
+    TEST_ASSERT_FALSE(r.sendDue(0x11, t0 + ConfigReadState::RETRY_MS - 1));
+    TEST_ASSERT_TRUE(r.sendDue(0x11, t0 + ConfigReadState::RETRY_MS));
+    TEST_ASSERT_FALSE(r.sent(0x11, t0 + ConfigReadState::RETRY_MS)); // same read: received fragments are kept
+    TEST_ASSERT_TRUE(r.expects(0x11));
+    TEST_ASSERT_FALSE(r.expects(0x22));
+    TEST_ASSERT_TRUE(r.sendDue(0x22, t0 + 1)); // another station
+    TEST_ASSERT_TRUE(r.sent(0x22, t0 + 1));
+}
+
+static void test_config_read_can_be_repeated_on_purpose()
+{
+    ConfigReadState r;
+    r.sent(0x11, 0);
+    TEST_ASSERT_FALSE(r.ready(0x11));
+    r.received(4000);
+    TEST_ASSERT_TRUE(r.fresh(0x11, 5000));
+    TEST_ASSERT_FALSE(r.ready(0x22));
+    TEST_ASSERT_FALSE(r.expects(0x11)); // answer to a retry, arriving late
+    const uint32_t later = 4000 + ConfigReadState::FRESH_MS;
+    TEST_ASSERT_FALSE(r.fresh(0x11, later));
+    TEST_ASSERT_TRUE(r.ready(0x11)); // still good to save the edit in progress
+    TEST_ASSERT_TRUE(r.sendDue(0x11, later));
+}
+
+// Saving bumps the epoch; reusing the old copy would send the same epoch twice and the station would ignore it.
+static void test_config_write_requires_a_new_read()
+{
+    ConfigReadState r;
+    r.sent(0x11, 0);
+    r.received(1000);
+    r.invalidate();
+    TEST_ASSERT_FALSE(r.ready(0x11));
+    TEST_ASSERT_FALSE(r.expects(0x11));
+    TEST_ASSERT_TRUE(r.sendDue(0x11, 1001));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -343,6 +387,9 @@ void setup()
     RUN_TEST(test_parseNodeConfigReq);
     RUN_TEST(test_parseNodeAction);
     RUN_TEST(test_buildServiceLog);
+    RUN_TEST(test_config_read_polls_do_not_resend);
+    RUN_TEST(test_config_read_can_be_repeated_on_purpose);
+    RUN_TEST(test_config_write_requires_a_new_read);
     exit(UNITY_END());
 }
 void loop() {}

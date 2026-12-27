@@ -189,6 +189,20 @@ static void test_blocked_valve_rejects_open_and_renewal_but_closes()
     TEST_ASSERT_EQUAL(ValveController::Result::OK, vc.open(0, 60, 0, 62000));
 }
 
+static void test_remaining_time_counts_down_across_millis_wrap()
+{
+    MockDriver d;
+    ValveController vc(d, 2);
+    TEST_ASSERT_EQUAL_UINT32(0, vc.remainingS(0, 0));
+    vc.open(0, 60, 0, 0xFFFFF000u);
+    TEST_ASSERT_EQUAL_UINT32(60, vc.remainingS(0, 0xFFFFF000u));
+    TEST_ASSERT_EQUAL_UINT32(30, vc.remainingS(0, 0xFFFFF000u + 30000));
+    TEST_ASSERT_EQUAL_UINT32(1, vc.remainingS(0, 0xFFFFF000u + 60500)); // due, not ticked yet: still open
+    vc.close(0);
+    TEST_ASSERT_EQUAL_UINT32(0, vc.remainingS(0, 0xFFFFF000u + 30000));
+    TEST_ASSERT_EQUAL_UINT32(0, vc.remainingS(7, 0)); // no such valve
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -207,6 +221,7 @@ void setup()
     RUN_TEST(test_setNumValves_growPulsesNewClosed);
     RUN_TEST(test_explicit_close_always_pulses);
     RUN_TEST(test_blocked_valve_rejects_open_and_renewal_but_closes);
+    RUN_TEST(test_remaining_time_counts_down_across_millis_wrap);
     exit(UNITY_END());
 }
 

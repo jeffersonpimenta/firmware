@@ -13,6 +13,7 @@
 #include "modules/irrigation/WeatherConfig.h"
 #include "modules/irrigation/WeatherForecast.h"
 #include "modules/irrigation/WeatherRuleTable.h"
+#include "modules/irrigation/ZoneFeedback.h" // ZoneLive
 #include <cstddef>
 #include <cstdint>
 
@@ -65,7 +66,9 @@ struct OverviewCtx {
     uint32_t pairingNodeId = 0;
     uint16_t pairingSecondsLeft = 0;
     uint8_t runningZoneId = 0;
-    uint16_t runningRemainMin = 0;
+    uint32_t runningRemainS = 0; // resto da etapa do programa (runningRemainMin sai daqui, arredondado para cima)
+    uint8_t openCount = 0;       // zonas abertas agora, qualquer que seja a origem
+    uint32_t nowEpoch = 0;       // UTC do gateway; 0 = sem relógio
     uint32_t selfNode = 0; // node do próprio gateway (p/ opção "Gateway (local)" no form de zona)
 };
 size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap);
@@ -105,6 +108,7 @@ struct StationView {
     uint32_t node = 0;
     const char *name = "";
     SyncState sync = SyncState::SINCRONIZADA;
+    bool heard = false; // false = nunca ouvida desde o boot (secsSinceHeard fica 0)
     uint32_t secsSinceHeard = 0;
     uint16_t vbatCentiV = 0;
     uint16_t vpanelCentiV = 0;
@@ -124,7 +128,8 @@ struct StationView {
 };
 size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap);
 
-size_t buildZones(const ZoneTable &zones, char *buf, size_t cap);
+// live[i] = estado ao vivo de zoneAt(i); nullptr omite aberta/restanteS (backup: só configuração).
+size_t buildZones(const ZoneTable &zones, const ZoneLive *live, char *buf, size_t cap);
 size_t buildPrograms(const ProgramScheduler &sched, char *buf, size_t cap);
 
 struct ParseError {
@@ -167,7 +172,7 @@ ParseResult parseProgramUpsert(const char *json, size_t len, Program &out);
 ParseResult parseProgramToggle(const char *json, size_t len, uint8_t &outId, bool &outEnabled);
 ParseResult parseProgramDelete(const char *json, size_t len, uint8_t &outId);
 
-enum class CmdKind : uint8_t { NONE, PULSE_TEST, OPEN, CLOSE, ACK_ALERT, APPROVE_PAIRING };
+enum class CmdKind : uint8_t { NONE, PULSE_TEST, OPEN, CLOSE, ACK_ALERT, APPROVE_PAIRING, CLOSE_ALL };
 struct WebCommand {
     CmdKind kind = CmdKind::NONE;
     uint8_t zoneId = 0;

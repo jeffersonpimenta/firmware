@@ -60,4 +60,41 @@ ParseResult parseNodeAction(const char *json, size_t len, NodeAction &out);
 // {"log":[ <linha>, <linha>, … ]} — cada linha é um objeto JSON já pronto (raw).
 size_t buildServiceLog(IServiceLogReader &reader, size_t maxLines, char *buf, size_t cap);
 
+// Leitura da config de um nó pelo device SERVICO. O portal consulta em laço até a resposta chegar: só a primeira
+// consulta (ou uma sem resposta há RETRY_MS) transmite, senão cada uma recomeçaria a remontagem dos fragmentos.
+class ConfigReadState
+{
+  public:
+    static constexpr uint32_t RETRY_MS = 15000;
+    static constexpr uint32_t FRESH_MS = 20000; // depois disto, um novo "Ler" consulta o nó de novo
+
+    bool ready(uint32_t n) const { return have && n == node; }
+    bool fresh(uint32_t n, uint32_t nowMs) const { return ready(n) && (uint32_t)(nowMs - atMs) < FRESH_MS; }
+    bool sendDue(uint32_t n, uint32_t nowMs) const { return !(pending && n == node && (uint32_t)(nowMs - atMs) < RETRY_MS); }
+    // Pedido transmitido. true = leitura nova (descartar fragmentos); false = repetição da mesma.
+    bool sent(uint32_t n, uint32_t nowMs)
+    {
+        const bool isNew = !pending || n != node;
+        node = n;
+        atMs = nowMs;
+        pending = true;
+        have = false;
+        return isNew;
+    }
+    bool expects(uint32_t from) const { return pending && from == node; }
+    void received(uint32_t nowMs)
+    {
+        atMs = nowMs;
+        pending = false;
+        have = true;
+    }
+    void invalidate() { have = pending = false; } // a config lida deixou de ser a do nó
+
+  private:
+    uint32_t node = 0;
+    uint32_t atMs = 0; // envio, se pending; chegada, se have
+    bool pending = false;
+    bool have = false;
+};
+
 } // namespace IrrigationWeb

@@ -512,6 +512,46 @@ static void test_buildOtaStatus_json()
     TEST_ASSERT_TRUE(contains(buf2, "\"canArm\":false"));
 }
 
+static void test_buildNodeState_valve_remaining()
+{
+    NodeStateCtx c = {};
+    c.numValves = 3;
+    c.valveStates = 0b010;
+    c.valveRemainS[1] = 9;
+    c.valveRemainS[3] = 7; // beyond numValves: not sent
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildNodeState(c, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(contains(buf, "\"valveRemainS\":[0,9,0]"));
+}
+
+// hNode builds on a 512-byte stack buffer; the name is the 4-character short name.
+static void test_buildNodeState_worst_case_fits_handler_buffer()
+{
+    NodeStateCtx c = {};
+    c.role = c.numGpos = c.valveStates = c.gpoStates = c.flags = 0xFF;
+    c.numValves = 8;
+    c.name = "\"\"\"\"";
+    c.boundGateway = c.configEpoch = c.apSecondsLeft = c.uptimeS = c.nowEpoch = 0xFFFFFFFF;
+    c.vbatCentiV = c.vpanelCentiV = 0xFFFF;
+    for (auto &s : c.valveRemainS)
+        s = 0xFFFF;
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildNodeState(c, buf, sizeof(buf)));
+}
+
+static void test_parseValveClose()
+{
+    uint8_t id = 0xFF;
+    const char *ok = "{\"valveId\":0}", *last = "{\"valveId\":7}", *high = "{\"valveId\":8}", *none = "{}";
+    TEST_ASSERT_TRUE(parseValveClose(ok, strlen(ok), id).ok);
+    TEST_ASSERT_EQUAL_UINT8(0, id);
+    TEST_ASSERT_TRUE(parseValveClose(last, strlen(last), id).ok);
+    TEST_ASSERT_EQUAL_UINT8(7, id);
+    TEST_ASSERT_FALSE(parseValveClose(high, strlen(high), id).ok);
+    TEST_ASSERT_FALSE(parseValveClose(none, strlen(none), id).ok);
+    TEST_ASSERT_EQUAL_UINT8(7, id);
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -557,6 +597,9 @@ void setup()
     RUN_TEST(test_otaArmAllowed_gate);
     RUN_TEST(test_parseOtaArm_optional_hash);
     RUN_TEST(test_buildOtaStatus_json);
+    RUN_TEST(test_buildNodeState_valve_remaining);
+    RUN_TEST(test_buildNodeState_worst_case_fits_handler_buffer);
+    RUN_TEST(test_parseValveClose);
     UNITY_END();
 }
 

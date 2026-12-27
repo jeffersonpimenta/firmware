@@ -75,5 +75,120 @@ STATE.stations.forEach((s, i) => {
   );
 });
 
-if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }
-console.log('OK: mock levels consistente');
+// ---- Estado ao vivo (mesmo contrato do firmware), com relógio falso ----
+let clockMs = 1800000000000;
+Date.now = () => clockMs;
+global.setTimeout = (fn) => { fn(); return 0; }; // sem a latência artificial
+global.location = { search: '?mock=1' };
+global.window = { fetch: null };
+console.log = ((log) => (...a) => { if (!String(a[0]).startsWith('[MOCK]')) log(...a); })(console.log);
+new Function(mockCode)();
+const get = async (url) => (await window.fetch(url)).json();
+const post = async (url, body) => {
+  const r = await window.fetch(url, { method: 'POST', body: JSON.stringify(body) });
+  return { status: r.status, ...(await r.json()) };
+};
+const zone = async (id) => (await get('/api/gateway/zones')).find((z) => z.id === id);
+const command = (body) => post('/api/gateway/command', body);
+
+async function testLiveState() {
+  const zones = await get('/api/gateway/zones');
+  check(zones.every((z) => typeof z.aberta === 'boolean' && Number.isInteger(z.restanteS)), 'zones: aberta/restanteS em todas');
+  let ov = await get('/api/gateway/overview');
+  check(ov.running && ov.runningZoneId === 1 && ov.runningRemainS === 840 && ov.runningRemainMin === 14, 'overview: programa com restante');
+  check(ov.openCount === zones.filter((z) => z.aberta).length && ov.openCount > 0, 'overview: openCount = zonas abertas');
+  check(ov.nowEpoch === clockMs / 1000, 'overview: nowEpoch');
+
+  // Zona livre por rádio não existe no mock inicial além do gateway: cria uma.
+  await post('/api/gateway/zones', { id: 20, name: 'Livre', node: 0x12345678, tipo: 1, index: 0, maxMin: 5, padraoMin: 2, aberta: true });
+  check((await zone(20)).aberta === false, 'zona nova não nasce aberta');
+  await command({ kind: 'open', zoneId: 20, durationS: 3600 });
+  check((await zone(20)).aberta === false, 'comando sem ACK não aparece como aberta');
+  clockMs += 1000;
+  let z = await zone(20);
+  check(z.aberta && z.restanteS === 299, `aberta com contagem limitada ao maxMin (${z.restanteS})`);
+  clockMs += 60000;
+  check((await zone(20)).restanteS === 239, 'restanteS desce com o tempo');
+  check((await get('/api/gateway/overview')).runningZoneId === 1, 'abertura manual não vira programa');
+  await command({ kind: 'close', zoneId: 20 });
+  clockMs += 1000;
+  z = await zone(20);
+  check(!z.aberta && z.restanteS === 0, 'close limpa aberta/restanteS');
+  await command({ kind: 'open', zoneId: 20, durationS: 60 });
+  clockMs += 60000;
+  check((await zone(20)).aberta === false, 'fecha sozinha no fim do tempo');
+
+  await command({ kind: 'open', zoneId: 9, durationS: 600 });
+  check((await zone(9)).aberta, 'saída do próprio gateway abre na hora');
+  const all = await command({ kind: 'close_all' });
+  check(all.ok === true && all.sent === 3, `close_all: ok/sent (${JSON.stringify(all)})`);
+  clockMs += 1000;
+  check(!(await zone(4)).aberta && (await zone(1)).aberta, 'close_all: bomba do grupo desliga antes da válvula');
+  clockMs += 3000;
+  ov = await get('/api/gateway/overview');
+  check(ov.openCount === 0 && !ov.running && ov.runningRemainS === 0 && ov.runningRemainMin === 0, 'close_all: nada aberto nem em execução');
+  check((await command({ kind: 'close_all' })).sent === 0, 'close_all sem nada aberto: sent 0');
+  check((await command({ kind: 'open', zoneId: 99, durationS: 60 })).status === 400, 'zona inexistente: 400');
+
+  const st = await get('/api/gateway/stations');
+  check(st.every((s) => typeof s.heard === 'boolean'), 'stations: heard em todas');
+  check(st.some((s) => !s.heard && s.secsSinceHeard === 0), 'stations: há uma nunca ouvida');
+
+  let n = await get('/api/node/node');
+  check(n.valveRemainS.length === n.numValves && n.valveRemainS[1] === 0 && !(n.valveStates & 2), 'node: valveRemainS por válvula');
+  check((await post('/api/node/node/pulse', { valveId: 1, durationS: 10 })).ok, 'node: pulso aceito');
+  clockMs += 4000;
+  n = await get('/api/node/node');
+  check(n.valveRemainS[1] === 6 && (n.valveStates & 2) !== 0, 'node: valveRemainS desce após o pulso');
+  check((await post('/api/node/node/close', { valveId: 1 })).ok, 'node: close aceito');
+  n = await get('/api/node/node');
+  check(n.valveRemainS[1] === 0 && !(n.valveStates & 2), 'node: close zera');
+  const bad = await post('/api/node/node/close', { valveId: 8 });
+  check(bad.status === 400 && Array.isArray(bad.errors), 'node: close com valveId inválido dá 400');
+
+  // Telas de serviço e firmware do portal do nó.
+  await post('/api/node/node/pulse', { valveId: 0, durationS: 10 });
+  let ota = await get('/api/node/ota/status');
+  check(ota.cycleActive === true && ota.canArm === false, 'ota: válvula aberta impede atualizar');
+  await post('/api/node/node/close', { valveId: 0 });
+  ota = await get('/api/node/ota/status');
+  check(ota.canArm === true && typeof ota.fwVersion === 'string' && ota.loaderPresent && ota.loaderBle, 'ota: pronto');
+  const { log } = await get('/api/node/service/log');
+  check(log.every((e, i) => !i || e.up >= log[i - 1].up), 'service/log: mais antigo primeiro');
+  const read = () => post('/api/node/service/node/config/read', { node: '!e5f6a7b8' });
+  const write = () => post('/api/node/service/node/config/write', { node: '!e5f6a7b8', route: 'direct', config: { hbMinutes: 25 } });
+  check((await write()).status === 409, 'config/write sem leitura: 409');
+  let cfg = await read();
+  check(cfg.status === 202 && cfg.pending === true, 'config/read: pendente até o nó responder');
+  clockMs += 5000;
+  cfg = await read();
+  check(cfg.status === 200 && cfg.configEpoch === 17 && cfg.pinsHbridgeA.length === 8 && cfg.sensores.length === 4, 'config/read: corpo completo');
+  check((await write()).ok && (await write()).status === 409, 'config/write exige nova leitura depois de gravar');
+  await read();
+  clockMs += 5000;
+  cfg = await read();
+  check(cfg.hbMinutes === 25 && cfg.configEpoch === 18, 'config/read devolve a versão gravada');
+
+  // O mock recusa o que o firmware recusa: sem id a UI não pode contar com numeração automática.
+  const zona = { id: 0, name: 'Nova', node: 0xa1b2c3d4, tipo: 0, index: 3, maxMin: 60, padraoMin: 10 };
+  const prog = { id: 0, enabled: false, daysMask: 1, startMinute: 360, steps: [{ zoneId: 1, durationMin: 5 }] };
+  for (const [url, b] of [['/api/gateway/zones', zona], ['/api/gateway/programs', prog]]) {
+    const semId = { ...b };
+    delete semId.id;
+    for (const bad of [b, semId]) {
+      const r = await post(url, bad);
+      check(r.status === 400 && r.errors.length === 1, url + ': id 0 ou ausente recusado');
+    }
+    check((await post(url, { ...b, id: 200 })).ok === true, url + ': id válido aceito');
+  }
+  const { nowEpoch } = await get('/api/gateway/overview');
+  const { updatedEpoch } = await get('/api/gateway/weather/status');
+  check(nowEpoch - updatedEpoch === 3 * 3600, 'clima: updatedEpoch em hora local');
+}
+
+testLiveState()
+  .catch((e) => { console.error(e); fail++; })
+  .then(() => {
+    if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }
+    console.log('OK: mock consistente');
+  });

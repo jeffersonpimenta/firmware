@@ -17,6 +17,11 @@ size_t buildNodeState(const NodeStateCtx &ctx, char *buf, size_t cap)
     w.keyNum("numValves", ctx.numValves);
     w.keyNum("numGpos", ctx.numGpos);
     w.keyNum("valveStates", ctx.valveStates);
+    w.key("valveRemainS");
+    w.beginArray();
+    for (uint8_t i = 0; i < ctx.numValves && i < sizeof(ctx.valveRemainS) / sizeof(ctx.valveRemainS[0]); i++)
+        w.num(ctx.valveRemainS[i]);
+    w.endArray();
     w.keyNum("gpoStates", ctx.gpoStates);
     w.keyNum("vbatCentiV", ctx.vbatCentiV);
     w.keyNum("vpanelCentiV", ctx.vpanelCentiV);
@@ -41,6 +46,18 @@ ParseResult parsePulse(const char *json, size_t len, PortalPulseReq &out)
     if (!r.ok) return r;
     out.valveId = (uint8_t)valveId;
     out.durationS = (uint16_t)dur;
+    return r;
+}
+
+ParseResult parseValveClose(const char *json, size_t len, uint8_t &outValveId)
+{
+    ParseResult r;
+    int64_t valveId = 0;
+    if (!JsonReader(json, len).getInt("valveId", valveId) || valveId < 0 || valveId > 7) {
+        r.fail("valveId fora de 0..7");
+        return r;
+    }
+    outValveId = (uint8_t)valveId;
     return r;
 }
 

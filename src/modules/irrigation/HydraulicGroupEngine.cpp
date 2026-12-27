@@ -135,6 +135,10 @@ void HydraulicGroupEngine::onAck(uint32_t node, uint32_t ackedSeq)
             g.state = State::DRAIN;
             break;
         case State::CLOSE_LAST_WAIT:
+            g.state = State::DRAIN; // o tick fecha as demais abertas antes de ir a IDLE
+            for (const auto &z : g.zones)
+                if (z.zoneId && z.confirmed && !z.wanted)
+                    return;
             g.state = State::IDLE;
             g.curZone = 0;
             g.reachedRunning = false; // ciclo encerrado
@@ -316,6 +320,11 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             break;
         }
         case State::START_WAIT: {
+            if (!anyWanted()) { // cancelado antes da partida: não liga a bomba só para desligar
+                g.waitStartMs = nowMs;
+                g.state = State::DRAIN;
+                break;
+            }
             // minOpen>1: abre min_abertas_com_bomba válvulas ANTES da bomba. Enquanto faltarem
             // válvulas confirmadas, emite o próximo open e re-ancora o timer (emit-anchored).
             if (confirmedCount(g) < (size_t)cfg->minOpen) {
@@ -362,6 +371,8 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             break;
         }
         case State::RUNNING: {
+            if (!anyWanted())
+                g.openFailPending = false; // parada pedida: não renovar a corrente nem insistir em abrir
             if (g.openFailPending) {
                 // A partida da bomba em si falhou (PUMP_WAIT_ACK nunca completou -> g.pump==false):
                 // não há bomba a proteger e não dá p/ "renovar a corrente" (não há corrente com bomba).

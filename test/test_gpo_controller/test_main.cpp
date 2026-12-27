@@ -107,6 +107,18 @@ static void test_blocked_output_rejects_on_but_accepts_off()
     TEST_ASSERT_EQUAL(GpoController::Result::OK, g.command(0, 1, 60, 62000));
 }
 
+static void test_remaining_time_is_zero_when_off_or_bistable()
+{
+    FakeGpoDriver d;
+    GpoController g(d, 2);
+    TEST_ASSERT_EQUAL_UINT32(0, g.remainingS(0, 0));
+    g.command(0, 1, 60, 0xFFFFF000u);
+    TEST_ASSERT_EQUAL_UINT32(50, g.remainingS(0, 0xFFFFF000u + 10000));
+    g.command(0, 1, 0, 0);
+    TEST_ASSERT_TRUE(g.isOn(0));
+    TEST_ASSERT_EQUAL_UINT32(0, g.remainingS(0, 1000));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -119,6 +131,7 @@ void setup()
     RUN_TEST(test_reissue_renews_timer_without_redriving);
     RUN_TEST(test_remote_on_without_duration_gets_ceiling);
     RUN_TEST(test_blocked_output_rejects_on_but_accepts_off);
+    RUN_TEST(test_remaining_time_is_zero_when_off_or_bistable);
     exit(UNITY_END());
 }
 

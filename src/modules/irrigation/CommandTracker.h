@@ -35,6 +35,14 @@ class CommandTracker
     // Lê zoneId e action de um slot pendente sem removê-lo. Retorna false se não encontrou.
     bool peekZone(uint32_t node, uint32_t seq, uint8_t &zoneIdOut, uint8_t &actionOut) const;
 
+    // Dados de um comando em espera e quando saiu (o último reenvio). false = não encontrado.
+    bool peekSent(uint32_t node, uint32_t seq, Retry &out, uint32_t &sentAtMs) const;
+
+    // Desiste de reenviar um ABRIR ainda sem ACK desta saída.
+    void dropOpen(uint32_t node, uint8_t index, uint8_t tipo);
+
+    size_t pendingCount() const;
+
     // Registra reenvio após timeout (chamado após glue reenvia com novo seq).
     // Retorna false se não há slot livre (a perda silenciosa esconderia um comando de segurança).
     bool retrack(uint32_t newSeq, const Retry &r, uint32_t nowMs);

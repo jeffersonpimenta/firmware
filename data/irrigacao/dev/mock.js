@@ -3,13 +3,14 @@
 // Pode também ser incluído manualmente com ?mock=1 na URL para testes offline.
 'use strict';
 
+// Auditoria e clima: o firmware grava a hora LOCAL do gateway (computeLocalSecs), não UTC. Fuso inicial: UTC-3.
+const localTs = (agoS = 0) => Math.floor(Date.now() / 1000) - 3 * 3600 - agoS;
+
 const MOCK_DATA = {
   overview: {
     hasRtc: true,
-    stationCount: 3,
-    running: true,
-    runningZoneId: 1,
-    runningRemainMin: 25,
+    stationCount: 4,
+    // running, runningZoneId, runningRemain*, openCount e nowEpoch: calculados em overviewView().
     alertCount: 2,
     pairingPending: true,
     pairingNodeId: 0xc0ffee01,
@@ -21,6 +22,7 @@ const MOCK_DATA = {
       node: 0xa1b2c3d4,
       name: 'Horta Norte',
       sync: 'sincronizada',
+      heard: true,
       secsSinceHeard: 45,
       vbatCentiV: 1250,
       vpanelCentiV: 1380,
@@ -42,6 +44,7 @@ const MOCK_DATA = {
       node: 0xe5f6a7b8,
       name: 'Pomar',
       sync: 'pendente',
+      heard: true,
       secsSinceHeard: 180,
       vbatCentiV: 1100,
       vpanelCentiV: 1210,
@@ -63,6 +66,7 @@ const MOCK_DATA = {
       node: 0x12345678,
       name: 'Pastagem',
       sync: 'sincronizada',
+      heard: true,
       secsSinceHeard: 12,
       vbatCentiV: 1320,
       vpanelCentiV: 1400,
@@ -76,6 +80,25 @@ const MOCK_DATA = {
       vbatAvisoCentiV: 1220,
       vbatCriticaCentiV: 1180,
       outputs: [{ tipo: 1, index: 0, label: 'GPO 1' }],
+    },
+    {
+      node: 0x0badcafe, // cadastrada, mas nunca ouvida desde o boot do gateway
+      name: 'Represa',
+      sync: 'pendente',
+      heard: false,
+      secsSinceHeard: 0,
+      vbatCentiV: 0,
+      vpanelCentiV: 0,
+      snrQuarterDb: 0,
+      rssiDbm: 0,
+      rebootCount: 0,
+      flags: 0,
+      lat: 0,
+      lon: 0,
+      hbMinutes: 10,
+      vbatAvisoCentiV: 1220,
+      vbatCriticaCentiV: 1180,
+      outputs: [{ tipo: 0, index: 0, label: 'Válvula 1' }],
     },
   ],
   zones: [
@@ -189,7 +212,7 @@ const MOCK_DATA = {
   ],
   audit: [
     {
-      ts: Math.floor(Date.now() / 1000) - 600,
+      ts: localTs(600),
       origem: 1,
       acao: 0,
       alvo: 1,
@@ -198,7 +221,7 @@ const MOCK_DATA = {
       seq: 42,
     },
     {
-      ts: Math.floor(Date.now() / 1000) - 300,
+      ts: localTs(300),
       origem: 2,
       acao: 0,
       alvo: 2,
@@ -221,14 +244,6 @@ const MOCK_DATA = {
       stopBeforeCloseS: 8,
       minRunMin: 5,
       maxStartsHour: 6,
-    },
-  ],
-  groupsStatus: [
-    {
-      id: 1,
-      estado: 'rodando',
-      bomba: true,
-      abertas: 2,
     },
   ],
   levels: [
@@ -300,7 +315,7 @@ const MOCK_DATA = {
   portalNode: {
     role: 0, name: 'Horta Norte', boundGateway: 0xa1b2c3d4, configEpoch: 17,
     safeMode: false, provisioned: true, numValves: 2, numGpos: 1,
-    valveStates: 1, gpoStates: 0, vbatCentiV: 1250, vpanelCentiV: 1350,
+    gpoStates: 0, vbatCentiV: 1250, vpanelCentiV: 1350,
     flags: 0, apSecondsLeft: 540, latE7: -221234567, lonE7: -476543210,
     uptimeS: 1234567,
     nowEpoch: Math.floor(Date.now() / 1000),
@@ -314,7 +329,7 @@ const MOCK_DATA = {
   },
   portalLog: {
     log: [
-      { ts: Math.floor(Date.now() / 1000) - 120, origem: 4, acao: 0, alvo: 1, res: 0, no: 0xa1b2c3d4, seq: 7 },
+      { ts: localTs(120), origem: 4, acao: 0, alvo: 1, res: 0, no: 0xa1b2c3d4, seq: 7 },
       { ts: 0, origem: 3, acao: 2, alvo: 0, res: 0, no: 0xa1b2c3d4, seq: 8 },
     ],
   },
@@ -386,15 +401,120 @@ let remoteAssociations = [
     triggers: [{ node: 0xe5f6a7b8, inputIdx: 2, ledSlot: 1 }], // Pomar · Entrada 3 · LED 2
   },
 ];
-// Estado ao vivo das saídas acionadas via /remote/command (por targetZoneId).
-let remoteOutputState = {}; // { [zoneId]: boolean }
-
 // Estado mutável (alterações de UI persiste até reload)
 let STATE = JSON.parse(JSON.stringify(MOCK_DATA));
 // ?wizard=1 → nó não-provisionado (wizard de 1º boot §6).
 STATE.portalNode.provisioned = !/[?&]wizard(=1)?/.test(location.search);
 // ?role=N → força papel do nó (ex.: ?role=3 para device SERVIÇO §11.8).
 { const m = location.search.match(/[?&]role=(\d)/); if (m) STATE.portalNode.role = +m[1]; }
+
+// ===== Estado ao vivo das saídas (espelha o firmware: GET /zones, /overview e /node) =====
+// Rádio: a zona só aparece aberta/fechada depois do ACK. Saída do próprio gateway é imediata.
+const ACK_MS = 800;
+const GROUP_DRAIN_MS = 3000; // grupo: bomba desliga primeiro, válvulas fecham depois
+let zoneLive = {}; // zoneId -> { from, until } em ms
+// Programa em execução: etapa de 20 min da zona 1 (grupo 1, com a bomba na zona 4), faltando 14 min.
+let progRun = { zoneId: 1, endAt: Date.now() + 14 * 60000 };
+zoneLive[1] = { from: 0, until: progRun.endAt };
+zoneLive[4] = { from: 0, until: progRun.endAt };
+const nodeValveUntil = [Date.now() + 90000, 0, 0, 0, 0, 0, 0, 0]; // portal do nó: válvula 1 aberta
+
+const secsLeft = (until) => Math.max(0, Math.ceil((until - Date.now()) / 1000));
+
+function zoneIsOpen(id) {
+  const l = zoneLive[id];
+  return !!l && l.from <= Date.now() && l.until > Date.now();
+}
+function zoneOpenNow(id, durationS) {
+  const z = STATE.zones.find((x) => x.id === id);
+  if (!z) return false;
+  const ack = z.node === STATE.overview.selfNode ? 0 : ACK_MS;
+  const from = zoneIsOpen(id) ? zoneLive[id].from : Date.now() + ack;
+  const dur = z.maxMin > 0 ? Math.min(durationS, z.maxMin * 60) : durationS;
+  zoneLive[id] = { from, until: Date.now() + dur * 1000 };
+  return true;
+}
+function zoneCloseIn(id, extraMs) {
+  const z = STATE.zones.find((x) => x.id === id);
+  const l = zoneLive[id];
+  if (!l) return;
+  if (l.from > Date.now()) { delete zoneLive[id]; return; } // ainda sem ACK: nem chega a abrir
+  l.until = Math.min(l.until, Date.now() + (z && z.node === STATE.overview.selfNode ? 0 : ACK_MS) + (extraMs || 0));
+}
+const groupOfZone = (id) => STATE.groups.find((g) => (g.zonas || []).includes(id));
+// Abre/fecha pelo grupo hidráulico quando a zona pertence a um (a bomba acompanha).
+function driveZone(id, open, durationS) {
+  if (!STATE.zones.some((z) => z.id === id)) return false;
+  const g = groupOfZone(id);
+  if (open) {
+    zoneOpenNow(id, durationS);
+    // A bomba fica ligada com margem; o maxMin da zona-bomba não a limita.
+    if (g && g.bombaZoneId) {
+      const was = zoneIsOpen(g.bombaZoneId);
+      zoneLive[g.bombaZoneId] = {
+        from: was ? 0 : Date.now() + ACK_MS + (g.startAfterOpenS || 0) * 1000,
+        until: Math.max(was ? zoneLive[g.bombaZoneId].until : 0, zoneLive[id].until),
+      };
+    }
+    return true;
+  }
+  const others = g ? g.zonas.some((x) => x !== id && zoneIsOpen(x)) : true;
+  if (g && g.bombaZoneId && !others) {
+    zoneCloseIn(g.bombaZoneId);
+    zoneCloseIn(id, GROUP_DRAIN_MS);
+  } else zoneCloseIn(id);
+  return true;
+}
+// "Fechar tudo": aborta o programa; grupos param a bomba antes das válvulas.
+function closeAllZones() {
+  progRun = null;
+  let sent = 0;
+  STATE.zones.forEach((z) => {
+    if (!zoneLive[z.id] || zoneLive[z.id].until <= Date.now()) return;
+    sent++;
+    zoneCloseIn(z.id, groupOfZone(z.id) ? GROUP_DRAIN_MS : 0);
+  });
+  return sent;
+}
+function zonesView() {
+  return STATE.zones.map((z) => {
+    const aberta = zoneIsOpen(z.id);
+    return { ...z, aberta, restanteS: aberta ? secsLeft(zoneLive[z.id].until) : 0 };
+  });
+}
+function overviewView() {
+  if (progRun && progRun.endAt <= Date.now()) progRun = null;
+  const runningRemainS = progRun ? secsLeft(progRun.endAt) : 0;
+  return {
+    ...STATE.overview,
+    running: progRun ? 1 : 0, // só programa; abertura manual aparece em openCount
+    runningZoneId: progRun ? progRun.zoneId : 0,
+    runningRemainMin: Math.ceil(runningRemainS / 60),
+    runningRemainS,
+    openCount: zonesView().filter((z) => z.aberta).length,
+    nowEpoch: mockTimeStatus().nowEpoch,
+  };
+}
+function groupsStatusView() {
+  return STATE.groups.map((g) => {
+    const abertas = (g.zonas || []).filter(zoneIsOpen);
+    const bomba = zoneIsOpen(g.bombaZoneId);
+    return {
+      id: g.id, nome: g.nome, estado: bomba ? 'rodando' : abertas.length ? 'fechando' : 'ocioso',
+      bomba, zonaCorrente: abertas[0] || 0, abertas: abertas.length,
+    };
+  });
+}
+function nodeView() {
+  const n = STATE.portalNode;
+  const valveRemainS = nodeValveUntil.slice(0, n.numValves).map(secsLeft);
+  return {
+    ...n,
+    valveStates: valveRemainS.reduce((bm, s, i) => bm | (s > 0 ? 1 << i : 0), 0),
+    valveRemainS,
+    nowEpoch: Math.floor(Date.now() / 1000),
+  };
+}
 
 // WiFi state — gerenciado pelos endpoints mock
 let wifiState = {
@@ -444,29 +564,30 @@ function mockTimeStatus() {
 
 // Espelha buildWeatherStatus() do backend (IrrigationWebApi.cpp) +
 // WeatherEngine::ruleTriggered. Recalcula triggered/anySuppressed a partir das
-// métricas e regras em STATE.weather; carimba updatedEpoch com "agora".
+// métricas e regras em STATE.weather; carimba updatedEpoch com "agora", em hora local do gateway.
+const mockNum = (v) => Number(v) || 0;
 function mockWeatherStatus() {
   const w = STATE.weather;
   const m = w.metrics || {};
-  const now = Math.floor(Date.now() / 1000);
+  const now = localTs();
   // regra dispara ⟺ enabled && chuva12h > limiarMm && prob > limiarPct (ambos ">").
   const rules = (Array.isArray(w.rules) ? w.rules : []).map((r) => {
     const trig = !!r.enabled &&
-      num(m.chuvaPrevista12hCenti) > num(r.limiarMmCenti) &&
-      num(m.probChuva) > num(r.limiarPct);
+      mockNum(m.chuvaPrevista12hCenti) > mockNum(r.limiarMmCenti) &&
+      mockNum(m.probChuva) > mockNum(r.limiarPct);
     return {
       id: r.id,
       nome: r.nome,
       enabled: !!r.enabled,
-      limiarMmCenti: num(r.limiarMmCenti),
-      limiarPct: num(r.limiarPct),
+      limiarMmCenti: mockNum(r.limiarMmCenti),
+      limiarPct: mockNum(r.limiarPct),
       mensagem: r.mensagem || '',
       zonaIds: Array.isArray(r.zonaIds) ? r.zonaIds : [],
       grupoIds: Array.isArray(r.grupoIds) ? r.grupoIds : [],
       triggered: trig,
       fresh: true, // mock sempre fresco (cacheFresh=true)
-      chuvaAtualCenti: num(m.chuvaPrevista12hCenti),
-      probAtual: num(m.probChuva),
+      chuvaAtualCenti: mockNum(m.chuvaPrevista12hCenti),
+      probAtual: mockNum(m.probChuva),
     };
   });
   return {
@@ -501,6 +622,26 @@ window.fetch = async function (url, opts) {
   if (clean.includes('/api/node')) {
     const ppath = clean.replace(/.*\/api\/node/, '');
     if (method === 'POST') {
+      if (ppath === '/node/pulse' || ppath === '/node/close') {
+        const b = opts.body ? JSON.parse(opts.body) : {};
+        const errors = [];
+        if (!(Number.isInteger(b.valveId) && b.valveId >= 0 && b.valveId <= 7)) errors.push('valveId fora de 0..7');
+        const pulse = ppath === '/node/pulse';
+        if (pulse && !(b.durationS >= 1 && b.durationS <= 7200)) errors.push('durationS fora de 1..7200');
+        if (!errors.length && b.valveId >= STATE.portalNode.numValves)
+          errors.push(pulse ? 'pulso rejeitado' : 'válvula inexistente');
+        if (errors.length) return mockResponse({ errors }, 400);
+        nodeValveUntil[b.valveId] = pulse ? Date.now() + b.durationS * 1000 : 0;
+        return mockResponse({ ok: true });
+      }
+      if (ppath === '/net/command') {
+        const b = opts.body ? JSON.parse(opts.body) : {};
+        if (!driveZone(Number(b.zoneId), b.kind === 'open', Number(b.durationS)))
+          return mockResponse({ errors: ['comando rejeitado (sem gateway ou zona inexistente)'] }, 400);
+        return mockResponse({ ok: true });
+      }
+      if (ppath === '/service/node/config/read') return svcConfigRead(opts.body ? JSON.parse(opts.body) : {});
+      if (ppath === '/service/node/config/write') return svcConfigWrite(opts.body ? JSON.parse(opts.body) : {});
       if (ppath === '/provision') { STATE.portalNode.provisioned = true; return mockResponse({ ok: true, reboot: true }); }
       // WiFi toggle
       if (ppath === '/wifi/toggle') {
@@ -517,6 +658,10 @@ window.fetch = async function (url, opts) {
       // Demais POSTs (/wifi/scan, /wifi/connect, /wifi/forget) caem nos handlers
       // dedicados abaixo, que tratam método — não retornar aqui.
     }
+    if (ppath === '/ota/status') {
+      const cycleActive = nodeView().valveStates !== 0 || STATE.portalNode.gpoStates !== 0;
+      return mockResponse({ fwVersion: '2.8.3.901c538', loaderPresent: true, loaderBle: true, cycleActive, canArm: !cycleActive });
+    }
     if (ppath.startsWith('/node/backup')) return mockResponse({
       version: 7, role: STATE.portalNode.role, configEpoch: STATE.portalNode.configEpoch, boundGateway: STATE.portalNode.boundGateway,
       numValves: 2, hbMinutes: 10, vbatMinAbrirCentiV: 1150, maxOpenConfigS: 7200, cmdRatePerMin: 12, pulseMs: 80,
@@ -524,7 +669,7 @@ window.fetch = async function (url, opts) {
       digitalInActiveLow: 0, pinBtn: 0, pinLed: 2, pinTamper: 34, hwFlags: 1, latE7: -229071000, lonE7: -470632000,
       sensores: [], localInterlocks: [],
     });
-    if (ppath.startsWith('/node')) return mockResponse(STATE.portalNode);
+    if (ppath.startsWith('/node')) return mockResponse(nodeView());
     if (ppath.startsWith('/sensors')) return mockResponse(STATE.portalSensors);
     if (ppath.startsWith('/log')) return mockResponse(STATE.portalLog);
     if (ppath.startsWith('/coords')) return mockResponse({ latE7: STATE.portalNode.latE7, lonE7: STATE.portalNode.lonE7 });
@@ -545,8 +690,10 @@ window.fetch = async function (url, opts) {
     });
     if (ppath.startsWith('/service/log')) return mockResponse({
       log: [
-        { up: 3720, ts: Math.floor(Date.now() / 1000) - 300, ev: 'client_select', node: 0xa1b2c3d4 },
-        { up: 120,  ts: 0,                                    ev: 'boot' },
+        // Mais antigo primeiro; sem ts, porque o device de serviço não tem relógio.
+        { up: 3, ev: 'boot' },
+        { up: 120, ev: 'client_select' },
+        { up: 3720, ev: 'get_config', node: 0xa1b2c3d4 },
       ],
     });
     if (ppath.startsWith('/service/scan')) return mockResponse({
@@ -593,15 +740,15 @@ window.fetch = async function (url, opts) {
 
   // GET
   if (path.startsWith('/time')) return mockResponse(mockTimeStatus());
-  if (path.startsWith('/zones')) return mockResponse(STATE.zones);
+  if (path.startsWith('/zones')) return mockResponse(zonesView());
   if (path.startsWith('/stations')) return mockResponse(STATE.stations);
-  if (path.startsWith('/overview')) return mockResponse(STATE.overview);
+  if (path.startsWith('/overview')) return mockResponse(overviewView());
   if (path.startsWith('/alerts')) return mockResponse(STATE.alerts);
   if (path.startsWith('/programs')) return mockResponse(STATE.programs);
   if (path.startsWith('/sensors')) return mockResponse(STATE.sensors);
   if (path.startsWith('/interlocks')) return mockResponse(STATE.interlocks);
   if (path.startsWith('/audit')) return mockResponse(STATE.audit);
-  if (path.startsWith('/groups/status')) return mockResponse(STATE.groupsStatus);
+  if (path.startsWith('/groups/status')) return mockResponse(groupsStatusView());
   if (path.startsWith('/groups')) return mockResponse(STATE.groups);
   if (path.startsWith('/export'))
     return mockResponse({
@@ -642,7 +789,7 @@ window.fetch = async function (url, opts) {
       if (!zoneMap[zid]) {
         const zone = STATE.zones.find((z) => z.id === zid);
         const name = zone ? (zone.name || zone.nome || ('Zona ' + zid)) : ('Zona ' + zid);
-        zoneMap[zid] = { targetZoneId: zid, name, on: !!remoteOutputState[zid], triggers: [] };
+        zoneMap[zid] = { targetZoneId: zid, name, on: zoneIsOpen(zid), triggers: [] };
       }
       (a.triggers || []).forEach((t) => {
         if (!zoneMap[zid].triggers.some((x) => x.node === t.node && x.inputIdx === t.inputIdx)) {
@@ -719,6 +866,50 @@ function mockResponse(data, status = 200) {
   });
 }
 
+// Leitura de config por rádio (device SERVIÇO): 202 {pending} até o nó responder. Corpo = buildStationConfig().
+function svcStationConfig() {
+  const pad = (a, n) => a.concat(Array(n - a.length).fill(-1));
+  return {
+    version: 9, role: 0, configEpoch: 17, boundGateway: 0xa1b2c3d4, numValves: 2, hbMinutes: 10,
+    vbatMinAbrirCentiV: 1150, maxOpenConfigS: 7200, cmdRatePerMin: 12, pulseMs: 80,
+    pinsHbridgeA: pad([25, 26], 8), pinsHbridgeB: pad([27, 14], 8), pinsDigitalIn: pad([32, 33], 4),
+    digitalInActiveLow: 0, digitalInMode: [1, 0, 0, 0], pinBtn: 0, pinLed: 2, pinsGpo: pad([12], 2), pinTamper: 34,
+    hwFlags: 1, latE7: -229071000, lonE7: -470632000,
+    sensores: [0, 1, 2, 3].map((i) => ({
+      pino: i === 0 ? 35 : -1, tipo: i === 0 ? 1 : 0, flags: 0, amostragemS: 10, debounceMs: 50,
+      adcMin: 0, adcMax: 4095, engMin: 0, engMax: 1000, unidade: i === 0 ? 1 : 0,
+    })),
+    localInterlocks: [0, 1, 2, 3].map(() => ({
+      sensorIdx: 255, condicao: 0, acao: 0, saidasValvMask: 0, valorCenti: 0, histereseCenti: 0, saidasGpoMask: 0,
+    })),
+  };
+}
+const svcConfigs = {}; // nó -> config guardada
+let svcRead = { node: 0, readyAt: 0 };
+const parseNodeHex = (s) => parseInt(String(s || '').replace(/^(!|0x)/, ''), 16) || 0;
+function svcConfigRead(b) {
+  if (!b.node) return mockResponse({ errors: ['node ausente'] }, 400);
+  const node = parseNodeHex(b.node);
+  if (!node) return mockResponse({ errors: ['node invalido'] }, 400);
+  if (svcRead.node !== node || Date.now() - svcRead.readyAt > 20000) svcRead = { node, readyAt: Date.now() + 4000 };
+  if (Date.now() < svcRead.readyAt) return mockResponse({ pending: true }, 202);
+  if (!svcConfigs[node]) svcConfigs[node] = svcStationConfig();
+  return mockResponse(svcConfigs[node]);
+}
+function svcConfigWrite(b) {
+  const node = parseNodeHex(b.node);
+  if (!node || svcRead.node !== node || Date.now() < svcRead.readyAt || !svcConfigs[node])
+    return mockResponse({ errors: ['leia a config do no primeiro'] }, 409);
+  if (b.route && b.route !== 'direct')
+    return mockResponse({ errors: ['escrita rejeitada (rota via-gateway nao suportada; use direta)'] }, 400);
+  const old = svcConfigs[node];
+  svcConfigs[node] = { ...old, ...b.config, version: old.version, role: old.role, boundGateway: old.boundGateway, configEpoch: old.configEpoch + 1 };
+  svcRead = { node: 0, readyAt: 0 };
+  return mockResponse({ ok: true });
+}
+
+const intIn = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+
 function handlePost(path, body) {
   // Horário (relógio do gateway) — espelha hTimeSet/hTimezone/hTimeSync do backend.
   if (path === '/time/sync') {
@@ -740,9 +931,18 @@ function handlePost(path, body) {
     return mockResponse({ ok: true });
   }
   // Zonas
-  if (path === '/zones') {
-    if (!body.name || !body.name.trim()) return mockResponse({ errors: ['Nome obrigatório.'] }, 400);
-    body.id = body.id || (Math.max(...STATE.zones.map(z => z.id), 0) + 1);
+  if (path === '/zones') { // mesmas regras de parseZoneUpsert(); quem escolhe o id é a UI
+    const errors = [];
+    if (!intIn(body.id, 1, 255)) errors.push('id invalido (1..255)');
+    if (!body.name || !String(body.name).trim()) errors.push('nome vazio/ausente');
+    if (!intIn(body.node, 1, 0xffffffff)) errors.push('node ausente/zero');
+    if (!intIn(body.tipo, 0, 1)) errors.push('tipo deve ser 0 ou 1');
+    if (!intIn(body.index, 0, 7)) errors.push('index fora de 0..7');
+    if (!intIn(body.maxMin, 1, 120)) errors.push('maxMin fora de 1..120');
+    if (!intIn(body.padraoMin, 1, body.maxMin)) errors.push('padraoMin fora de 1..maxMin');
+    if (errors.length) return mockResponse({ errors }, 400);
+    delete body.aberta; // campos ao vivo não são configuração
+    delete body.restanteS;
     const idx = STATE.zones.findIndex(z => z.id === body.id);
     if (idx >= 0) STATE.zones[idx] = body;
     else STATE.zones.push(body);
@@ -750,15 +950,23 @@ function handlePost(path, body) {
   }
   if (path === '/zones/delete') {
     STATE.zones = STATE.zones.filter(z => z.id !== body.id);
+    delete zoneLive[body.id];
     return mockResponse({ ok: true });
   }
 
   // Programas
   if (path === '/programs') {
-    if (!body.steps || !Array.isArray(body.steps) || body.steps.length === 0) {
-      return mockResponse({ errors: ['Programa precisa de etapas.'] }, 400);
-    }
-    body.id = body.id || (Math.max(...STATE.programs.map(p => p.id), 0) + 1);
+    const errors = []; // mesmas regras de parseProgramUpsert()
+    if (!intIn(body.id, 1, 255)) errors.push('id invalido (1..255)');
+    if (!intIn(body.daysMask, 0, 127)) errors.push('daysMask fora de 0..127');
+    if (!intIn(body.startMinute, 0, 1439)) errors.push('startMinute fora de 0..1439');
+    if (!Array.isArray(body.steps)) errors.push('steps ausente');
+    const steps = Array.isArray(body.steps) ? body.steps : [];
+    if (steps.length > 8) errors.push('mais de 8 etapas');
+    if (!steps.every((s) => intIn(s.zoneId, 1, 255))) errors.push('zoneId de etapa invalido');
+    if (!steps.every((s) => intIn(s.durationMin, 1, 120))) errors.push('durationMin de etapa fora de 1..120');
+    if (steps.length === 0) errors.push('programa sem etapas');
+    if (errors.length) return mockResponse({ errors }, 400);
     const idx = STATE.programs.findIndex(p => p.id === body.id);
     if (idx >= 0) STATE.programs[idx] = body;
     else STATE.programs.push(body);
@@ -787,6 +995,7 @@ function handlePost(path, body) {
           node,
           name: 'Nova estação',
           sync: 'pendente',
+          heard: false,
           secsSinceHeard: 0,
           vbatCentiV: 0,
           vpanelCentiV: 0,
@@ -817,11 +1026,13 @@ function handlePost(path, body) {
       STATE.overview.alertCount = STATE.alerts.length;
       return mockResponse({ ok: true });
     }
-    STATE.overview.running = body.kind === 'open';
-    if (body.kind === 'open') {
-      STATE.overview.runningZoneId = body.zoneId;
-      STATE.overview.runningRemainMin = Math.ceil(body.durationS / 60);
-    }
+    if (body.kind === 'close_all') return mockResponse({ ok: true, sent: closeAllZones() });
+    if (body.kind !== 'open' && body.kind !== 'close' && body.kind !== 'pulse')
+      return mockResponse({ errors: ['kind desconhecido'] }, 400);
+    if (body.kind === 'open' && !(body.durationS >= 1 && body.durationS <= 7200))
+      return mockResponse({ errors: ['durationS fora de 1..7200'] }, 400);
+    if (!driveZone(Number(body.zoneId), body.kind !== 'close', body.kind === 'pulse' ? 10 : Number(body.durationS)))
+      return mockResponse({ errors: ['comando rejeitado'] }, 400);
     return mockResponse({ ok: true });
   }
 
@@ -862,6 +1073,9 @@ function handlePost(path, body) {
   }
   if (path === '/stations/pulse') {
     console.log('[MOCK] Pulso de teste:', body);
+    STATE.zones
+      .filter((z) => z.node === body.node && z.tipo === body.tipo && z.index === body.index)
+      .forEach((z) => zoneOpenNow(z.id, Number(body.durationS) || 10));
     return mockResponse({ ok: true });
   }
 
@@ -897,16 +1111,12 @@ function handlePost(path, body) {
     return mockResponse({ ok: true });
   }
   if (path === '/groups/command') {
-    const g = STATE.groupsStatus.find(s => s.id === body.id);
+    const g = STATE.groups.find(s => s.id === body.id);
     if (g) {
-      if (body.acao === 'abrir') {
-        g.estado = 'rodando';
-        g.bomba = true;
-        g.abertas = 2;
-      } else {
-        g.estado = 'fechando';
-        g.bomba = false;
-        g.abertas = 0;
+      if (body.acao === 'abrir') g.zonas.forEach((id) => driveZone(id, true, Number(body.durationS) || 600));
+      else {
+        zoneCloseIn(g.bombaZoneId);
+        g.zonas.forEach((id) => zoneCloseIn(id, GROUP_DRAIN_MS));
       }
     }
     return mockResponse({ ok: true });
@@ -944,7 +1154,7 @@ function handlePost(path, body) {
       nome: body.nome || '',
       enabled: body.enabled ? 1 : 0,
       limiarMmCenti: Math.round(Number(body.limiarMm) * 100),
-      limiarPct: num(body.limiarPct),
+      limiarPct: mockNum(body.limiarPct),
       mensagem: body.mensagem || '',
       zonaIds: Array.isArray(body.zonaIds) ? body.zonaIds : [],
       grupoIds: Array.isArray(body.grupoIds) ? body.grupoIds : [],
@@ -962,7 +1172,8 @@ function handlePost(path, body) {
   // Modo Remoto
   if (path === '/remote/command') {
     const zid = Number(body.targetZoneId);
-    remoteOutputState[zid] = !remoteOutputState[zid];
+    const rz = STATE.zones.find((z) => z.id === zid);
+    driveZone(zid, !zoneIsOpen(zid), ((rz && rz.padraoMin) || 20) * 60);
     return mockResponse({ ok: true });
   }
   if (path === '/remote/delete') {

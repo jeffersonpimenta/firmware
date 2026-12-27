@@ -7,6 +7,7 @@
 #include "modules/irrigation/LevelControlTable.h"
 #include "modules/irrigation/ProgramScheduler.h"
 #include "modules/irrigation/RemoteButtonTable.h"
+#include "modules/irrigation/ScratchBuffer.h"
 #include <string.h>
 #include <unity.h>
 
@@ -134,7 +135,7 @@ static void test_buildZones_json()
     z.padraoMin = 20;
     TEST_ASSERT_TRUE(t.upsert(z));
     char buf[1024];
-    size_t n = buildZones(t, buf, sizeof(buf));
+    size_t n = buildZones(t, nullptr, buf, sizeof(buf));
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"id\":1"));
     TEST_ASSERT_TRUE(contains(buf, "\"name\":\"Horta\""));
@@ -1506,6 +1507,121 @@ static void test_parseAcionamentoEntradaDelete_rejects_bad_i()
     TEST_ASSERT_FALSE(r.ok);
 }
 
+// ── Estado ao vivo do painel ─────────────────────────────────────────────────
+
+static void test_overview_live_fields()
+{
+    OverviewCtx c = {};
+    c.running = 1;
+    c.runningZoneId = 3;
+    c.runningRemainS = 61;
+    c.openCount = 2;
+    c.nowEpoch = 1754500320;
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(contains(buf, "\"runningRemainMin\":2,")); // rounded up
+    TEST_ASSERT_TRUE(contains(buf, "\"runningRemainS\":61,"));
+    TEST_ASSERT_TRUE(contains(buf, "\"openCount\":2,"));
+    TEST_ASSERT_TRUE(contains(buf, "\"nowEpoch\":1754500320"));
+}
+
+// hOverview builds on a 512-byte stack buffer.
+static void test_overview_worst_case_fits_handler_buffer()
+{
+    OverviewCtx c = {};
+    c.stationCount = c.alertCount = c.pairingSecondsLeft = 0xFFFF;
+    c.running = c.runningZoneId = c.openCount = 0xFF;
+    c.pairingNodeId = c.selfNode = c.nowEpoch = c.runningRemainS = 0xFFFFFFFF;
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
+}
+
+static void test_stations_heard_flag()
+{
+    StationView v[2] = {};
+    v[0].node = 1;
+    v[0].heard = true;
+    v[1].node = 2;
+    char buf[1024];
+    TEST_ASSERT_GREATER_THAN(0, buildStations(v, 2, buf, sizeof(buf)));
+    const char *second = strstr(buf, "\"node\":2");
+    TEST_ASSERT_NOT_NULL(second);
+    TEST_ASSERT_TRUE(contains(buf, "\"heard\":true"));
+    TEST_ASSERT_TRUE(contains(second, "\"heard\":false,\"secsSinceHeard\":0"));
+}
+
+static void test_zones_live_state()
+{
+    ZoneTable t;
+    Zone z;
+    z.id = 1;
+    z.node = 0x1111;
+    t.upsert(z);
+    z.id = 2;
+    t.upsert(z);
+    ZoneLive live[ZoneTable::MAX];
+    live[1] = {true, 90};
+    char buf[1024];
+    TEST_ASSERT_GREATER_THAN(0, buildZones(t, live, buf, sizeof(buf)));
+    const char *second = strstr(buf, "\"id\":2");
+    TEST_ASSERT_NOT_NULL(second);
+    TEST_ASSERT_TRUE(contains(buf, "\"aberta\":false,\"restanteS\":0"));
+    TEST_ASSERT_TRUE(contains(second, "\"aberta\":true,\"restanteS\":90"));
+}
+
+// Backups reuse buildZones: live state is not configuration and must not be exported.
+static void test_zones_backup_has_no_live_state()
+{
+    ZoneTable t;
+    Zone z;
+    z.id = 1;
+    t.upsert(z);
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildZones(t, nullptr, buf, sizeof(buf)));
+    TEST_ASSERT_FALSE(contains(buf, "aberta"));
+    TEST_ASSERT_FALSE(contains(buf, "restanteS"));
+}
+
+// Both lists are sent from the shared ScratchBuffer; quotes in names double in size when escaped.
+static void test_full_tables_fit_scratch_buffer()
+{
+    static char buf[ScratchBuffer::SIZE];
+    ZoneTable t;
+    ZoneLive live[ZoneTable::MAX];
+    for (size_t i = 0; i < ZoneTable::MAX; i++) {
+        Zone z;
+        z.id = (uint8_t)(255 - i);
+        memset(z.name, '"', sizeof(z.name) - 1);
+        z.node = 0xFFFFFFFF;
+        z.tipo = z.index = 0xFF;
+        z.maxMin = z.padraoMin = 0xFFFF;
+        TEST_ASSERT_TRUE(t.upsert(z));
+        live[i] = {false, 0xFFFFFFFF};
+    }
+    TEST_ASSERT_GREATER_THAN(0, buildZones(t, live, buf, sizeof(buf)));
+
+    StationView v[StationRegistry::MAX];
+    for (auto &s : v) {
+        s.node = s.secsSinceHeard = 0xFFFFFFFF;
+        s.name = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"";
+        s.vbatCentiV = s.vpanelCentiV = s.rebootCount = s.hbMinutes = s.vbatAvisoCentiV = s.vbatCriticaCentiV = 0xFFFF;
+        s.snrQuarterDb = -128;
+        s.rssiDbm = -32768;
+        s.flags = 0xFF;
+        s.lat = s.lon = -18000000;
+        s.outputCount = 6;
+    }
+    TEST_ASSERT_GREATER_THAN(0, buildStations(v, StationRegistry::MAX, buf, sizeof(buf)));
+}
+
+static void test_parseCommand_close_all()
+{
+    WebCommand c;
+    const char *j = "{\"kind\":\"close_all\"}";
+    TEST_ASSERT_TRUE(parseCommand(j, strlen(j), c).ok);
+    TEST_ASSERT_EQUAL(CmdKind::CLOSE_ALL, c.kind);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1622,6 +1738,13 @@ void setup()
     RUN_TEST(test_parseAcionamentoEntrada_rejects_node_zero);
     RUN_TEST(test_parseAcionamentoEntradaDelete_ok);
     RUN_TEST(test_parseAcionamentoEntradaDelete_rejects_bad_i);
+    RUN_TEST(test_overview_live_fields);
+    RUN_TEST(test_overview_worst_case_fits_handler_buffer);
+    RUN_TEST(test_stations_heard_flag);
+    RUN_TEST(test_zones_live_state);
+    RUN_TEST(test_zones_backup_has_no_live_state);
+    RUN_TEST(test_full_tables_fit_scratch_buffer);
+    RUN_TEST(test_parseCommand_close_all);
     exit(UNITY_END());
 }
 

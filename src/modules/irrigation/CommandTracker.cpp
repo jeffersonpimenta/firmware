@@ -66,6 +66,40 @@ bool CommandTracker::peekZone(uint32_t node, uint32_t seq, uint8_t &zoneIdOut, u
     return false;
 }
 
+bool CommandTracker::peekSent(uint32_t node, uint32_t seq, Retry &out, uint32_t &sentAtMs) const
+{
+    for (const auto &slot : slots) {
+        if (slot.inUse && slot.node == node && slot.seq == seq) {
+            out = Retry{};
+            out.node = slot.node;
+            out.zoneId = slot.zoneId;
+            out.action = slot.action;
+            out.durationS = slot.durationS;
+            out.attemptsLeft = slot.attemptsLeft;
+            out.index = slot.index;
+            out.tipo = slot.tipo;
+            sentAtMs = slot.sentAtMs;
+            return true;
+        }
+    }
+    return false;
+}
+
+void CommandTracker::dropOpen(uint32_t node, uint8_t index, uint8_t tipo)
+{
+    for (auto &slot : slots)
+        if (slot.inUse && slot.action == 1 && slot.node == node && slot.index == index && slot.tipo == tipo)
+            slot.inUse = false;
+}
+
+size_t CommandTracker::pendingCount() const
+{
+    size_t n = 0;
+    for (const auto &slot : slots)
+        n += slot.inUse;
+    return n;
+}
+
 bool CommandTracker::retrack(uint32_t newSeq, const Retry &r, uint32_t nowMs)
 {
     // Procura slot vazio (RESEND já removeu a pendência anterior)

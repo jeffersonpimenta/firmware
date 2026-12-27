@@ -7,11 +7,14 @@ const elStub = () => ({
   addEventListener() {}, removeEventListener() {},
   classList: { add() {}, remove() {}, toggle() { return false; } },
   querySelectorAll() { return []; }, querySelector() { return null; },
+  setAttribute() {}, focus() {},
   appendChild() {}, replaceWith() {}, scrollIntoView() {},
   set innerHTML(_) {}, get innerHTML() { return ''; },
   dataset: {}, textContent: '', firstElementChild: null,
 });
-global.document = { getElementById: elStub, querySelectorAll: () => [], createElement: elStub };
+global.document = { getElementById: elStub, querySelectorAll: () => [], createElement: elStub, addEventListener() {}, body: elStub() };
+global.abortGets = () => {}; // vem do api.js no navegador
+global.getJson = () => Promise.resolve([]);
 global.fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
 global.window = { location: { search: '' } };
 global.location = { search: '' };
@@ -36,6 +39,8 @@ t(cards.includes('chip green') && cards.includes('chip amber') && cards.includes
 t(cards.includes('>SNR<') && cards.includes('>RSSI<') && cards.includes('>Bateria<'), 'malha: rótulos das 3 stats');
 
 const cardsGray = L.malhaCardsHtml([{ node: 0x1, name: 'Sem SNR' }]);
+const nunca = L.malhaCardsHtml([{ node: 0x1, name: 'N', heard: false, snrQuarterDb: 0, rssiDbm: 0, vbatCentiV: 0 }]);
+t(nunca.includes('Sem dados') && !nunca.includes('0.0 dB'), 'malha: nunca ouvida não mostra zeros como leitura');
 t(cardsGray.includes('chip gray') && cardsGray.includes('—'), 'malha: sem snrQuarterDb -> chip gray e travessão');
 
 t(L.malhaCardsHtml([]).includes('Nenhuma estação conhecida.'), 'malha: lista vazia');
@@ -51,23 +56,23 @@ const rows = [
 ];
 const tbl = L.coberturaTableHtml(rows);
 t(tbl.includes('id="cov-clear"'), 'cobertura: botão Limpar presente');
-t(tbl.includes('cov-name') && tbl.includes('cov-metric') && tbl.includes('cov-age'), 'cobertura: elementos de layout presentes');
+t(tbl.includes('2 medições') && tbl.includes('6 dB · -90 dBm'), 'cobertura: contagem e sinal');
 t(tbl.includes('Estação'), 'cobertura: papel 0 -> Estação');
 t(tbl.includes('papel 9'), 'cobertura: papel desconhecido -> fallback "papel N"');
 t(tbl.includes('23.45000, -46.78000'), 'cobertura: coordenada formatada quando coord=1');
 t(tbl.includes('23.45000, -46.78000') && !tbl.includes('e5f6a7b8, -'), 'cobertura: coord ausente omite coordenada');
 
-t(L.coberturaTableHtml([]).includes('Sem beacons recebidos.'), 'cobertura: lista vazia');
-t(L.coberturaTableHtml(null).includes('Sem beacons recebidos.'), 'cobertura: null tratado como vazio');
+t(L.coberturaTableHtml([]).includes('Nenhuma medição de cobertura recebida.'), 'cobertura: lista vazia');
+t(L.coberturaTableHtml(null).includes('Nenhuma medição de cobertura recebida.'), 'cobertura: null tratado como vazio');
 
 // ---- radioSegHtml ----
 const segE = L.radioSegHtml('enlace');
 t(segE.includes('data-radioseg="enlace"') && segE.includes('data-radioseg="cobertura"'), 'seg: ambos os botões presentes');
-t(/seg wide active[^>]*data-radioseg="enlace"/.test(segE), 'seg: enlace ativo em signalSeg=enlace');
-t(!/seg wide active[^>]*data-radioseg="cobertura"/.test(segE), 'seg: cobertura não-ativo em signalSeg=enlace');
+t(/seg active[^>]*data-radioseg="enlace"/.test(segE), 'seg: enlace ativo em signalSeg=enlace');
+t(!/seg active[^>]*data-radioseg="cobertura"/.test(segE), 'seg: cobertura não-ativo em signalSeg=enlace');
 const segC = L.radioSegHtml('cobertura');
-t(/seg wide active[^>]*data-radioseg="cobertura"/.test(segC), 'seg: cobertura ativo em signalSeg=cobertura');
-t(segE.includes('>Enlace<') && segE.includes('>Cobertura<'), 'seg: rótulos Enlace/Cobertura');
+t(/seg active[^>]*data-radioseg="cobertura"/.test(segC), 'seg: cobertura ativo em signalSeg=cobertura');
+t(segE.includes('>Estações<') && segE.includes('>Cobertura<'), 'seg: rótulos Enlace/Cobertura');
 
 if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }
 console.log('OK: helpers de rádio (enlace/cobertura)');

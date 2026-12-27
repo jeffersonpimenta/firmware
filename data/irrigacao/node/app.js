@@ -1,672 +1,828 @@
-const ROLES = ["Estação", "Gateway", "Repetidor", "Serviço"];
-const ORIGENS = ["sistema","cronograma","painel","portal","botao","entrada","intertravamento","failsafe","servico"];
-const ACOES = ["abrir","fechar","pulso","gpo_on","gpo_off","parear","factory_reset","config_epoch","safe_in","safe_out","tamper","reboot","hiberna_in","hiberna_out","rejeitado"];
-const RESULTADOS = ["ok","nack","timeout"];
 const ROLE_ESTACAO = 0, ROLE_GATEWAY = 1, ROLE_REPETIDOR = 2, ROLE_SERVICO = 3;
-function fmtV(centi) { return (centi / 100).toFixed(2).replace('.', ',') + ' V'; }
+const ROLES = ["Estação", "Gateway", "Repetidor", "Serviço"];
+// Índices = enums persistidos do firmware (AuditOrigin / AuditAction / AuditResult / NackReason): só acrescentar no fim.
+const ORIGENS = ["Sistema", "Cronograma", "Painel", "Este portal", "Botão", "Entrada física", "Intertravamento",
+  "Tempo esgotado", "Serviço", "Grupo hidráulico", "Nível", "Clima", "Botoeira remota"];
+const ACOES = ["Abrir", "Fechar", "Teste de pulso", "Ligar saída", "Desligar saída", "Pareamento", "Reset de fábrica",
+  "Configuração alterada", "Entrou em modo seguro", "Saiu do modo seguro", "Violação", "Reinício", "Hibernou",
+  "Saiu da hibernação", "Comando rejeitado", "Acionamento", "Suprimido pelo clima", "Modo atualização"];
+const RESULTADOS = ["", "recusado", "sem resposta"];
+const MOTIVOS = ["", "bateria baixa", "excesso de comandos", "saída inexistente", "não autorizado", "versão incompatível",
+  "pedido inválido", "modo seguro", "dados corrompidos", "configuração grande demais", "fragmento inválido",
+  "falha ao gravar", "intertravado"];
+const SVC_EVENTOS = { boot: "Ligado", select: "Cliente selecionado", client_select: "Cliente selecionado", scan: "Varredura",
+  get_config: "Configuração lida", set_config_direct: "Configuração enviada", set_config_gw_unsupported: "Envio pelo gateway recusado",
+  pulse: "Teste de pulso", zone: "Comando de zona", resync: "Ressincronização", approve_pair_unsupported: "Pareamento recusado",
+  import_merge: "Cofre importado", import_replace: "Cofre substituído" };
+
+// ── Utilitários ─────────────────────────────────────────────────────────────
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+const show = (id, on) => $(id).classList.toggle("hidden", !on);
+const p2 = (n) => String(n).padStart(2, "0");
+const dec = (n, casas) => n.toFixed(casas).replace(".", ",");
+const nodeHex = (n) => "!" + (n >>> 0).toString(16).padStart(8, "0");
+const fmtV = (centi) => (centi ? dec(centi / 100, 2) + " V" : "—");
+const muted = (t) => `<span class="muted">${esc(t)}</span>`;
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function fmtUptime(s) {
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
-  return d > 0 ? `${d} d ${h} h` : `${h} h ${Math.floor((s % 3600) / 60)} m`;
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`;
 }
-function fmtClock(epoch, has) {
-  if (!has || !epoch) return "sem relógio";
-  const d = new Date(epoch * 1000);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+function fmtLeft(s) {
+  const h = Math.floor(s / 3600);
+  return (h ? h + ":" + p2(Math.floor((s % 3600) / 60)) : Math.floor(s / 60)) + ":" + p2(s % 60);
 }
-function setHeader(s) {
-  document.getElementById("hdrName").textContent = s.name || "(sem nome)";
-  document.getElementById("hdrSub").textContent = (ROLES[s.role] || "Nó") + " · canal privado";
-}
-let svcInit = false; // Fase 8c: abas SERVICO ativadas 1× quando role==Serviço
-let lastRole = 0; // Fase 8d: última role vista, escolhe endpoint de survey
-
-function renderNode(s) {
-  setHeader(s);
-  const el = document.getElementById("nodeState");
-  const tamper = s.flags & 1 ? '<div class="tamper"><b>⚠ VIOLAÇÃO (tamper)</b></div>' : '';
-  const gwHex = s.boundGateway ? "0x" + (s.boundGateway >>> 0).toString(16) : null;
-  const syncLeft = gwHex
-    ? `Gateway <span class="fp-mono">${gwHex}</span>`
-    : "Gateway";
-  const syncDot = s.boundGateway ? "green" : "amber";
-  const syncLabel = s.boundGateway ? "Sincronizado" : "Não pareado";
-  const safeMode = s.safeMode ? " · modo seguro" : "";
-  const syncLine = `
-    <div class="fp-sync mt12">
-      <span>${syncLeft}</span>
-      <span class="syn ${syncDot}"><span class="dot ${syncDot}"></span>${syncLabel}${safeMode}</span>
-    </div>`;
-  if (s.role === ROLE_REPETIDOR) {
-    const panelVal = s.vpanelCentiV ? fmtV(s.vpanelCentiV) : "—";
-    el.innerHTML = `
-      ${tamper}
-      <div class="fp-hd"><span class="ttl">Este nó</span><span class="chip neutral">Repetidor</span></div>
-      <div class="fp-grid3 mt12">
-        <div class="fp-stat"><div class="lbl">Bateria</div><div class="val">${fmtV(s.vbatCentiV)}</div></div>
-        <div class="fp-stat"><div class="lbl">Painel solar</div><div class="val">${panelVal}</div></div>
-        <div class="fp-stat"><div class="lbl">Uptime</div><div class="val">${fmtUptime(s.uptimeS || 0)}</div></div>
-      </div>
-      ${syncLine}`;
-    return;
-  }
-  const valves = [];
-  for (let i = 0; i < s.numValves; i++) {
-    const on = (s.valveStates >> i) & 1;
-    valves.push(`<span class="fp-pill ${on ? "on" : ""}">Válvula ${i + 1} · ${on ? "Aberta" : "Fechada"}</span>`);
-  }
-  el.innerHTML = `
-    ${tamper}
-    <div class="fp-hd"><span class="ttl">Este nó</span><span class="chip green">${ROLES[s.role] || s.role}</span></div>
-    <div class="fp-grid3 mt12">
-      <div class="fp-stat"><div class="lbl">Bateria</div><div class="val">${fmtV(s.vbatCentiV)}</div></div>
-      <div class="fp-stat"><div class="lbl">Relógio</div><div class="val">${fmtClock(s.nowEpoch, s.hasTime)}</div></div>
-      <div class="fp-stat"><div class="lbl">Uptime</div><div class="val">${fmtUptime(s.uptimeS || 0)}</div></div>
-    </div>
-    ${syncLine}
-    <div class="mt8"><div class="fp-lbl">Válvulas</div><div class="fp-pills">${valves.join("") || "<span class='muted'>—</span>"}</div></div>`;
-  renderPulsePills(s.numValves);
+// `local`: o log de auditoria grava a hora já no fuso do nó; os demais carimbos são UTC.
+function fmtDate(epoch, local) {
+  const d = new Date((epoch + (local ? new Date(epoch * 1000).getTimezoneOffset() * 60 : 0)) * 1000);
+  return `${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${p2(d.getFullYear() % 100)} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
 
-let gpoPending = null;
-function renderGpos(s) {
-  const card = document.getElementById("gposCard");
-  const list = document.getElementById("gposList");
-  if (!s.numGpos) { card.classList.add("hidden"); return; }
-  card.classList.remove("hidden");
-  let html = "";
-  for (let i = 0; i < s.numGpos; i++) {
-    const on = (s.gpoStates >> i) & 1;
-    html += `<div class="fp-kv center">
-      <span class="k">GPO ${i} · <b>${on ? "Ligado" : "Desligado"}</b></span>
-      <button data-gpo="${i}" data-act="${on ? 0 : 1}">${on ? "Desligar" : "Ligar"}</button></div>`;
-    if (gpoPending === i) {
-      html += `<div class="fp-confirm"><div class="msg">GPO biestável — não desliga sozinho. Confirma o acionamento?</div>
-        <div class="btns"><button class="btn ghost sm" data-cancelgpo="1">Cancelar</button>
-        <button class="btn danger sm" data-confirmgpo="${i}">Confirmar</button></div></div>`;
+// Só toca no DOM quando algo mudou e devolve o foco ao mesmo botão.
+function setHtml(el, html) {
+  if (el._html === html) return;
+  const sel = "button,input,select,textarea";
+  const i = el.contains(document.activeElement) ? [...el.querySelectorAll(sel)].indexOf(document.activeElement) : -1;
+  el._html = html;
+  el.innerHTML = html;
+  const again = i >= 0 && el.querySelectorAll(sel)[i];
+  if (again) again.focus({ preventScroll: true });
+}
+// Falha de leitura: mantém o que já estava na tela; sem nada, diz que falhou.
+function loadFailed(el) {
+  if (!el._loaded) setHtml(el, `<span class="fp-err">Não foi possível carregar.</span>`);
+  else toast("Não foi possível atualizar a lista.", true);
+}
+function loaded(el, html) { el._loaded = true; setHtml(el, html); }
+// Clique delegado: sobrevive a qualquer redesenho.
+function onClick(id, selector, fn) {
+  $(id).addEventListener("click", (e) => {
+    const b = e.target.closest(selector);
+    if (b && !b.disabled) fn(b);
+  });
+}
+
+let toastTimer;
+function toast(msg, isErr) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "fp-toast on" + (isErr ? " err" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = "fp-toast"), isErr ? 8000 : 4500);
+}
+
+// Nunca rejeita: rede caída ou prazo esgotado viram { ok:false } com mensagem.
+async function api(url, body, method, ms) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms || 10000);
+  const opts = { signal: c.signal, method: method || (body === undefined ? "GET" : "POST") };
+  if (body !== undefined) opts.body = typeof body === "string" ? body : JSON.stringify(body);
+  try {
+    const r = await j(url, opts);
+    return { ok: r.ok && r.body.ok !== false, body: r.body };
+  } catch (e) {
+    return { ok: false, body: { errors: ["sem resposta do dispositivo"] } };
+  } finally {
+    clearTimeout(t);
+  }
+}
+const errText = (r) => (Array.isArray(r.body.errors) && r.body.errors.length ? r.body.errors.join("; ") : "o dispositivo recusou o pedido");
+
+// Todo comando passa aqui: trava o botão, avisa sucesso ou falha.
+async function cmd(btn, okMsg, failMsg, url, body, ms) {
+  if (btn) btn.disabled = true;
+  const r = await api(url, body === undefined ? "" : body, "POST", ms);
+  if (btn) btn.disabled = false;
+  if (!r.ok) toast(failMsg + ": " + errText(r), true);
+  else if (okMsg) toast(okMsg);
+  return r;
+}
+
+// Validação nativa do formulário + aviso com o nome do campo.
+function valid(form) {
+  const bad = form.querySelector("input:invalid,select:invalid,textarea:invalid");
+  if (!bad) return true;
+  const d = bad.closest("details");
+  if (d) d.open = true;
+  form.reportValidity();
+  const label = bad.closest("label");
+  toast((label ? label.firstChild.textContent.trim() + ": " : "") + bad.validationMessage, true);
+  return false;
+}
+
+function confirmBox(id, msg, okLabel, onOk, soft) {
+  const el = $(id), from = document.activeElement;
+  el._html = null;
+  setHtml(el, `<div class="fp-confirm${soft ? " amber" : ""}" role="alertdialog" aria-label="Confirmação"><div class="msg">${esc(msg)}</div>
+    <div class="btns"><button type="button" class="btn ghost sm" data-no>Cancelar</button>
+    <button type="button" class="btn ${soft ? "solid" : "danger"} sm" data-yes>${esc(okLabel)}</button></div></div>`);
+  el.classList.remove("hidden");
+  const close = () => { setHtml(el, ""); el.classList.add("hidden"); };
+  el.querySelector("[data-no]").onclick = () => { close(); if (from && from.isConnected) from.focus(); };
+  el.querySelector("[data-yes]").onclick = () => { close(); onOk(); };
+  el.querySelector("[data-no]").focus();
+  el.scrollIntoView({ block: "nearest" });
+}
+
+async function download(btn, url, name, what) {
+  btn.disabled = true;
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 60000);
+  try {
+    const r = await rawFetch(url, { signal: c.signal });
+    if (!r.ok) throw new Error("erro " + r.status);
+    const text = await r.text();
+    try { JSON.parse(text); } catch (e) { throw new Error("arquivo incompleto"); }
+    const href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 5000);
+    toast(what + " baixado.");
+  } catch (e) {
+    toast(`Falha ao baixar (${/^(erro|arq)/.test(e.message) ? e.message : "sem resposta do dispositivo"}).`, true);
+  } finally {
+    clearTimeout(t);
+    btn.disabled = false;
+  }
+}
+// Lê o .json escolhido; devolve { text, data } ou null (já avisou).
+async function pickedJson(inputId, maxBytes) {
+  const f = $(inputId).files[0];
+  if (!f) { toast("Escolha um arquivo .json primeiro.", true); return null; }
+  if (f.size > maxBytes) { toast(`Arquivo grande demais (máximo ${Math.floor(maxBytes / 1024)} KB).`, true); return null; }
+  try {
+    const text = await f.text();
+    return { text, data: JSON.parse(text) };
+  } catch (e) {
+    toast("O arquivo não é um JSON válido.", true);
+    return null;
+  }
+}
+
+// ── Consulta periódica do estado ────────────────────────────────────────────
+let node = null, nodeAt = 0, linkLost = false, inflight = null, zeroAsked = false;
+
+function poll() {
+  if (!inflight) inflight = doPoll().finally(() => (inflight = null));
+  return inflight;
+}
+// Estado lido depois de agora: descarta a consulta que já estava a caminho.
+async function freshPoll() {
+  if (inflight) await inflight;
+  return poll();
+}
+async function doPoll() {
+  const { ok, body } = await api("/api/node/node");
+  if (!ok || body.role === undefined) {
+    linkLost = true;
+    renderBanner();
+    return false;
+  }
+  if (body.provisioned === false) { showWizard(); return true; }
+  if (node && body.uptimeS < node.uptimeS) resetSistema(); // reiniciou: avisos antigos não valem mais
+  const first = !node || node.role !== body.role;
+  node = body;
+  nodeAt = Date.now();
+  linkLost = zeroAsked = false;
+  renderBanner();
+  if (first) applyRole();
+  renderState();
+  return true;
+}
+let looping = false, loopTimer;
+async function loop() {
+  if (looping || wizardShown) return;
+  looping = true;
+  clearTimeout(loopTimer);
+  try {
+    if (!document.hidden && (await poll()) && node) {
+      if (curTab === "node" && node.role !== ROLE_REPETIDOR) await loadSensors();
+      if (curTab === "mais" && curSub === "enlace") await loadLink();
     }
-  }
-  list.innerHTML = html;
-  list.querySelectorAll("button[data-gpo]").forEach((b) => b.addEventListener("click", () => onGpoClick(+b.dataset.gpo, +b.dataset.act)));
-  const c = list.querySelector("[data-cancelgpo]"); if (c) c.onclick = () => { gpoPending = null; refresh(); };
-  const k = list.querySelector("[data-confirmgpo]"); if (k) k.onclick = () => doGpo(+k.dataset.confirmgpo, 1, true);
-}
-function onGpoClick(gpo, action) {
-  if (action === 1) { gpoPending = gpo; refresh(); return; }
-  doGpo(gpo, 0, false);
-}
-async function doGpo(gpo, action, confirmFlag) {
-  gpoPending = null;
-  const { ok, body } = await j("/api/node/gpo", { method: "POST", body: JSON.stringify({ gpo, action, durationS: 0, confirm: confirmFlag }) });
-  document.getElementById("gpoMsg").textContent = ok ? "OK" : (body.errors || ["erro"]).join("; ");
-  refresh();
-}
-
-async function refreshSensors() {
-  const { ok, body } = await j("/api/node/sensors");
-  const el = document.getElementById("sensorsList");
-  if (!ok || !body.sensors || !body.sensors.length) { el.textContent = "nenhum sensor configurado"; return; }
-  el.innerHTML = body.sensors.map((s) => {
-    const val = s.tipo === 1 ? `${(s.valor / 100).toFixed(2).replace('.', ',')} ${s.unidade}` : (s.valor ? "ativo" : "inativo");
-    return `<div class="fp-kv"><span class="k">Sensor ${s.id}</span><span class="v">${val}</span></div>`;
-  }).join("");
-}
-
-async function refreshLog() {
-  const { ok, body } = await j("/api/node/log");
-  const el = document.getElementById("logList");
-  if (!ok || !body.log || !body.log.length) { el.textContent = "log vazio"; return; }
-  el.innerHTML = `<div class="fp-log">` + body.log.map((r) => {
-    const ac = `${ACOES[r.acao] || r.acao} · ${ORIGENS[r.origem] || r.origem}${r.alvo ? " (" + r.alvo + ")" : ""}`;
-    return `<div class="row"><span class="ts">${r.ts}</span><span class="ac">${ac} <small class="muted">${RESULTADOS[r.res] || r.res}</small></span></div>`;
-  }).join("") + `</div>`;
-}
-document.getElementById("logRefresh").addEventListener("click", refreshLog);
-
-async function refreshEnlace() {
-  if (lastRole === ROLE_SERVICO || lastRole === ROLE_GATEWAY) return;
-  const { ok, body } = await j("/api/node/link");
-  if (!ok) return;
-  document.getElementById("enlSnr").textContent = (body.snrQuarterDb / 4).toFixed(2).replace('.', ',') + " dB";
-  document.getElementById("enlRssi").textContent = body.rssiDbm + " dBm";
-  const hist = body.history || [];
-  const max = Math.max(1, ...hist);
-  document.getElementById("enlSpark").innerHTML = hist.map((v) => `<i style="height:${Math.round((v / max) * 100)}%"></i>`).join("");
-  const ns = body.neighbors || [];
-  document.getElementById("enlNeighbors").innerHTML = ns.length ? ns.map((n) => {
-    const snr = (n.snrQuarterDb / 4).toFixed(1).replace('.', ',');
-    const qc = n.snrQuarterDb >= 24 ? "green" : n.snrQuarterDb >= 8 ? "amber" : "red";
-    return `<div class="fp-node"><div class="hd"><span class="id">${nodeHex(n.node)}</span><span class="fp-snr ${qc}">${snr} dB</span></div>
-      <div class="meta">${n.name || "—"} · ${n.hops} ${n.hops === 1 ? "salto" : "saltos"}</div></div>`;
-  }).join("") : "<span class='muted'>nenhum vizinho ouvido</span>";
-}
-
-async function loadCoords() {
-  const { ok, body } = await j("/api/node/coords");
-  if (ok) {
-    document.getElementById("coordLat").value = (body.latE7 || 0) / 1e7;
-    document.getElementById("coordLon").value = (body.lonE7 || 0) / 1e7;
+  } finally {
+    looping = false;
+    if (!document.hidden && !wizardShown) loopTimer = setTimeout(loop, 3000);
   }
 }
-document.getElementById("coordsForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const latE7 = Math.round(+document.getElementById("coordLat").value * 1e7);
-  const lonE7 = Math.round(+document.getElementById("coordLon").value * 1e7);
-  const { ok, body } = await j("/api/node/coords", { method: "POST", body: JSON.stringify({ latE7, lonE7 }) });
-  document.getElementById("coordMsg").textContent = ok ? "Salvo" : (body.errors || ["erro"]).join("; ");
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loop(); });
+
+function renderBanner() {
+  const b = $("netBanner");
+  b.classList.toggle("hidden", !linkLost);
+  if (!linkLost) return;
+  const age = node ? Math.round((Date.now() - nodeAt) / 1000) : 0;
+  b.firstElementChild.textContent = "Sem conexão com o nó";
+  b.lastElementChild.textContent = node ? ` · dados de há ${age < 60 ? age + " s" : fmtUptime(age)}` : " · tentando de novo…";
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  renderBanner();
+  if (!node) return;
+  renderState();
+  if (!zeroAsked && [...Array(node.numValves || 0).keys()].some((i) => isOpen(i) && remain(i) === 0)) {
+    zeroAsked = true;
+    poll();
+  }
+}, 1000);
+
+const isOpen = (i) => !!node && ((node.valveStates >> i) & 1) === 1;
+// Segundos até o fechamento automático, descontando a idade da leitura; null = o nó não informou.
+function remain(i) {
+  const s = Array.isArray(node.valveRemainS) ? node.valveRemainS[i] : 0;
+  return s > 0 ? Math.max(0, Math.ceil(s - (Date.now() - nodeAt) / 1000)) : null;
+}
+function valveText(i) {
+  if (!isOpen(i)) return "fechada";
+  const r = remain(i);
+  return r === null ? "aberta" : r === 0 ? "fechando…" : "aberta · fecha em " + fmtLeft(r);
+}
+
+function renderState() {
+  const s = node, svc = s.role === ROLE_SERVICO;
+  $("hdrName").textContent = s.name || (svc ? "Dispositivo de Serviço" : "(sem nome)");
+  $("hdrSub").textContent = svc ? "Serviço · vários clientes" : (ROLES[s.role] || "Nó") + " · canal privado";
+  const left = s.apSecondsLeft ? Math.max(0, Math.round(s.apSecondsLeft - (Date.now() - nodeAt) / 1000)) : 0;
+  $("apLeft").textContent = "Portal fecha em " + fmtLeft(left);
+  show("apLeft", left > 0);
+  if (svc) return;
+  renderNode(s);
+  if (s.role !== ROLE_REPETIDOR) { renderGpos(s); renderPulse(); }
+}
+
+const stat = (lbl, val, sub) => `<div class="fp-stat"><div class="lbl">${lbl}</div><div class="val">${esc(val)}</div>${sub ? `<div class="muted">${esc(sub)}</div>` : ""}</div>`;
+function renderNode(s) {
+  const rep = s.role === ROLE_REPETIDOR;
+  const dot = s.boundGateway ? "green" : "amber";
+  const clock = s.hasTime && s.nowEpoch ? fmtDate(s.nowEpoch).split(" ") : null;
+  let valves = "";
+  for (let i = 0; i < (s.numValves || 0); i++)
+    valves += `<span class="fp-pill ${isOpen(i) ? "on" : ""}">Válvula ${i + 1} · ${valveText(i)}</span>`;
+  setHtml($("nodeState"), `
+    ${s.flags & 1 ? '<div class="tamper">⚠ Violação detectada</div>' : ""}
+    ${s.safeMode ? '<div class="tamper">⚠ Modo seguro: o nó não abre válvulas</div>' : ""}
+    <div class="fp-hd"><span class="ttl">Este nó</span><span class="chip ${rep ? "neutral" : "green"}">${esc(ROLES[s.role] || s.role)}</span></div>
+    <div class="fp-grid3 mt12">
+      ${stat("Bateria", fmtV(s.vbatCentiV))}
+      ${rep ? stat("Painel solar", fmtV(s.vpanelCentiV)) : clock ? stat("Relógio", clock[1], clock[0]) : stat("Relógio", "—", "sem relógio")}
+      ${stat("Ligado há", fmtUptime(s.uptimeS || 0))}
+    </div>
+    <div class="fp-sync mt12">
+      <span>Gateway ${s.boundGateway ? `<span class="fp-mono">${nodeHex(s.boundGateway)}</span>` : ""}</span>
+      <span class="syn ${dot}"><span class="dot ${dot}"></span>${s.boundGateway ? "Vinculado" : "Não pareado"}</span>
+    </div>
+    ${rep ? "" : `<div class="mt8"><div class="fp-lbl">Válvulas</div><div class="fp-pills">${valves || muted("nenhuma válvula configurada")}</div></div>`}`);
+}
+
+// ── Saídas auxiliares ───────────────────────────────────────────────────────
+function renderGpos(s) {
+  show("gposCard", s.numGpos > 0);
+  let html = "";
+  for (let i = 0; i < (s.numGpos || 0); i++) {
+    const on = (s.gpoStates >> i) & 1;
+    html += `<div class="fp-kv center"><span class="k">Saída ${i + 1} · <b>${on ? "Ligada" : "Desligada"}</b></span>
+      <button type="button" data-gpo="${i}" data-on="${on ? 0 : 1}" aria-label="${on ? "Desligar" : "Ligar"} saída ${i + 1}">${on ? "Desligar" : "Ligar"}</button></div>`;
+  }
+  setHtml($("gposList"), html);
+}
+onClick("gposList", "[data-gpo]", (b) => {
+  const gpo = +b.dataset.gpo, action = +b.dataset.on;
+  const go = async () => {
+    await cmd(null, `Saída ${gpo + 1} ${action ? "ligada" : "desligada"}.`, `Falha ao ${action ? "ligar" : "desligar"} a saída ${gpo + 1}`,
+      "/api/node/gpo", { gpo, action, durationS: 0, confirm: !!action });
+    freshPoll();
+  };
+  if (action) confirmBox("gpoConfirm", `A saída ${gpo + 1} fica ligada até ser desligada: não desliga sozinha. Ligar agora?`, "Ligar", go);
+  else go();
 });
 
-async function refresh() {
-  const { ok, body } = await j("/api/node/node");
-  if (ok) {
-    if (body.provisioned === false) { showWizard(); return; }
-    lastRole = body.role;
-    applyRoleLayout(body.role);
-    renderNode(body);
-    renderGpos(body);
-    updateApChip(body);
-    if (body.role === ROLE_SERVICO && !svcInit) initService();
-    refreshEnlace();
-  }
-  if (lastRole !== ROLE_REPETIDOR) await refreshSensors();
+// ── Sensores e auditoria ────────────────────────────────────────────────────
+async function loadSensors() {
+  const { ok, body } = await api("/api/node/sensors");
+  const el = $("sensorsList");
+  if (!ok) { if (!el._loaded) loadFailed(el); return; }
+  loaded(el, (body.sensors || []).map((s) => {
+    const val = s.tipo === 1 ? `${dec(s.valor / 100, 2)} ${s.unidade === "C" ? "°C" : s.unidade}` : s.valor ? "ativo" : "inativo";
+    return `<div class="fp-kv"><span class="k">Sensor ${+s.id + 1}</span><span class="v">${esc(val)}</span></div>`;
+  }).join("") || muted("nenhum sensor configurado"));
 }
 
-function updateApChip(s) {
-  const ap = document.getElementById("apLeft");
-  if (s.apSecondsLeft) {
-    ap.textContent = `AP ${Math.floor(s.apSecondsLeft / 60)}m${s.apSecondsLeft % 60}s`;
-    ap.classList.remove("hidden");
-  } else ap.classList.add("hidden");
+function auditTarget(r) {
+  if (r.acao === 14) return r.origem === 2 || r.origem === 3 ? MOTIVOS[r.alvo] || "" : "zona " + r.alvo;
+  if (r.acao === 2) return "válvula " + (r.alvo + 1);
+  if (r.acao === 3 || r.acao === 4) return "saída " + (r.alvo + 1);
+  if (r.acao === 10) return r.alvo ? "" : "normalizada";
+  if (r.acao > 1) return "";
+  // Fechar por este portal grava zona ou válvula no mesmo campo: só o índice 0 é inequívoco.
+  if (r.origem === 3 && r.acao === 1) return r.alvo ? "" : "válvula 1";
+  return [1, 3, 9, 10, 11].includes(r.origem) ? "zona " + r.alvo : "válvula " + (r.alvo + 1); // zona é 1-based; válvula, índice
 }
-
-function applyRoleLayout(role) {
-  if (role === ROLE_SERVICO) return; // serviço usa initService p/ o próprio layout
-  const rep = role === ROLE_REPETIDOR;
-  ["sensorsCard", "gposCard", "pulseForm", "logCard"].forEach((id) => {
-    const e = document.getElementById(id); if (e) e.classList.toggle("hidden-role", rep);
+const logRows = (rows) => `<div class="fp-log">${rows.map(([ts, txt, sub, bad]) =>
+  `<div class="row"><span class="ts">${esc(ts)}</span><span class="ac">${esc(txt)} <small class="${bad ? "fp-err" : "muted"}">${esc(sub)}</small></span></div>`).join("")}</div>`;
+async function loadLog() {
+  const el = $("logList");
+  const { ok, body } = await api("/api/node/log");
+  if (!ok) return loadFailed(el);
+  const rows = (body.log || []).map((r) => {
+    const alvo = auditTarget(r), res = r.res in RESULTADOS ? RESULTADOS[r.res] : "resultado " + r.res;
+    return [r.ts ? fmtDate(r.ts, true) : "sem relógio", (ACOES[r.acao] || "Ação " + r.acao) + (alvo ? " · " + alvo : ""),
+      (ORIGENS[r.origem] || "origem " + r.origem) + (res ? " · " + res : ""), r.res > 0];
   });
-  // estação: [node, net, survey, mais]; repetidor: [node, survey, mais]
-  document.querySelector('[data-tab="net"]').classList.toggle("hidden", rep);
-  document.querySelectorAll(".node-mais").forEach((b) => b.classList.remove("hidden"));
-  // firmware vive dentro de Mais — aba svc-firmware fica escondida p/ estação/repetidor
-  document.querySelectorAll(".svc-firmware").forEach((b) => b.classList.add("hidden"));
+  loaded(el, rows.length ? logRows(rows) : muted("nenhum registro"));
+}
+$("logRefresh").onclick = loadLog;
+
+// ── Teste de pulso ──────────────────────────────────────────────────────────
+let pulseValve = 0, pulseBusy = "";
+function renderPulse() {
+  const n = node.numValves || 0;
+  if (pulseValve >= n) pulseValve = 0;
+  show("pulseForm", n > 0);
+  if (!n) return;
+  let h = "";
+  for (let i = 0; i < n; i++)
+    h += `<button type="button" class="fp-pill ${i === pulseValve ? "sel" : ""}" aria-pressed="${i === pulseValve}" data-pv="${i}"
+      aria-label="Válvula ${i + 1}${isOpen(i) ? ", aberta" : ""}">${i + 1}${isOpen(i) ? " · aberta" : ""}</button>`;
+  setHtml($("pulsePills"), h);
+  const open = isOpen(pulseValve), go = $("pulseGo");
+  $("pulseState").className = open ? "fp-pulseopen" : "fp-pulseoff";
+  $("pulseState").textContent = `Válvula ${pulseValve + 1} ${valveText(pulseValve)}`;
+  show("pulseDurWrap", !open);
+  go.textContent = pulseBusy || (open ? "Fechar agora" : "Abrir");
+  go.className = "btn big " + (open ? "danger" : "solid");
+  go.disabled = !!pulseBusy;
+}
+onClick("pulsePills", "[data-pv]", (b) => {
+  pulseValve = +b.dataset.pv;
+  $("pulseMsg").textContent = "";
+  renderPulse();
+});
+$("pulseForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!node || pulseBusy) return;
+  const v = pulseValve, closing = isOpen(v), nome = "válvula " + (v + 1);
+  if (!closing && !valid($("pulseForm"))) return;
+  $("pulseMsg").textContent = "";
+  pulseBusy = closing ? "Fechando…" : "Abrindo…";
+  renderPulse();
+  const r = await api("/api/node/node/" + (closing ? "close" : "pulse"), closing ? { valveId: v } : { valveId: v, durationS: +$("pulseDur").value });
+  // Só o estado lido do nó diz se abriu ou fechou; a resposta do comando não basta.
+  const read = await freshPoll();
+  let bad = "";
+  if (!r.ok) bad = `Falha ao ${closing ? "fechar" : "abrir"} a ${nome}: ${errText(r)}.` + (closing && isOpen(v) ? " Ela continua aberta." : "");
+  else if (!read) bad = `Comando enviado, mas o nó não respondeu: não dá para confirmar se a ${nome} ${closing ? "fechou" : "abriu"}.`;
+  else if (isOpen(v) === closing) bad = closing ? `O nó aceitou o comando, mas a ${nome} ainda consta aberta.` : `O nó aceitou o comando, mas a ${nome} consta fechada.`;
+  pulseBusy = "";
+  $("pulseMsg").textContent = bad;
+  toast(bad || `Válvula ${v + 1} ${closing ? "fechada" : "aberta"}.`, !!bad);
+  renderPulse();
+  loadLog();
+});
+
+// ── Rede: comandar zona pelo gateway ────────────────────────────────────────
+let zones = null, netZone = 0, netOpen = true;
+async function loadRoster() {
+  const { ok, body } = await api("/api/node/net/roster");
+  if (ok && Array.isArray(body)) zones = body;
+  const has = !!(zones && zones.length);
+  if (has && !zones.some((z) => z.id === netZone)) netZone = zones[0].id;
+  $("netInfo").textContent = !ok && !has ? "Não foi possível carregar a lista de zonas." : has ? "" : "Este nó não tem a lista de zonas. Digite o número da zona, como aparece no painel do gateway.";
+  show("netRetry", !ok && !has);
+  show("netManual", !has);
+  $("netZoneNum").disabled = has;
+  renderZones();
+}
+function renderZones() {
+  setHtml($("netPills"), (zones || []).map((z) => `<button type="button" class="fp-pill ${z.id === netZone ? "sel" : ""}" aria-pressed="${z.id === netZone}" data-nz="${esc(z.id)}">${esc(z.name || "Zona " + z.id)}</button>`).join(""));
+}
+onClick("netPills", "[data-nz]", (b) => { netZone = +b.dataset.nz; renderZones(); });
+$("netRetry").onclick = loadRoster;
+
+// Segmento Abrir/Fechar: devolve o estado e esconde a duração ao fechar.
+function openSeg(segId, durId, onChange) {
+  onClick(segId, "button", (b) => {
+    const open = b.dataset.act === "open";
+    $(segId).querySelectorAll("button").forEach((x) => {
+      x.classList.toggle("sel", x === b);
+      x.setAttribute("aria-pressed", x === b);
+    });
+    show(durId, open);
+    $(durId).querySelector("input").disabled = !open;
+    onChange(open);
+  });
+}
+openSeg("netSeg", "netDurWrap", (o) => (netOpen = o));
+$("netForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!valid($("netForm"))) return;
+  const zoneId = zones && zones.length ? netZone : +$("netZoneNum").value;
+  const z = (zones || []).find((x) => x.id === zoneId);
+  await cmd($("netGo"), `Pedido para ${netOpen ? "abrir" : "fechar"} ${(z && z.name) || "a zona " + zoneId} enviado ao gateway.`, "Pedido não enviado",
+    "/api/node/net/command", netOpen ? { kind: "open", zoneId, durationS: +$("netDur").value } : { kind: "close", zoneId });
+});
+
+// ── Cobertura ───────────────────────────────────────────────────────────────
+const surveyUrl = () => (node && node.role === ROLE_SERVICO ? "/api/node/service/survey" : "/api/node/survey");
+$("surveyForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const lat = $("svLat").value, lon = $("svLon").value;
+  $("svLat").setCustomValidity(!lat && lon ? "Preencha latitude e longitude, ou deixe as duas vazias." : "");
+  $("svLon").setCustomValidity(lat && !lon ? "Preencha latitude e longitude, ou deixe as duas vazias." : "");
+  if (!valid($("surveyForm"))) return;
+  const min = +$("svTimeout").value;
+  const payload = { intervalS: +$("svInterval").value, timeoutS: Math.round(min * 60) };
+  if (lat) { payload.lat = Math.round(lat * 1e7); payload.lon = Math.round(lon * 1e7); }
+  await cmd($("svGo"), `Teste de cobertura iniciado. Termina sozinho em ${min} min.`, "O teste não começou", surveyUrl() + "/start", payload);
+});
+["svLat", "svLon"].forEach((id) => $(id).addEventListener("input", () => { $("svLat").setCustomValidity(""); $("svLon").setCustomValidity(""); }));
+$("svStop").onclick = (e) => cmd(e.currentTarget, "Teste de cobertura parado.", "Não foi possível parar", surveyUrl() + "/stop");
+
+// ── Abas ────────────────────────────────────────────────────────────────────
+const TABS = { [ROLE_REPETIDOR]: ["node", "survey", "mais"], [ROLE_SERVICO]: ["svcclients", "svcnet", "survey", "svclog", "fw"] };
+let curTab = "node", curSub = "";
+const tabBtns = document.querySelectorAll("nav.tabs button");
+function applyRole() {
+  const tabs = TABS[node.role] || ["node", "net", "survey", "mais"];
+  document.body.dataset.role = node.role;
+  tabBtns.forEach((b) => b.classList.toggle("hidden", !tabs.includes(b.dataset.tab)));
+  ["sensorsCard", "logCard", "pulseForm"].forEach((id) => $(id).classList.toggle("hidden-role", node.role === ROLE_REPETIDOR));
+  openTab(tabs.includes(curTab) ? curTab : tabs[0]);
+}
+function openTab(tab) {
+  curTab = tab;
+  tabBtns.forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".panel").forEach((t) => t.classList.toggle("hidden", t.id !== "tab-" + (tab === "fw" ? "mais" : tab)));
+  document.querySelector(".portal-main").scrollTop = 0;
+  if (tab === "node" && node.role !== ROLE_REPETIDOR) loadLog();
+  if (tab === "net" && !(zones && zones.length)) loadRoster();
+  if (tab === "mais") backToMais();
+  if (tab === "fw") showMaisSub("firmware");
+  if (tab === "svcclients") loadClients();
+  if (tab === "svcnet") loadScan();
+  if (tab === "svclog") loadSvcLog();
+}
+tabBtns.forEach((b) => b.addEventListener("click", () => openTab(b.dataset.tab)));
+
+const SUBS = { enlace: () => loadLink(), coords: () => loadCoords(), firmware: () => loadFirmware() };
+function showMaisSub(key) {
+  curSub = key;
+  show("mais-list", false);
+  show("mais-sub", true);
+  document.querySelectorAll("#mais-sub [data-sub]").forEach((b) => b.classList.toggle("hidden", b.dataset.sub !== key));
+  document.querySelectorAll("#mais-sub .subbar").forEach((b) => b.classList.toggle("hidden", curTab === "fw"));
+  document.querySelector(".portal-main").scrollTop = 0;
+  const back = document.querySelector(`[data-sub="${key}"] .subback`);
+  if (curTab !== "fw") back.focus({ preventScroll: true });
+  if (SUBS[key]) SUBS[key]();
+}
+function backToMais() {
+  const row = document.querySelector(`[data-open="${curSub}"]`);
+  curSub = "";
+  show("mais-sub", false);
+  show("mais-list", true);
+  if (row) row.focus({ preventScroll: true });
+}
+onClick("mais-list", "[data-open]", (b) => showMaisSub(b.dataset.open));
+onClick("mais-sub", ".subback", backToMais);
+
+// ── Mais: enlace, coordenadas, firmware ─────────────────────────────────────
+async function loadLink() {
+  const el = $("enlNeighbors");
+  const { ok, body } = await api("/api/node/link");
+  if (!ok) { if (!el._loaded) loadFailed(el); return; }
+  const hist = body.history || [], lo = Math.min(...hist), hi = Math.max(...hist);
+  $("enlSnr").textContent = hist.length ? dec(body.snrQuarterDb / 4, 2) + " dB" : "—";
+  $("enlRssi").textContent = hist.length ? body.rssiDbm + " dBm" : "—";
+  // SNR do LoRa costuma ser negativo: a altura é relativa à faixa medida, não a zero.
+  setHtml($("enlSpark"), hist.map((v) => `<i style="height:${hi > lo ? Math.round(12 + (88 * (v - lo)) / (hi - lo)) : 50}%"></i>`).join(""));
+  $("enlRange").textContent = hist.length ? `SNR das últimas ${hist.length} leituras · de ${dec(lo / 4, 1)} a ${dec(hi / 4, 1)} dB` : "Nenhuma leitura ainda";
+  loaded(el, (body.neighbors || []).map((n) => {
+    const q = n.snrQuarterDb >= 24 ? "green" : n.snrQuarterDb >= 8 ? "amber" : "red";
+    return `<div class="fp-node"><div class="hd"><span class="id">${nodeHex(n.node)}</span><span class="fp-snr ${q}">${dec(n.snrQuarterDb / 4, 1)} dB</span></div>
+      <div class="meta">${esc(n.name || "sem nome")} · ${n.hops ? esc(n.hops) + (n.hops === 1 ? " salto" : " saltos") : "direto"}</div></div>`;
+  }).join("") || muted("nenhum vizinho ouvido"));
 }
 
-// ── Wizard de 1º boot (§6) — escolha de papel, some após provisionar ─────────
+let coordsDirty = false;
+$("coordsForm").addEventListener("input", () => (coordsDirty = true));
+async function loadCoords() {
+  if (coordsDirty) return;
+  const { ok, body } = await api("/api/node/coords");
+  if (!ok) return toast("Não foi possível ler as coordenadas.", true);
+  if (coordsDirty) return; // o usuário começou a digitar durante a leitura
+  $("coordLat").value = (body.latE7 || 0) / 1e7;
+  $("coordLon").value = (body.lonE7 || 0) / 1e7;
+}
+$("coordsForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!valid($("coordsForm"))) return;
+  const r = await cmd($("coordGo"), "Coordenadas salvas.", "Coordenadas não salvas", "/api/node/coords",
+    { latE7: Math.round($("coordLat").value * 1e7), lonE7: Math.round($("coordLon").value * 1e7) });
+  if (r.ok) coordsDirty = false;
+});
+
+async function loadFirmware() {
+  const { ok, body: s } = await api("/api/node/ota/status");
+  $("fw-arm").disabled = !ok || !s.canArm;
+  if (ok) $("fw-version").textContent = s.fwVersion || "—";
+  $("fw-loader").textContent = !ok ? "Não foi possível verificar se este nó pode ser atualizado."
+    : !s.loaderPresent ? "Atualização indisponível: o módulo de atualização não está instalado neste nó."
+    : !s.loaderBle ? "Atualização indisponível: o módulo instalado não aceita Bluetooth."
+    : s.cycleActive ? "Feche as válvulas e desligue as saídas antes de atualizar."
+    : "Pronto para atualizar por Bluetooth.";
+}
+$("fw-arm").onclick = () => confirmBox("fw-confirm", "O nó reinicia em modo atualização e fica alguns minutos fora do ar. Continuar?", "Entrar", async () => {
+  const r = await cmd($("fw-arm"), "Modo atualização ativado.", "Não foi possível entrar em modo atualização", "/api/node/ota", {});
+  if (!r.ok) return;
+  $("fw-arm").disabled = true;
+  $("fw-loader").textContent = "Modo atualização ativado. Envie o arquivo .bin pelo app Meshtastic.";
+});
+
+// ── Mais: sistema ───────────────────────────────────────────────────────────
+function resetSistema() {
+  show("sis-ble-btns", true);
+  ["sis-ble-active", "sis-note"].forEach((id) => { $(id).textContent = ""; show(id, false); });
+}
+function sisNote(id, msg) { $(id).textContent = msg; show(id, true); }
+onClick("sis-ble-btns", "[data-blemin]", (b) => {
+  const minutes = +b.dataset.blemin;
+  confirmBox("sis-ble-confirm", `O nó reinicia e este portal fica fora do ar por ${minutes} min. Não dá para encerrar antes. Continuar?`, "Abrir janela", async () => {
+    const r = await cmd(b, "Janela Bluetooth aceita. O nó vai reiniciar.", "A janela Bluetooth não foi aberta", "/api/node/ble", { minutes });
+    if (!r.ok) return;
+    show("sis-ble-btns", false);
+    sisNote("sis-ble-active", `Reiniciando com Bluetooth por ${r.body.minutes || minutes} min. O Wi-Fi do portal fica desligado nesse tempo; a janela se encerra sozinha e o portal volta. Depois, reconecte ao Wi-Fi do nó.`);
+  }, true);
+});
+$("sis-backup-btn").onclick = (e) => download(e.currentTarget, "/api/node/node/backup", "node-backup.json", "Backup");
+$("sis-restore-btn").onclick = async () => {
+  const f = await pickedJson("sis-restore-file", 8192);
+  if (!f) return;
+  if (!f.data || typeof f.data !== "object" || f.data.numValves === undefined) return toast("Este arquivo não é um backup de nó.", true);
+  confirmBox("sis-restore-confirm", "As válvulas, sensores, pinos e coordenadas atuais serão trocados pelos do arquivo. Continuar?", "Restaurar", () =>
+    cmd($("sis-restore-btn"), "Backup aplicado. O gateway foi avisado.", "Backup não aplicado", "/api/node/node/restore", f.text, 20000));
+};
+$("sis-reboot-btn").onclick = () => confirmBox("sis-reset-confirm", "O nó fica fora do ar por alguns segundos. Reiniciar agora?", "Reiniciar", async () => {
+  const r = await cmd($("sis-reboot-btn"), "Reiniciando o nó.", "O nó não reiniciou", "/api/node/node/reboot");
+  if (r.ok) sisNote("sis-note", "Reiniciando. Reconecte ao Wi-Fi do nó em cerca de 10 s.");
+}, true);
+$("sis-reset-btn").onclick = () => confirmBox("sis-reset-confirm", "Apaga a chave da rede, o vínculo com o gateway e toda a configuração. O nó volta ao assistente de 1º acesso. Não dá para desfazer.", "Apagar tudo", async () => {
+  const r = await cmd($("sis-reset-btn"), "Reset de fábrica iniciado.", "O reset não foi feito", "/api/node/node/reset");
+  if (r.ok) sisNote("sis-note", "Configuração apagada. O nó está reiniciando; reconecte ao Wi-Fi dele para configurar de novo.");
+});
+
+// ── Assistente de 1º acesso ─────────────────────────────────────────────────
 let wizardShown = false;
 function showWizard() {
   if (wizardShown) return;
   wizardShown = true;
   document.querySelector("header").classList.add("hidden");
   document.querySelector("nav.tabs").classList.add("hidden");
-  document.querySelectorAll("section.panel").forEach((t) => t.classList.add("hidden"));
-  document.getElementById("wizard").classList.remove("hidden");
-  const roles = document.querySelectorAll(".wz-role");
-  const farmWrap = document.getElementById("wz-farm-wrap");
-  let selRole = 1; // default: Gateway
-  const syncFarm = () => { farmWrap.style.display = selRole === 1 ? "block" : "none"; };
-  roles.forEach((b) => (b.onclick = () => {
-    roles.forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    selRole = +b.dataset.role;
-    syncFarm();
-  }));
-  syncFarm();
-  document.getElementById("wz-go").onclick = async () => {
-    const payload = { role: selRole };
-    const farm = document.getElementById("wz-farm").value.trim();
-    if (selRole === 1 && farm) payload.farmName = farm;
-    document.getElementById("wz-msg").textContent = "Gravando…";
-    const { ok, body } = await j("/api/node/provision", { method: "POST", body: JSON.stringify(payload) });
-    document.getElementById("wz-msg").textContent = ok
-      ? "✓ Configurado! O dispositivo reinicia em ~3 s. Reconecte ao portal depois."
-      : "Erro: " + ((body.errors || ["falha"]).join("; "));
-  };
+  document.querySelectorAll(".panel").forEach((t) => t.classList.add("hidden"));
+  show("wizard", true);
 }
-
-// ── Subtelas do "Mais" ───────────────────────────────────────────────────────
-
-// ── Sistema: estado local ────────────────────────────────────────────────────
-let sisBleActive = false;    // janela BLE aberta
-let sisBleMinutes = 0;       // minutos da janela activa
-let sisBleConfirmMin = 0;    // minutos pendentes de confirmação
-
-function refreshSistema() {
-  // Reset visual ao abrir a subtela: fecha callout BLE, oculta msgs
-  sisBleActive = false;
-  sisBleMinutes = 0;
-  sisBleConfirmMin = 0;
-  renderBleState();
-  const restoreMsg = document.getElementById("sis-restore-msg");
-  if (restoreMsg) { restoreMsg.textContent = ""; restoreMsg.classList.add("hidden"); }
-  const rebootMsg = document.getElementById("sis-reboot-msg");
-  if (rebootMsg) { rebootMsg.textContent = ""; rebootMsg.classList.add("hidden"); }
-  const resetConfirm = document.getElementById("sis-reset-confirm");
-  if (resetConfirm) { resetConfirm.classList.add("hidden"); resetConfirm.innerHTML = ""; }
-}
-
-function renderBleState() {
-  const btns = document.getElementById("sis-ble-btns");
-  const confirmEl = document.getElementById("sis-ble-confirm");
-  const activeEl = document.getElementById("sis-ble-active");
-  if (!btns) return;
-
-  if (sisBleActive) {
-    btns.classList.add("hidden");
-    confirmEl.classList.add("hidden");
-    activeEl.innerHTML = `<button type="button" id="sis-ble-stop" class="fp-active"><span class="dot"></span>Janela BLE aberta · ${sisBleMinutes} min. Toque para encerrar.</button>`;
-    activeEl.classList.remove("hidden");
-    document.getElementById("sis-ble-stop").addEventListener("click", doBleFechamento);
-  } else if (sisBleConfirmMin > 0) {
-    btns.classList.add("hidden");
-    activeEl.classList.add("hidden");
-    confirmEl.innerHTML = `<div class="fp-confirm amber"><div class="msg">O portal vai ficar fora do ar por ${sisBleConfirmMin} min enquanto a janela BLE estiver aberta. Continuar?</div>
-      <div class="btns"><button class="btn ghost sm" id="sis-ble-cancel">Cancelar</button>
-      <button class="btn solid sm" id="sis-ble-ok">Abrir janela</button></div></div>`;
-    confirmEl.classList.remove("hidden");
-    document.getElementById("sis-ble-cancel").addEventListener("click", () => {
-      sisBleConfirmMin = 0;
-      renderBleState();
-    });
-    document.getElementById("sis-ble-ok").addEventListener("click", () => doBleAbrir(sisBleConfirmMin));
-  } else {
-    btns.classList.remove("hidden");
-    confirmEl.classList.add("hidden");
-    confirmEl.innerHTML = "";
-    activeEl.classList.add("hidden");
-    activeEl.innerHTML = "";
-  }
-}
-
-async function doBleAbrir(minutes) {
-  sisBleConfirmMin = 0;
-  const { ok, body } = await j("/api/node/ble", { method: "POST", body: JSON.stringify({ minutes }) });
-  if (ok) {
-    sisBleActive = true;
-    sisBleMinutes = body.minutes || minutes;
-  }
-  renderBleState();
-}
-
-async function doBleFechamento() {
-  sisBleActive = false;
-  sisBleMinutes = 0;
-  renderBleState();
-}
-
-// Listeners BLE: injetar após DOM pronto (index.html já existe ao carregar app.js)
-document.querySelectorAll("[data-blemin]").forEach((b) =>
-  b.addEventListener("click", () => {
-    sisBleConfirmMin = +b.dataset.blemin;
-    renderBleState();
-  })
-);
-
-// Listener Backup
-document.getElementById("sis-backup-btn").addEventListener("click", async () => {
-  const btn = document.getElementById("sis-backup-btn");
-  const msg = document.getElementById("sis-backup-msg");
-  btn.disabled = true;
-  msg.textContent = "Gerando backup…";
-  try {
-    const r = await rawFetch("/api/node/node/backup");
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const text = await r.text();
-    if (!text || text[0] !== "{") throw new Error("resposta vazia/inválida");
-    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "node-backup.json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    msg.textContent = "Backup baixado (" + text.length + " bytes).";
-  } catch (e) {
-    msg.textContent = "Falha ao gerar backup (" + e.message + ").";
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-// Listener Restaurar
-document.getElementById("sis-restore-btn").addEventListener("click", async () => {
-  const file = document.getElementById("sis-restore-file").files[0];
-  const msg = document.getElementById("sis-restore-msg");
-  if (!file) { msg.textContent = "Escolha um arquivo .json primeiro."; msg.classList.remove("hidden"); return; }
-  const t = await file.text();
-  const { ok, body } = await j("/api/node/node/restore", { method: "POST", body: t });
-  if (ok) {
-    msg.textContent = "Backup aplicado · epoch " + body.epoch + ". O gateway foi avisado.";
-    msg.classList.remove("hidden");
-  } else {
-    msg.textContent = (body.errors || ["erro"]).join("; ");
-    msg.classList.remove("hidden");
-  }
-});
-
-// Listener Reiniciar
-document.getElementById("sis-reboot-btn").addEventListener("click", async () => {
-  await j("/api/node/node/reboot", { method: "POST" });
-  const msg = document.getElementById("sis-reboot-msg");
-  msg.textContent = "Reiniciando. Reconecte ao portal em ~10 s.";
-  msg.classList.remove("hidden");
-});
-
-// Listener Reset de fábrica
-document.getElementById("sis-reset-btn").addEventListener("click", () => {
-  const confirmEl = document.getElementById("sis-reset-confirm");
-  confirmEl.innerHTML = `<div class="fp-confirm"><div class="msg">Apaga a chave da rede, o vínculo com o gateway e toda a configuração. O nó volta ao assistente de 1º acesso.</div>
-    <div class="btns"><button class="btn ghost sm" id="sis-reset-cancel">Cancelar</button>
-    <button class="btn danger sm" id="sis-reset-ok">Apagar tudo</button></div></div>`;
-  confirmEl.classList.remove("hidden");
-  document.getElementById("sis-reset-cancel").addEventListener("click", () => {
-    confirmEl.classList.add("hidden");
-    confirmEl.innerHTML = "";
+let wzRole = ROLE_GATEWAY;
+onClick("wizard", ".wz-role", (b) => {
+  wzRole = +b.dataset.role;
+  document.querySelectorAll(".wz-role").forEach((x) => {
+    x.classList.toggle("active", x === b);
+    x.setAttribute("aria-pressed", x === b);
   });
-  document.getElementById("sis-reset-ok").addEventListener("click", async () => {
-    await j("/api/node/node/reset", { method: "POST" });
-    confirmEl.classList.add("hidden");
-    confirmEl.innerHTML = "";
-  });
+  show("wz-farm-wrap", wzRole === ROLE_GATEWAY);
 });
+$("wz-go").onclick = async () => {
+  const payload = { role: wzRole }, farm = $("wz-farm").value.trim(), btn = $("wz-go");
+  if (wzRole === ROLE_GATEWAY && farm) payload.farmName = farm;
+  $("wz-msg").textContent = "Gravando…";
+  const r = await cmd(btn, "Dispositivo configurado.", "Não foi possível configurar", "/api/node/provision", payload);
+  $("wz-msg").textContent = r.ok ? "Configurado. O dispositivo reinicia em cerca de 3 s; reconecte ao Wi-Fi dele depois."
+    : "Não foi possível configurar: " + errText(r) + ". Tente de novo.";
+  if (r.ok) document.querySelectorAll("#wizard button,#wizard input").forEach((x) => (x.disabled = true));
+};
 
-function showMaisSub(key) {
-  document.getElementById('mais-list').classList.add('hidden');
-  const sub = document.getElementById('mais-sub');
-  sub.classList.remove('hidden');
-  sub.querySelectorAll('[data-sub]').forEach((b) => b.classList.toggle('hidden', b.dataset.sub !== key));
-  if (key === 'enlace') refreshEnlace();
-  if (key === 'coords') loadCoords();
-  if (key === 'firmware') refreshFirmware();
-  if (key === 'sistema') refreshSistema();
-}
-
-function backToMais() {
-  document.getElementById('mais-sub').classList.add('hidden');
-  document.getElementById('mais-list').classList.remove('hidden');
-}
-
-document.querySelectorAll("nav.tabs button").forEach((b) =>
-  b.addEventListener("click", () => {
-    document.querySelectorAll("nav.tabs button").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    document.querySelectorAll(".panel").forEach((t) => t.classList.add("hidden"));
-    document.getElementById("tab-" + b.dataset.tab).classList.remove("hidden");
-    if (b.dataset.tab === "mais") {
-      if (b.classList.contains("svc-firmware")) {
-        // Aba Firmware do device Serviço: abre direto na subtela firmware
-        showMaisSub("firmware");
-      } else {
-        // Aba Mais normal: volta para a lista
-        backToMais();
-      }
-    }
-  })
-);
-
-let pulseValve = 0, pulseOpen = false;
-function renderPulsePills(n) {
-  const wrap = document.getElementById("pulsePills");
-  if (!wrap) return;
-  let h = "";
-  for (let i = 0; i < (n || 0); i++) h += `<button type="button" class="fp-pill ${i === pulseValve ? "sel" : ""}" data-pv="${i}">${i}</button>`;
-  wrap.innerHTML = h || "<span class='muted'>—</span>";
-  wrap.querySelectorAll("[data-pv]").forEach((b) => b.onclick = () => { pulseValve = +b.dataset.pv; renderPulsePills(n); });
-  const st = document.getElementById("pulseState");
-  if (st) st.innerHTML = pulseOpen ? `<div class="fp-pulseopen">Válvula aberta</div>` : "";
-  const go = document.getElementById("pulseGo");
-  if (go) go.textContent = pulseOpen ? "Fechar agora" : "Abrir";
-}
-document.getElementById("pulseGo").addEventListener("click", async () => {
-  const durationS = +document.getElementById("pulseDur").value;
-  const n = document.querySelectorAll("#pulsePills [data-pv]").length;
-  if (pulseOpen) { pulseOpen = false; document.getElementById("pulseMsg").textContent = "Fechado"; renderPulsePills(n); return; }
-  const { ok, body } = await j("/api/node/node/pulse", { method: "POST", body: JSON.stringify({ valveId: pulseValve, durationS }) });
-  document.getElementById("pulseMsg").textContent = ok ? "OK" : (body.errors || ["erro"]).join("; ");
-  pulseOpen = ok; renderPulsePills(n);
-  refresh();
-});
-
-let netZone = 0, netAction = "open";
-async function loadRoster() {
-  const { ok, body } = await j("/api/node/net/roster");
-  const wrap = document.getElementById("netPills");
-  let items = (ok && Array.isArray(body) && body.length) ? body : Array.from({ length: 24 }, (_, i) => ({ id: i + 1, name: "Zona " + (i + 1) }));
-  if (!netZone && items.length) netZone = items[0].id;
-  wrap.innerHTML = items.map((z) => `<button type="button" class="fp-pill ${z.id === netZone ? "sel" : ""}" data-nz="${z.id}">${z.name}</button>`).join("");
-  wrap.querySelectorAll("[data-nz]").forEach((b) => b.onclick = () => { netZone = +b.dataset.nz; loadRoster(); });
-}
-document.querySelectorAll("#netSeg button").forEach((b) => b.addEventListener("click", () => {
-  netAction = b.dataset.act;
-  document.querySelectorAll("#netSeg button").forEach((x) => x.classList.toggle("sel", x === b));
-}));
-document.getElementById("netGo").addEventListener("click", async () => {
-  const durationS = +document.getElementById("netDur").value;
-  const payload = netAction === "open" ? { kind: "open", zoneId: netZone, durationS } : { kind: "close", zoneId: netZone };
-  const { ok, body } = await j("/api/node/net/command", { method: "POST", body: JSON.stringify(payload) });
-  document.getElementById("netMsg").textContent = ok ? "Enviado" : (body.errors || ["erro"]).join("; ");
-});
-
-loadRoster();
-loadCoords();
-refresh();
-refreshLog();
-setInterval(refresh, 3000);
-
-// ── Fase 8c — portal do device SERVICO (§11.8) ──────────────────────────────
-function initService() {
-  svcInit = true;
-  document.querySelectorAll(".svc-only").forEach((b) => b.classList.remove("hidden"));
-  document.querySelectorAll(".svc-firmware").forEach((b) => b.classList.remove("hidden"));
-  // serviço usa [svcclients, svcnet, survey, svclog, firmware]; esconde abas de nó/rede-local e Mais
-  document.querySelectorAll('nav.tabs button:not(.svc-only):not(.svc-firmware):not(.survey-tab)').forEach((b) => b.classList.add("hidden"));
-  document.querySelector('[data-tab="svcclients"]').click();
-  document.getElementById("hdrName").textContent = "Dispositivo de Serviço";
-  document.getElementById("hdrSub").textContent = "Cofre multi-cliente";
-  document.querySelectorAll(".node-mais").forEach((b) => b.classList.add("hidden"));
-  loadClients();
-  loadSvcLog();
-}
-
-let svcConfirmClient = null;
+// ── Serviço: clientes ───────────────────────────────────────────────────────
+let clients = [];
 async function loadClients() {
-  const { ok, body } = await j("/api/node/service/clients");
-  const el = document.getElementById("clientsList");
-  if (!ok || !body.clients) { el.textContent = "—"; return; }
-  el.innerHTML = `<div class="stack">` + (body.clients.map((c) => {
-    const badge = c.active ? `<span class="fp-badge-green">▶ ativo</span>`
-      : `<button data-sel="${c.id}">Selecionar</button>`;
-    const confirm = svcConfirmClient === c.id ? `<div class="fp-confirm"><div class="msg">Re-tunar no canal deste cliente? O dispositivo reinicia (~3 s).</div>
-      <div class="btns"><button class="btn ghost sm" data-cxl="1">Cancelar</button><button class="btn danger sm" data-cok="${c.id}">Confirmar</button></div></div>` : "";
-    return `<div class="fp-node"><div class="hd"><div><div class="fp-nm">${c.nome || c.id}</div>
-      <div class="meta">canal ${c.canal} · ${c.estacoes} nós</div></div>${badge}</div>${confirm}</div>`;
-  }).join("") || "nenhum cliente no cofre") + `</div>`;
-  el.querySelectorAll("button[data-sel]").forEach((b) => b.onclick = () => { svcConfirmClient = b.dataset.sel; loadClients(); });
-  const cxl = el.querySelector("[data-cxl]"); if (cxl) cxl.onclick = () => { svcConfirmClient = null; loadClients(); };
-  const cok = el.querySelector("[data-cok]"); if (cok) cok.onclick = () => doSelectClient(cok.dataset.cok);
+  const el = $("clientsList");
+  const { ok, body } = await api("/api/node/service/clients");
+  if (!ok || !Array.isArray(body.clients)) return loadFailed(el);
+  clients = body.clients;
+  loaded(el, clients.map((c, i) => `<div class="fp-node"><div class="hd"><div><div class="fp-nm">${esc(c.nome || c.id)}</div>
+      <div class="meta">canal ${esc(c.canal || "—")} · ${esc(c.estacoes || 0)} ${c.estacoes === 1 ? "estação" : "estações"}</div></div>
+      ${c.active ? '<span class="fp-badge-green">Ativo</span>' : `<button type="button" data-client="${i}">Selecionar</button>`}</div></div>`).join("")
+    || muted("nenhum cliente no cofre"));
 }
-async function doSelectClient(id) {
-  svcConfirmClient = null;
-  await j("/api/node/service/select", { method: "POST", body: JSON.stringify({ id }) });
-  document.getElementById("clientsMsg").textContent = "Re-tunando… reconecte ao portal após o reboot.";
-}
-
-function exportVault() { location.href = "/api/node/service/export"; }
+onClick("clientsList", "[data-client]", (b) => {
+  const c = clients[+b.dataset.client], nome = c.nome || c.id;
+  confirmBox("clientsConfirm", `Mudar para a rede de ${nome}? Este dispositivo reinicia (cerca de 3 s) e você precisa reconectar ao Wi-Fi dele.`, "Mudar", async () => {
+    const r = await cmd(b, `Mudando para ${nome}. Reconecte após o reinício.`, "Cliente não selecionado", "/api/node/service/select", { id: c.id });
+    if (!r.ok) loadClients();
+  }, true);
+});
+$("exportBtn").onclick = (e) => download(e.currentTarget, "/api/node/service/export", "irrig-vault.json", "Cofre");
 
 async function importVault(replace) {
-  const f = document.getElementById("importFile").files[0];
-  if (!f) { document.getElementById("clientsMsg").textContent = "escolha um arquivo"; return; }
-  const url = "/api/node/service/import" + (replace ? "/replace" : "");
-  const { ok, body } = await j(url, { method: "POST", body: await f.text() });
-  document.getElementById("clientsMsg").textContent = ok ? "Importado" : (body.errors || ["erro"]).join("; ");
-  loadClients();
+  const f = await pickedJson("importFile", 65536);
+  if (!f) return;
+  const n = f.data && Array.isArray(f.data.clients) ? f.data.clients.length : -1;
+  if (n < 0) return toast("Este arquivo não é um cofre de clientes.", true);
+  const send = async () => {
+    const r = await cmd($(replace ? "importReplaceBtn" : "importBtn"), replace ? "Cofre substituído." : "Clientes importados.", "Cofre não importado",
+      "/api/node/service/import" + (replace ? "/replace" : ""), f.text, 60000);
+    if (r.ok) $("importFile").value = "";
+    loadClients();
+  };
+  if (!replace) return send();
+  confirmBox("importConfirm", `Todos os clientes gravados neste dispositivo serão apagados e trocados pelos ${n} do arquivo. Não dá para desfazer: exporte o cofre antes.`, "Apagar e substituir", send);
 }
+$("importBtn").onclick = () => importVault(false);
+$("importReplaceBtn").onclick = () => importVault(true);
 
-async function startScanSvc() {
-  await j("/api/node/service/scan", { method: "POST" });
-  document.getElementById("svcnetMsg").textContent = "Varredura disparada…";
-  setTimeout(pollScanSvc, 1500);
-}
-
-function nodeHex(n) { return "!" + (n >>> 0).toString(16).padStart(8, "0"); }
-
-async function pollScanSvc() {
-  const { ok, body } = await j("/api/node/service/scan");
-  const el = document.getElementById("svcNodes");
-  if (!ok || !body.nodes || !body.nodes.length) { el.textContent = "nenhum respondente ainda"; return; }
-  el.innerHTML = `<div class="stack">` + body.nodes.map((n) => {
-    const hx = nodeHex(n.node);
-    return `<div class="fp-node"><div class="hd"><span class="id">${hx}</span><span class="fp-badge-green">${ROLES[n.role] || n.role}</span></div>
-      <div class="meta">epoch ${n.epoch} · ${(n.vbat / 100).toFixed(1).replace('.', ',')} V · fw 0x${(n.fw || 0).toString(16)} · snr ${(n.snr / 4).toFixed(0)}</div>
-      <div class="acts">
-        <button class="fp-pill" data-rd="${hx}">Ler cfg</button>
-        <button class="fp-pill" data-pulse="${hx}">Pulso</button>
-        <button class="fp-pill" data-zone="${hx}">Zona</button>
-        <button class="fp-pill danger" data-rs="${hx}">RESYNC</button>
-      </div></div>`;
-  }).join("") + `</div>`;
-  el.querySelectorAll("button[data-rd]").forEach((b) => b.onclick = () => readConfig(b.dataset.rd));
-  el.querySelectorAll("button[data-pulse]").forEach((b) => b.onclick = () => nodeAction(b.dataset.pulse, "pulse"));
-  el.querySelectorAll("button[data-zone]").forEach((b) => b.onclick = () => nodeAction(b.dataset.zone, "zone"));
-  el.querySelectorAll("button[data-rs]").forEach((b) => b.onclick = () => nodeAction(b.dataset.rs, "resync"));
-}
-
-async function nodeAction(node, action) {
-  let extra = {};
-  if (action === "pulse") {
-    extra = { valveId: +prompt("Válvula (0-7)", "0"), durationS: +prompt("Duração (s)", "10") };
-  } else if (action === "zone") {
-    const zoneId = +prompt("Zona (1-255)", "1");
-    const open = confirm("Abrir? (Cancelar = fechar)");
-    extra = { zoneId, open: open ? 1 : 0, durationS: open ? +prompt("Duração (s)", "300") : 0 };
+// ── Serviço: rede do cliente ────────────────────────────────────────────────
+let scanRun = 0;
+$("svcScanBtn").onclick = async () => {
+  const run = ++scanRun, btn = $("svcScanBtn");
+  const r = await cmd(btn, "Varredura iniciada.", "A varredura não começou", "/api/node/service/scan");
+  if (!r.ok) return;
+  btn.disabled = true;
+  btn.textContent = "Varrendo…";
+  for (let i = 0; i < 5 && run === scanRun; i++) { // os nós respondem espalhados no tempo
+    await later(3000);
+    if (curTab === "svcnet" && !document.hidden) await loadScan(i < 4);
   }
-  const { ok, body } = await j("/api/node/service/node/action",
-    { method: "POST", body: JSON.stringify({ node, action, ...extra }) });
-  document.getElementById("svcnetMsg").textContent = ok ? "OK" : (body.errors || ["erro"]).join("; ");
+  btn.disabled = false;
+  btn.textContent = "Varredura";
+};
+async function loadScan(searching) {
+  const el = $("svcNodes");
+  const { ok, body } = await api("/api/node/service/scan");
+  if (!ok) return loadFailed(el);
+  loaded(el, (body.nodes || []).map((n) => {
+    const hx = nodeHex(n.node), b = (act, txt) => `<button type="button" class="fp-pill" data-act="${act}" data-node="${hx}">${txt}</button>`;
+    // Zona é um pedido ao gateway (as estações o ignoram); repetidor não executa comandos.
+    return `<div class="fp-node"><div class="hd"><span class="id">${hx}</span><span class="fp-badge-green">${esc(ROLES[n.role] || "papel " + n.role)}</span></div>
+      <div class="meta">${fmtV(n.vbat)} · SNR ${dec(n.snr / 4, 1)} dB · configuração nº ${esc(n.epoch)} · firmware ${esc((n.fw || 0).toString(16))}</div>
+      ${n.role === ROLE_REPETIDOR ? "" : `<div class="acts">${b("cfg", "Ler configuração")}${b("pulse", "Pulso")}${n.role === ROLE_GATEWAY ? b("zone", "Zona") : ""}${b("resync", "Ressincronizar")}</div>`}</div>`;
+  }).join("") || muted(searching ? "Procurando… nenhuma resposta ainda" : "Nenhum nó encontrado. Toque em Varredura."));
+}
+onClick("svcNodes", "[data-act]", (b) => {
+  const n = b.dataset.node, act = b.dataset.act;
+  if (act === "cfg") return readConfig(n);
+  // Só pergunta ao nó o último número de mensagem dele; não altera nada, por isso não pede confirmação.
+  if (act === "resync") return cmd(b, `Ressincronização pedida a ${n}.`, "Pedido não enviado", "/api/node/service/node/action", { node: n, action: "resync" });
+  actionForm(n, act);
+});
+
+function actionForm(n, act) {
+  const el = $("svcAct"), zone = act === "zone";
+  let open = true;
+  el._html = null;
+  setHtml(el, `<form id="actForm" class="fp-inline stack" novalidate><b>${zone ? "Comandar zona" : "Teste de pulso"} · ${esc(n)}</b>
+    ${zone ? `<label>Número da zona <input type="number" id="actZone" min="1" max="255" required /></label>
+      <div class="fp-seg" id="actSeg"><button type="button" class="sel" data-act="open" aria-pressed="true">Abrir</button><button type="button" data-act="close" aria-pressed="false">Fechar</button></div>`
+      : `<label>Válvula <select id="actValve">${[1, 2, 3, 4, 5, 6, 7, 8].map((v) => `<option value="${v - 1}">${v}</option>`).join("")}</select></label>`}
+    <label id="actDurWrap">Duração (segundos, até 7200) <input type="number" id="actDur" min="1" max="7200" value="${zone ? 300 : 10}" required /></label>
+    <div class="fp-btns"><button type="button" class="btn ghost sm" id="actCancel">Cancelar</button><button type="submit" class="btn solid sm" id="actGo">Enviar</button></div></form>`);
+  const close = () => setHtml(el, "");
+  if (zone) openSeg("actSeg", "actDurWrap", (o) => (open = o));
+  $("actCancel").onclick = close;
+  $("actForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!valid($("actForm"))) return;
+    const body = { node: n, action: act };
+    if (zone) { body.zoneId = +$("actZone").value; body.open = open ? 1 : 0; } else body.valveId = +$("actValve").value;
+    body.durationS = open ? +$("actDur").value : 0;
+    const r = await cmd($("actGo"), `Comando enviado por rádio a ${n}.`, "Comando não enviado", "/api/node/service/node/action", body);
+    if (r.ok) close();
+  };
+  el.scrollIntoView({ block: "nearest" });
+  el.querySelector("input,select").focus({ preventScroll: true });
 }
 
-// Editor de config — campos escalares/pinos como inputs; sensores/intertravamentos como JSON.
-const CFG_SCALARS = ["numValves", "hbMinutes", "vbatMinAbrirCentiV", "maxOpenConfigS", "cmdRatePerMin", "pulseMs",
-  "digitalInActiveLow", "pinBtn", "pinLed", "pinTamper", "hwFlags", "latE7", "lonE7"];
-const CFG_PINS = ["pinsHbridgeA", "pinsHbridgeB", "pinsDigitalIn", "pinsGpo"];
-let cfgNode = null;
+// ── Serviço: editor de configuração ─────────────────────────────────────────
+// [chave, rótulo, mínimo, máximo, escala]; pinos aceitam vazio = sem pino (-1).
+const PIN_MAX = 48;
+const CFG_NUMS = [
+  ["numValves", "Quantidade de válvulas", 0, 8],
+  ["hbMinutes", "Intervalo entre relatórios (min)", 1, 65535],
+  ["vbatMinAbrirCentiV", "Bateria mínima para abrir (V)", 0, 655.35, 100],
+  ["maxOpenConfigS", "Tempo máximo de válvula aberta (s; 0 = padrão)", 0, 65535],
+  ["cmdRatePerMin", "Comandos aceitos por minuto", 1, 255],
+  ["pulseMs", "Duração do pulso da válvula (ms)", 1, 1000],
+  ["latE7", "Latitude (graus)", -90, 90, 1e7],
+  ["lonE7", "Longitude (graus)", -180, 180, 1e7],
+];
+const CFG_PIN = [["pinBtn", "Pino do botão"], ["pinLed", "Pino do LED"], ["pinTamper", "Pino do sensor de violação"]];
+const CFG_PINS = [["pinsHbridgeA", "Válvulas: pinos do lado A", 8], ["pinsHbridgeB", "Válvulas: pinos do lado B", 8],
+  ["pinsDigitalIn", "Entradas digitais: pinos", 4], ["pinsGpo", "Saídas auxiliares: pinos", 2]];
+const CFG_BITS = [["digitalInActiveLow", "Entradas que acionam em nível baixo", ["1", "2", "3", "4"]],
+  ["hwFlags", "Sensor de violação", ["aciona em nível baixo"]]];
+const CFG_JSON = [["sensores", "Sensores (JSON)"], ["localInterlocks", "Intertravamentos locais (JSON)"]];
+let cfgNode = null, cfgRead = null, cfgRun = 0;
+const cfgSent = {}; // nó → versão de que partiu a última gravação
 
-async function readConfig(node) {
-  cfgNode = node;
-  document.getElementById("cfgMsg").textContent = "Lendo… (aguardando reply do nó)";
-  for (let i = 0; i < 20; i++) {
-    const { ok, body } = await j("/api/node/service/node/config/read", { method: "POST", body: JSON.stringify({ node }) });
-    if (ok && !body.pending) { fillEditor(body); document.getElementById("cfgMsg").textContent = "Config lida de " + node; return; }
-    await new Promise((r) => setTimeout(r, 700));
+async function readConfig(n) {
+  const run = ++cfgRun, msg = $("cfgMsg");
+  show("cfgEditor", false);
+  show("cfgCard", true);
+  $("cfgCard").scrollIntoView({ block: "start" });
+  msg.textContent = `Lendo a configuração de ${n} por rádio… pode levar até 30 s.`;
+  // O dispositivo só repete o pedido por rádio a cada 15 s; estas consultas apenas perguntam se a resposta chegou.
+  for (let i = 0; i < 7; i++) {
+    const r = await api("/api/node/service/node/config/read", { node: n });
+    if (run !== cfgRun) return;
+    if (r.ok && !r.body.pending) {
+      fillEditor(n, r.body);
+      msg.textContent = cfgSent[n] !== undefined && cfgSent[n] === r.body.configEpoch
+        ? "Atenção: o nó ainda informa a versão anterior à sua última gravação. Aguarde um pouco e leia de novo antes de editar."
+        : `Configuração lida de ${n}.`;
+      return;
+    }
+    if (!r.ok) { msg.textContent = "Leitura falhou: " + errText(r) + "."; return; }
+    await later(5000);
+    if (run !== cfgRun) return;
   }
-  document.getElementById("cfgMsg").textContent = "Timeout lendo config (nó fora de alcance?)";
+  msg.textContent = `${n} não respondeu. Verifique se está ligado e ao alcance e tente de novo.`;
 }
 
-function fillEditor(c) {
-  let html = `<p class="muted">Geridos (read-only): role=${c.role} · epoch=${c.configEpoch} · gw=0x${(c.boundGateway >>> 0).toString(16)}</p>`;
-  CFG_SCALARS.forEach((k) => (html += `<label>${k} <input id="cfg_${k}" type="number" value="${c[k]}"></label>`));
-  CFG_PINS.forEach((k) => (html += `<label>${k} (csv) <input id="cfg_${k}" value="${(c[k] || []).join(",")}"></label>`));
-  html += `<label>sensores (JSON) <textarea id="cfg_sensores" rows="4">${JSON.stringify(c.sensores || [])}</textarea></label>`;
-  html += `<label>localInterlocks (JSON) <textarea id="cfg_localInterlocks" rows="4">${JSON.stringify(c.localInterlocks || [])}</textarea></label>`;
-  html += `<div><div class="fp-lbl">Rota de gravação</div><div class="fp-seg" id="cfgSeg">
-    <button type="button" data-r="direct" class="sel">Direta (epoch+1)</button>
-    <button type="button" data-r="gateway">Via gateway</button></div></div>`;
-  html += `<button type="button" id="cfgSave" class="btn solid sm">Gravar config</button>`;
-  const box = document.getElementById("cfgEditor");
-  box.innerHTML = html;
-  box.classList.remove("hidden");
-  document.getElementById("cfgSave").onclick = writeConfig;
-  window.__cfgRoute = "direct";
-  box.querySelectorAll("#cfgSeg button").forEach((b) => b.onclick = () => {
-    window.__cfgRoute = b.dataset.r;
-    box.querySelectorAll("#cfgSeg button").forEach((x) => x.classList.toggle("sel", x === b));
-  });
+function fillEditor(n, c) {
+  cfgNode = n;
+  cfgRead = c;
+  const num = (k, label, min, max, scale, opt) => `<label>${label} <input id="cfg_${k}" type="number" min="${min}" max="${max}" step="${scale ? "any" : 1}"
+    ${opt || c[k] === undefined ? "" : "required"} value="${esc(c[k] === undefined || (opt && c[k] < 0) ? "" : c[k] / (scale || 1))}"></label>`;
+  const pins = (k) => { const a = (c[k] || []).slice(); while (a.length && a[a.length - 1] < 0) a.pop(); return a.join(", "); };
+  $("cfgInfo").textContent = `${n} · ${ROLES[c.role] || "papel não informado"} · configuração nº ${c.configEpoch === undefined ? "—" : c.configEpoch} · gateway ${c.boundGateway ? nodeHex(c.boundGateway) : "—"}`;
+  $("cfgFields").innerHTML = CFG_NUMS.map((f) => num(...f)).join("")
+    + CFG_PIN.map(([k, l]) => num(k, l + " (vazio = sem pino)", -1, PIN_MAX, 0, true)).join("")
+    + CFG_PINS.map(([k, l]) => `<label>${l}, na ordem e separados por vírgula <input id="cfg_${k}" inputmode="text" autocomplete="off" placeholder="sem pinos" value="${esc(pins(k))}"></label>`).join("")
+    + CFG_BITS.map(([k, l, names]) => `<fieldset><legend>${l}</legend>${names.map((t, i) => `<label class="ck"><input type="checkbox" data-bit="${k}" value="${1 << i}"${(c[k] >> i) & 1 ? " checked" : ""}> ${t}</label>`).join("")}</fieldset>`).join("")
+    + `<details><summary>Avançado: sensores e intertravamentos</summary>${CFG_JSON.map(([k, l]) => `<label>${l} <textarea id="cfg_${k}" rows="6" spellcheck="false">${esc(JSON.stringify(c[k] || [], null, 1))}</textarea></label>`).join("")}</details>`;
+  show("cfgEditor", true);
 }
 
-async function writeConfig() {
-  const g = (id) => document.getElementById("cfg_" + id);
+// "4, , 7" → [4, -1, 7, -1…]; devolve texto com o motivo se inválido.
+function parsePins(text, len) {
+  const out = text.trim() ? text.split(",").map((x) => x.trim()) : [];
+  if (out.length > len) return `Use no máximo ${len} pinos.`;
+  for (let i = 0; i < len; i++) {
+    const v = out[i] || "-1";
+    if (!/^(-1|\d{1,2})$/.test(v) || +v > PIN_MAX) return `"${v}" não é um pino válido (0 a ${PIN_MAX}; vazio ou -1 = sem pino).`;
+    out[i] = +v;
+  }
+  return out;
+}
+$("cfgEditor").addEventListener("input", (e) => e.target.setCustomValidity(""));
+$("cfgEditor").addEventListener("submit", async (e) => {
+  e.preventDefault();
   const config = {};
-  CFG_SCALARS.forEach((k) => (config[k] = +g(k).value));
-  CFG_PINS.forEach((k) => (config[k] = g(k).value.split(",").map((x) => +x.trim())));
-  try {
-    config.sensores = JSON.parse(g("sensores").value);
-    config.localInterlocks = JSON.parse(g("localInterlocks").value);
-  } catch (e) {
-    document.getElementById("cfgMsg").textContent = "JSON inválido em sensores/localInterlocks";
-    return;
-  }
-  const route = window.__cfgRoute || "direct";
-  const { ok, body } = await j("/api/node/service/node/config/write",
-    { method: "POST", body: JSON.stringify({ node: cfgNode, route, config }) });
-  document.getElementById("cfgMsg").textContent = ok ? "Config gravada" : (body.errors || ["erro"]).join("; ");
-}
+  const put = (k, v) => { if (cfgRead[k] !== undefined) config[k] = v; }; // campo que o nó não informou não é enviado
+  CFG_PINS.forEach(([k, , len]) => {
+    const v = parsePins($("cfg_" + k).value, (cfgRead[k] || []).length || len);
+    $("cfg_" + k).setCustomValidity(typeof v === "string" ? v : "");
+    put(k, v);
+  });
+  CFG_JSON.forEach(([k]) => {
+    let v = null;
+    try { v = JSON.parse($("cfg_" + k).value); } catch (err) {}
+    const good = Array.isArray(v) && v.length <= 4 && v.every((x) => x && typeof x === "object" && !Array.isArray(x) && Object.values(x).every(Number.isInteger));
+    $("cfg_" + k).setCustomValidity(good ? "" : "JSON inválido: use uma lista de até 4 itens só com números inteiros.");
+    put(k, v);
+  });
+  if (!valid($("cfgEditor"))) return;
+  CFG_NUMS.forEach(([k, , , , scale]) => put(k, Math.round($("cfg_" + k).value * (scale || 1))));
+  CFG_PIN.forEach(([k]) => put(k, $("cfg_" + k).value === "" ? -1 : +$("cfg_" + k).value));
+  CFG_BITS.forEach(([k, , names]) => {
+    let v = cfgRead[k] & ~((1 << names.length) - 1); // preserva os bits que a tela não mostra
+    document.querySelectorAll(`[data-bit="${k}"]:checked`).forEach((x) => (v |= +x.value));
+    put(k, v);
+  });
+  const n = cfgNode;
+  const r = await cmd($("cfgSave"), "Configuração enviada por rádio.", "Configuração não enviada", "/api/node/service/node/config/write",
+    { node: n, route: "direct", config }, 20000);
+  if (!r.ok) return;
+  cfgSent[n] = cfgRead.configEpoch;
+  show("cfgEditor", false);
+  $("cfgMsg").textContent = `Enviada a ${n}. Faça uma varredura: o número da configuração sobe quando o nó aceita.`;
+});
+$("cfgCancel").onclick = () => { cfgRun++; show("cfgCard", false); };
 
 async function loadSvcLog() {
-  const { ok, body } = await j("/api/node/service/log");
-  const el = document.getElementById("svcLogList");
-  if (!ok || !body.log || !body.log.length) { el.textContent = "log vazio"; return; }
-  el.innerHTML = `<div class="fp-log">` + body.log.map((r) => {
-    const ac = `${r.ev}${r.node ? " · 0x" + (r.node >>> 0).toString(16) : ""}`;
-    return `<div class="row"><span class="ts">up=${r.up}</span><span class="ac">${ac}</span></div>`;
-  }).join("") + `</div>`;
+  const el = $("svcLogList");
+  const { ok, body } = await api("/api/node/service/log");
+  if (!ok) return loadFailed(el);
+  // O nó manda do mais antigo para o mais novo.
+  const rows = (body.log || []).slice().reverse().map((r) => [r.ts ? fmtDate(r.ts) : "ligado há " + fmtUptime(r.up || 0),
+    SVC_EVENTOS[r.ev] || String(r.ev || "—").replace(/_/g, " "), r.node ? nodeHex(r.node) : ""]);
+  loaded(el, rows.length ? logRows(rows) : muted("nenhum registro"));
 }
+$("svcLogRefresh").onclick = loadSvcLog;
 
-document.getElementById("svcScanBtn").addEventListener("click", startScanSvc);
-document.getElementById("svcLogRefresh").addEventListener("click", loadSvcLog);
-document.getElementById("exportBtn").addEventListener("click", exportVault);
-document.getElementById("importBtn").addEventListener("click", () => importVault(false));
-document.getElementById("importReplaceBtn").addEventListener("click", () => importVault(true));
-
-// ── Aba Firmware — status OTA + armar atualização BLE ───────────────────────
-async function refreshFirmware() {
-  try {
-    const { ok, body: s } = await j("/api/node/ota/status");
-    if (!ok) return;
-    document.getElementById("fw-version").textContent = s.fwVersion || "—";
-    const loader = document.getElementById("fw-loader");
-    if (!s.loaderPresent) loader.textContent = "OTA indisponível: loader ausente.";
-    else if (!s.loaderBle) loader.textContent = "OTA indisponível: loader sem suporte BLE.";
-    else if (s.cycleActive) loader.textContent = "Feche as zonas ativas antes de atualizar.";
-    else loader.textContent = "Pronto para atualizar via BLE.";
-    document.getElementById("fw-arm").disabled = !s.canArm;
-  } catch (e) {}
-}
-
-document.getElementById("fw-arm").addEventListener("click", async () => {
-  if (!confirm("Entrar em modo atualização? O nó vai reiniciar e ficar alguns minutos fora do ar."))
-    return;
-  const btn = document.getElementById("fw-arm");
-  btn.disabled = true;
-  try {
-    const { ok, body: j2 } = await j("/api/node/ota", { method: "POST", body: "{}" });
-    if (ok) {
-      document.getElementById("fw-loader").textContent =
-        "Modo atualização armado. Use o app Meshtastic (BLE) para enviar o .bin.";
-    } else {
-      document.getElementById("fw-loader").textContent =
-        "Falha: " + ((j2.errors && j2.errors[0]) || "erro");
-      btn.disabled = false;
-    }
-  } catch (e) {
-    btn.disabled = false;
-  }
-});
-
-// ── Fase 8d — modo cobertura (site survey §8.5) ─────────────────────────────
-const svBase = () => (lastRole === 3 ? "/api/node/service/survey" : "/api/node/survey");
-document.getElementById("surveyForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const intervalS = +document.getElementById("svInterval").value;
-  const timeoutS = Math.round(+document.getElementById("svTimeout").value * 60);
-  const lat = +document.getElementById("svLat").value, lon = +document.getElementById("svLon").value;
-  const payload = { intervalS, timeoutS };
-  if (lat || lon) { payload.lat = Math.round(lat * 1e7); payload.lon = Math.round(lon * 1e7); }
-  const { ok, body } = await j(svBase() + "/start", { method: "POST", body: JSON.stringify(payload) });
-  document.getElementById("svMsg").textContent = ok ? "Beacon iniciado" : (body.errors || ["erro"]).join("; ");
-});
-document.getElementById("svStop").addEventListener("click", async () => {
-  const { ok } = await j(svBase() + "/stop", { method: "POST" });
-  document.getElementById("svMsg").textContent = ok ? "Beacon parado" : "erro";
-});
-
+loop();

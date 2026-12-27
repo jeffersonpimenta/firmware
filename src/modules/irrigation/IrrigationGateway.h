@@ -4,22 +4,23 @@
 // Os membros são públicos para que o módulo acesse diretamente sem getters desnecessários.
 
 #include "modules/irrigation/CommandTracker.h"
-#include "modules/irrigation/RemoteButtonTable.h"
 #include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/HydraulicGroupEngine.h"
 #include "modules/irrigation/HydraulicGroupTable.h"
-#include "modules/irrigation/LevelControlEngine.h"
-#include "modules/irrigation/LevelControlTable.h"
 #include "modules/irrigation/InterlockEngine.h"
 #include "modules/irrigation/InterlockTable.h"
+#include "modules/irrigation/LevelControlEngine.h"
+#include "modules/irrigation/LevelControlTable.h"
 #include "modules/irrigation/OpenGate.h"
 #include "modules/irrigation/ProgramScheduler.h"
+#include "modules/irrigation/RemoteButtonTable.h"
 #include "modules/irrigation/SensorNameTable.h"
 #include "modules/irrigation/StationMonitor.h"
 #include "modules/irrigation/StationTelemetryCache.h"
 #include "modules/irrigation/WeatherConfig.h"
 #include "modules/irrigation/WeatherForecast.h"
 #include "modules/irrigation/WeatherRuleTable.h"
+#include "modules/irrigation/ZoneFeedback.h"
 
 struct IrrigationGateway {
     ZoneTable zones;
@@ -33,6 +34,8 @@ struct IrrigationGateway {
     InterlockTable interlocks;
     InterlockEngine interlockEngine;
     OpenGate openGate;
+    CloseQueue closeQueue; // "fechar tudo" do painel
+    ZoneTimers zoneTimers; // prazo de fechamento das zonas remotas
     // Fase 6b Task 18: nomes de sensores configurados pelo operador via painel.
     SensorNameTable sensorNames;
     // Fase 7a: grupos hidráulicos (bomba/válvula) — orquestração + config.

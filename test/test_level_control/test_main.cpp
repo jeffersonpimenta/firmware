@@ -114,6 +114,21 @@ static void test_polarity_inverted()
     TEST_ASSERT_EQUAL(Act::START, step(e, t, freshInput(false), 62000).act);
 }
 
+// After "close all" the float must not reopen the zone at once, even with no rest time configured.
+static void test_holdOff_rests_before_filling_again()
+{
+    LevelControlEngine e;
+    LevelControlTable t;
+    LevelRule r = rule1();
+    r.minOffS = 0;
+    t.upsert(r);
+    TEST_ASSERT_EQUAL(Act::START, step(e, t, freshInput(true), 1000).act);
+    const uint32_t stop = 40000, rest = LevelControlEngine::HOLD_MIN_S * 1000u;
+    e.holdOff(stop);
+    TEST_ASSERT_EQUAL(Act::NONE, step(e, t, freshInput(true), stop + rest - 1).act); // no START, no RENEW
+    TEST_ASSERT_EQUAL(Act::START, step(e, t, freshInput(true), stop + rest).act);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -124,6 +139,7 @@ void setup()
     RUN_TEST(test_stale_stops_and_alerts_once);
     RUN_TEST(test_absent_snapshot_treated_as_stale);
     RUN_TEST(test_polarity_inverted);
+    RUN_TEST(test_holdOff_rests_before_filling_again);
     exit(UNITY_END());
 }
 void loop() {}

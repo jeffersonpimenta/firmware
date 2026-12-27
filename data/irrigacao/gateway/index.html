@@ -2,7 +2,7 @@
 <html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Irrigação — Gateway</title>
     <link rel="stylesheet" href="/irrigacao/shared/style.css" />
   </head>
@@ -12,21 +12,21 @@
         <div class="farm">Gateway</div>
         <div class="sub">canal privado</div>
       </div>
-      <div class="hdr-right">
-        <span id="timeBadge" class="chip amber timebadge hidden" role="button" tabindex="0">—</span>
-      </div>
+      <button id="timeBadge" class="chip neutral timebadge hidden" aria-label="Horário do gateway"></button>
     </header>
+    <div id="netbar" class="netbar hidden"><span role="status" id="netMsg"></span><span id="netAge"></span></div>
     <div id="subbar" class="subbar hidden">
       <button class="subback" id="subBack">‹ Mais</button>
-      <span class="subtitle" id="subTitle"></span>
+      <h1 class="subtitle" id="subTitle"></h1>
     </div>
     <main id="view" class="view"></main>
-    <nav class="tabs">
-      <button data-tab="overview" class="tab active">Visão&nbsp;Geral</button>
-      <button data-tab="stations" class="tab">Estações</button>
-      <button data-tab="zones" class="tab">Zonas</button>
-      <button data-tab="programs" class="tab">Programas</button>
-      <button data-tab="mais" class="tab">Mais</button>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <nav class="tabs gwtabs">
+      <button data-tab="overview" class="tab"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9h-6v-6H9v6H3z"/></svg>Visão&nbsp;Geral</button>
+      <button data-tab="stations" class="tab"><svg viewBox="0 0 24 24"><path d="M12 13v8M8 16a6 6 0 010-8M16 8a6 6 0 010 8M5 19A10 10 0 015 5M19 5a10 10 0 010 14"/></svg>Estações</button>
+      <button data-tab="zones" class="tab"><svg viewBox="0 0 24 24"><path d="M12 3s7 7.5 7 12a7 7 0 01-14 0c0-4.5 7-12 7-12z"/></svg>Zonas</button>
+      <button data-tab="programs" class="tab"><svg viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/></svg>Programas</button>
+      <button data-tab="mais" class="tab"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Mais</button>
     </nav>
     <script>if(new URLSearchParams(location.search).has('mock')){document.write('<script src="/irrigacao/dev/mock.js"><\/script>');}</script>
     <script src="/irrigacao/shared/api.js"></script>

@@ -21,12 +21,36 @@ struct StationTelemetry {
     // Alimenta gwZoneIsOpen para zonas remotas.
     uint8_t valveStates = 0; // bit i = válvula i aberta
     uint8_t gpoStates = 0;   // bit i = GPO i ligado
+    // Mensagem (HB ou ACK) de onde saíram os dois bitmaps acima. stateSeq 0 = nenhuma até agora.
+    uint32_t stateSeq = 0;
+    uint32_t stateAtMs = 0;
     // Task 8: config de entrada relatada pela estação (alimenta o GET /acionamento da UI).
     // digitalInMode[i] é o InputMode carregado como uint8_t; inputCount=0 => estação não relatou.
     uint8_t inputCount = 0;
     uint8_t digitalInActiveLow = 0; // bitmask: bit i = entrada i ativo-baixo
     uint8_t digitalInMode[IrrigationProto::HB_MAX_INPUTS] = {};
 };
+
+// Copia para `out` o estado das saídas trazido pela mensagem `seq`. Um ACK (prioritário) pode ultrapassar um
+// heartbeat já na fila da estação: o que chega por último é mais antigo, e vale o estado de `prev`.
+inline void applyOutputStates(StationTelemetry &out, const StationTelemetry *prev, uint8_t valveStates, uint8_t gpoStates,
+                              uint32_t seq, uint32_t nowMs)
+{
+    static constexpr uint32_t REORDER_SEQS = 16; // recuo maior = contador da estação recomeçou
+    static constexpr uint32_t REORDER_MS = 60000;
+    if (prev && prev->stateSeq != 0 && prev->stateSeq > seq && prev->stateSeq - seq <= REORDER_SEQS &&
+        (uint32_t)(nowMs - prev->stateAtMs) < REORDER_MS) {
+        out.valveStates = prev->valveStates;
+        out.gpoStates = prev->gpoStates;
+        out.stateSeq = prev->stateSeq;
+        out.stateAtMs = prev->stateAtMs;
+        return;
+    }
+    out.valveStates = valveStates;
+    out.gpoStates = gpoStates;
+    out.stateSeq = seq;
+    out.stateAtMs = nowMs;
+}
 
 // Último heartbeat por estação (só RAM; não persiste — reconstrói ao ouvir de novo).
 class StationTelemetryCache

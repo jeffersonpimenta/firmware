@@ -41,10 +41,12 @@ size_t LevelControlEngine::evaluate(const LevelControlTable &tbl, const LevelInp
         bool wantOn = (in.active == r->ligaQuandoAtivo);
 
         if (!s.on) {
-            if (wantOn && (uint32_t)(nowMs - s.lastOffMs) >= (uint32_t)r->minOffS * 1000u) {
+            const uint32_t offS = (s.held && r->minOffS < HOLD_MIN_S) ? HOLD_MIN_S : r->minOffS;
+            if (wantOn && (uint32_t)(nowMs - s.lastOffMs) >= offS * 1000u) {
                 if (no < maxOut)
                     out[no++] = LevelIntent{r->id, r->targetZoneId, LevelIntent::Act::START, OPEN_CEILING_S};
                 s.on = true;
+                s.held = false;
                 s.lastOnMs = nowMs;
                 s.lastRenewMs = nowMs;
             }
@@ -62,4 +64,13 @@ size_t LevelControlEngine::evaluate(const LevelControlTable &tbl, const LevelInp
         }
     }
     return no;
+}
+
+void LevelControlEngine::holdOff(uint32_t nowMs)
+{
+    for (auto &s : rt) {
+        s.on = false;
+        s.held = true;
+        s.lastOffMs = nowMs;
+    }
 }

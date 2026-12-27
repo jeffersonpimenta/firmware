@@ -19,6 +19,7 @@ struct NodeStateCtx {
     uint8_t numValves = 0;
     uint8_t numGpos = 0;
     uint8_t valveStates = 0;   // bitmap
+    uint16_t valveRemainS[8] = {0}; // até o fail-safe fechar cada válvula; 0 = fechada
     uint8_t gpoStates = 0;     // bitmap
     uint16_t vbatCentiV = 0;
     uint16_t vpanelCentiV = 0; // 0 se não medido
@@ -35,6 +36,7 @@ struct PortalPulseReq {
     uint16_t durationS = 0;
 };
 ParseResult parsePulse(const char *json, size_t len, PortalPulseReq &out);
+ParseResult parseValveClose(const char *json, size_t len, uint8_t &outValveId); // {valveId: 0..7}
 
 // --- Provisionamento de 1º boot (wizard de papel, §6) ---
 struct ProvisionReq {

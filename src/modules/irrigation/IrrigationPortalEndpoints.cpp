@@ -74,6 +74,27 @@ static void hNodePulse(HTTPRequest *req, HTTPResponse *res)
     sendJson(res, "{\"ok\":true}");
 }
 
+static void hNodeClose(HTTPRequest *req, HTTPResponse *res)
+{
+    if (!irrigationModule) {
+        res->setStatusCode(404);
+        return;
+    }
+    char body[128];
+    size_t nb = readBody(req, body, sizeof(body));
+    uint8_t valveId = 0;
+    ParseResult pr = parseValveClose(body, nb, valveId);
+    if (!pr.ok) {
+        sendParseErrors(res, pr);
+        return;
+    }
+    if (!irrigationModule->portalCloseValve(valveId)) {
+        sendJson(res, "{\"errors\":[\"válvula inexistente\"]}", 400);
+        return;
+    }
+    sendJson(res, "{\"ok\":true}");
+}
+
 static void hNetRoster(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
@@ -550,6 +571,7 @@ void registerIrrigationPortalHandlers(HTTPServer *server)
     server->registerNode(new ResourceNode("/api/node/node/reset", "POST", &hNodeReset));
     server->registerNode(new ResourceNode("/api/node/ble", "POST", &hPortalBle));
     server->registerNode(new ResourceNode("/api/node/node/pulse", "POST", &hNodePulse));
+    server->registerNode(new ResourceNode("/api/node/node/close", "POST", &hNodeClose));
     server->registerNode(new ResourceNode("/api/node/net/roster", "GET", &hNetRoster));
     server->registerNode(new ResourceNode("/api/node/net/command", "POST", &hNetCommand));
     server->registerNode(new ResourceNode("/api/node/sensors", "GET", &hSensors));

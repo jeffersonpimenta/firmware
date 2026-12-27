@@ -128,6 +128,11 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwApplyProgramToggle(uint8_t id, bool enabled);
     bool gwApplyProgramDelete(uint8_t id);
     bool gwRunCommand(const IrrigationWeb::WebCommand &c);
+    // "Fechar tudo": aborta programas e para grupos e zonas; `sent` = zonas mandadas fechar (as remotas saem aos
+    // poucos no gwTick). false = há zona remota a fechar e o rádio está desligado.
+    bool gwCloseAll(uint8_t &sent);
+    // live[i] = estado ao vivo de zones.zoneAt(i). Devolve quantas estão abertas.
+    uint8_t gwFillZonesLive(ZoneLive (&live)[ZoneTable::MAX]) const;
     // Fase 9: painel de estação. config = muta blob desejado + bump epoch + re-push §5.4.
     bool gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r); // false se estação sem blob adotado
     int gwCountZonesForNode(uint32_t node) const;                       // zonas vinculadas ao nó
@@ -204,6 +209,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void portalFillNodeState(IrrigationWeb::NodeStateCtx &out) const;
     void portalFillLink(IrrigationWeb::LinkCtx &out) const;
     bool portalPulse(const IrrigationWeb::PortalPulseReq &p);
+    bool portalCloseValve(uint8_t valveId); // sempre pulsa; false = válvula inexistente
     bool portalRunNetCommand(const IrrigationWeb::NetCommand &c);
     void portalFillSensors(IrrigationWeb::PortalSensorsCtx &out) const;
     bool portalGpo(const IrrigationWeb::PortalGpoReq &r); // biestável (durationS==0 ao ligar) exige confirm
@@ -229,8 +235,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool svcPortalSelect(const char *id); // planRetune + applyRetune (re-tune + reboot)
     void svcPortalStartScan();
     size_t svcPortalScanResults(char *buf, size_t cap);
-    bool svcPortalReadConfig(uint32_t node);  // envia GET_CONFIG direto
-    bool svcPortalConfigReady(uint32_t node); // reply remontado pronto?
+    bool svcPortalReadConfig(uint32_t node);  // envia GET_CONFIG direto, se não houver um em espera
+    bool svcPortalConfigReady(uint32_t node); // reply remontado pronto e recente?
     size_t svcPortalGetReadConfig(char *buf, size_t cap);
     bool svcPortalWriteConfig(const IrrigationWeb::NodeConfigReq &req); // rota DIRECT (§11.6); VIA_GATEWAY=follow-on
     bool svcPortalNodeAction(const IrrigationWeb::NodeAction &a);       // pulso/zona/resync; approve_pair=follow-on
@@ -447,8 +453,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Fase 8c — leitura de config de um nó pelo device: GET_CONFIG → SET_CONFIG reply remontado
     // (cacheado, NÃO aplicado em si mesmo, ao contrário de handleSetConfig da estação).
     void handleSvcSetConfigReply(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
-    uint32_t svcReadNode = 0;
-    bool svcReadReady = false;
+    IrrigationWeb::ConfigReadState svcRead;
     IrrigationSettings svcReadBlob;
     // Fase 6b Task 14c: estado da réplica local de intertravamento (estação).
     // Latch por regra (>= MAX_LOCAL_INTERLOCKS entradas); prev-mask p/ borda de subida.
@@ -498,9 +503,16 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Persistência da tabela de associações.
     bool loadRemoteButtons();
     bool saveRemoteButtons();
-    // Estado de zona: authoritative open-state — driver local (válvula/GPO) para zona local do gateway;
-    // StationTelemetry (valveStates/gpoStates do ACK ou HB) para zona remota; groupEngine para zonas de grupo.
+    // Estado de zona: driver local (válvula/GPO) para zona do próprio gateway; StationTelemetry (ACK ou HB)
+    // com o prazo de zoneTimers para zona remota, seja ou não de grupo.
+    ZoneLive gwZoneLive(const Zone &z) const;
     bool gwZoneIsOpen(uint8_t zoneId) const;
+    bool gwZoneKnownClosed(const Zone &z) const; // relato recente de fechada e nenhum ABRIR a caminho
+    bool gwGroupBusy(uint8_t groupId) const;     // ciclo em curso: só o motor mexe na bomba e nas válvulas
+    const HydraulicGroup *gwGroupOfPump(uint8_t zoneId) const;
+    void gwCloseQueueTick();
+    void gwNoteCommandAcked(const CommandTracker::Retry &cmd, uint32_t sentAtMs); // atualiza zoneTimers
+    void gwObserveOutputs(const StationTelemetry &tel);                           // idem, a partir do relato
     // Handlers de botoeira remota.
     void handleRemoteLed(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleRemoteTrigger(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);

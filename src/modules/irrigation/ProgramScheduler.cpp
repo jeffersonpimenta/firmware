@@ -113,6 +113,26 @@ void ProgramScheduler::dequeueAt(uint8_t i)
     queueLen--;
 }
 
+void ProgramScheduler::dropQueued()
+{
+    for (uint8_t i = 0; i < queueLen && skippedLen < MAX_PROGRAMS; i++)
+        skipped[skippedLen++] = queue[i].id;
+    queueLen = 0;
+}
+
+uint32_t ProgramScheduler::remainingS(uint32_t epochLocalSecs) const
+{
+    if (epochLocalSecs == 0 || !running() || pendingOpenNext || epochLocalSecs >= stepEndSecs)
+        return 0;
+    const uint32_t left = stepEndSecs - epochLocalSecs;
+    for (const auto &p : programs)
+        if (p.id == activeProgram) {
+            const uint32_t total = (uint32_t)p.steps[curStep].durationMin * 60;
+            return left < total ? left : total; // relógio atrasado no meio da etapa
+        }
+    return 0;
+}
+
 uint8_t ProgramScheduler::takeSkipped()
 {
     return skippedLen ? skipped[--skippedLen] : 0;

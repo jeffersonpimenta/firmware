@@ -25,6 +25,7 @@ class GpoController
     void tick(uint32_t nowMs); // desliga temporizados expirados
     void allOff();             // modo seguro / factory reset
     bool isOn(uint8_t id) const { return id < numGpos && slots[id].on; }
+    uint32_t remainingS(uint8_t id, uint32_t nowMs) const; // até desligar sozinho; 0 = desligado ou biestável
     uint8_t states() const;
     void setBlocked(uint8_t mask) { blocked = mask; } // intertravamento local: impede ligar e renovar
     void setNumGpos(uint8_t n); // reconfig runtime: encolher desliga as removidas

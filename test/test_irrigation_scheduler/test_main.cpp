@@ -201,6 +201,41 @@ static void test_serializeRoundTrip()
     TEST_ASSERT_EQUAL(T::OPEN, c.tick(MONDAY + 480 * 60).type);
 }
 
+static void test_remaining_time_of_the_current_step()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 2)); // two steps of 2 min
+    const uint32_t t0 = MONDAY + 480 * 60;
+    TEST_ASSERT_EQUAL_UINT32(0, s.remainingS(t0)); // idle
+    s.tick(t0);
+    TEST_ASSERT_EQUAL_UINT32(120, s.remainingS(t0));
+    TEST_ASSERT_EQUAL_UINT32(1, s.remainingS(t0 + 119));
+    TEST_ASSERT_EQUAL_UINT32(0, s.remainingS(t0 + 500));    // loop stalled past the end
+    TEST_ASSERT_EQUAL_UINT32(0, s.remainingS(0));           // clock lost
+    TEST_ASSERT_EQUAL_UINT32(120, s.remainingS(t0 - 3600)); // clock set back: never more than the step
+    drain(s, t0 + 120);                                     // close step 1, open step 2
+    TEST_ASSERT_EQUAL_UINT32(120, s.remainingS(t0 + 120));
+    s.abort();
+    TEST_ASSERT_EQUAL_UINT32(0, s.remainingS(t0 + 121));
+}
+
+// "Close all" must not be followed by the next program in line opening a zone.
+static void test_dropped_queue_does_not_start_another_program()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 1));
+    s.upsert(mkProg(2, 480, 1));
+    const uint32_t t0 = MONDAY + 480 * 60;
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(t0).type);
+    s.abort();
+    s.dropQueued();
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(t0 + 1).type);
+    TEST_ASSERT_FALSE(s.running());
+    TEST_ASSERT_EQUAL_UINT8(2, s.takeSkipped()); // reported, not silently lost
+    TEST_ASSERT_EQUAL_UINT8(0, s.takeSkipped());
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(t0 + 7 * 86400).type); // next week runs as usual
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -218,6 +253,8 @@ void setup()
     RUN_TEST(test_disabledAndZeroTimeIgnored);
     RUN_TEST(test_abortStopsRun);
     RUN_TEST(test_serializeRoundTrip);
+    RUN_TEST(test_remaining_time_of_the_current_step);
+    RUN_TEST(test_dropped_queue_does_not_start_another_program);
     exit(UNITY_END());
 }
 
