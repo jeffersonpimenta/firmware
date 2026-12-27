@@ -2922,7 +2922,7 @@
 			(embedded_fonts no)
 		)
 	)
-	(text "CORTE BATERIA (R43/R44): 5V desliga ~10,5V, religa ~11,5V (tipico).\nCARGA (CN3767, fixo no chip): absorcao 14,8V, flutuacao 13,55V. Sem compensacao termica: bateria precisa aceitar 14,8V (cycle use).\nMPPT 16,0V (R30/R31). Corrente ate 1,2A (R34=100mR). Painel 12V, Voc maximo 24V no frio.\nU10 570kHz fixo. C40/C41: eletroliticos soldados a mao."
+	(text "CORTE BATERIA (R43/R44): 5V desliga ~10,5V, religa ~11,5V (tipico).\nCARGA (CN3767, fixo no chip): absorcao 14,8V, flutuacao 13,55V. Sem compensacao termica: bateria precisa aceitar 14,8V (cycle use).\nMPPT 16,0V (R30/R31). Corrente ate 1,2A (R34=100mR). Painel 12V, Voc maximo 24V no frio.\nU10 570kHz fixo. C40/C41: eletroliticos SMD (LCSC C249867)."
 		(exclude_from_sim no)
 		(at 20.32 233.68 0)
 		(effects
@@ -3131,12 +3131,12 @@
 	)
 	(global_label "+12V"
 		(shape bidirectional)
-		(at 171.45 105.41 90)
+		(at 171.45 105.41 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "1117b23e-b048-49a2-9a2a-e48341b38a1f")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3153,12 +3153,12 @@
 	)
 	(global_label "VPV"
 		(shape bidirectional)
-		(at 123.19 69.85 270)
+		(at 123.19 69.85 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "1c9efd2e-61d3-4cf8-9bed-84cb461a28c0")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3197,12 +3197,12 @@
 	)
 	(global_label "SS5"
 		(shape bidirectional)
-		(at 232.41 147.32 270)
+		(at 232.41 147.32 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "225ac035-0088-4b9e-a59e-055f355f9a14")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3351,16 +3351,16 @@
 	)
 	(global_label "ISENSE"
 		(shape bidirectional)
-		(at 181.61 121.92 90)
+		(at 182.88 113.03 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "33e0df23-4978-4055-8cae-49ab88d1931c")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 181.61 121.92 0)
+			(at 182.88 113.03 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3373,12 +3373,12 @@
 	)
 	(global_label "BST5"
 		(shape bidirectional)
-		(at 260.35 93.98 270)
+		(at 260.35 93.98 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "368104a9-ceb0-4559-8088-d8ff8bc4efc1")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3417,12 +3417,12 @@
 	)
 	(global_label "PANEL+"
 		(shape bidirectional)
-		(at 149.86 67.31 270)
+		(at 149.86 67.31 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "39652421-65be-402a-bebd-22f5284f0d1a")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3549,7 +3549,7 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 292.1 254 270)
+		(at 299.72 241.3 270)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -3558,7 +3558,7 @@
 		)
 		(uuid "447c8ff3-6b36-52f7-adae-31a6d14e3671")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 292.1 254 0)
+			(at 299.72 241.3 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3615,12 +3615,12 @@
 	)
 	(global_label "FB5"
 		(shape bidirectional)
-		(at 243.84 146.05 270)
+		(at 243.84 146.05 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "52bffa46-f146-4778-931b-2d20b8f6547c")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3681,7 +3681,7 @@
 	)
 	(global_label "VPV"
 		(shape bidirectional)
-		(at 336.55 240.03 180)
+		(at 344.17 227.33 180)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -3690,7 +3690,7 @@
 		)
 		(uuid "5cbd53a7-9de0-54a3-846a-2f3d842a5c46")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 336.55 240.03 0)
+			(at 344.17 227.33 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3703,7 +3703,7 @@
 	)
 	(global_label "+12V"
 		(shape bidirectional)
-		(at 309.88 246.38 90)
+		(at 317.5 233.68 90)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -3712,7 +3712,7 @@
 		)
 		(uuid "5de57b54-688e-5f40-a7cb-dc9a8b5c9e3b")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 309.88 246.38 0)
+			(at 317.5 233.68 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3725,12 +3725,12 @@
 	)
 	(global_label "ISENSE"
 		(shape bidirectional)
-		(at 171.45 97.79 270)
+		(at 171.45 97.79 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "5e4114d5-8fd8-4d07-94c7-c226540ff84e")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3814,12 +3814,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 243.84 153.67 90)
+		(at 243.84 153.67 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "6994d124-f525-49f8-abc0-6f114925e36b")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3836,12 +3836,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 96.52 46.99 90)
+		(at 96.52 46.99 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "6d6b71a0-78a4-42e5-8362-4c7b7833a5d8")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3946,12 +3946,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 143.51 77.47 90)
+		(at 143.51 77.47 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "7665fd06-1b0c-4a26-83c5-a9d6e7d6511b")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -3968,7 +3968,7 @@
 	)
 	(global_label "VPV"
 		(shape bidirectional)
-		(at 292.1 246.38 90)
+		(at 299.72 233.68 90)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -3977,7 +3977,7 @@
 		)
 		(uuid "78551a4f-c73f-5bab-b589-0b1219d92886")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 292.1 246.38 0)
+			(at 299.72 233.68 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4012,12 +4012,12 @@
 	)
 	(global_label "MPPSET"
 		(shape bidirectional)
-		(at 143.51 69.85 270)
+		(at 143.51 69.85 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "7d3a99ea-677f-4665-86ca-7be4b3339707")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4056,12 +4056,12 @@
 	)
 	(global_label "PANEL+"
 		(shape bidirectional)
-		(at 184.15 246.38 0)
+		(at 184.15 246.38 180)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "8442c28f-1d79-4891-bae8-0b42100b7397")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4073,7 +4073,7 @@
 				(font
 					(size 1.27 1.27)
 				)
-				(justify left)
+				(justify right)
 			)
 		)
 	)
@@ -4145,12 +4145,12 @@
 	)
 	(global_label "SW5"
 		(shape bidirectional)
-		(at 260.35 101.6 90)
+		(at 260.35 101.6 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "8978e803-8e61-4371-b6b0-d341e3afbefb")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4167,7 +4167,7 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 344.17 240.03 0)
+		(at 351.79 227.33 0)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -4176,7 +4176,7 @@
 		)
 		(uuid "8d101aab-f9ba-5f16-8b89-fb37d2441981")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 344.17 240.03 0)
+			(at 351.79 227.33 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4278,7 +4278,7 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 309.88 254 270)
+		(at 317.5 241.3 270)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -4287,7 +4287,7 @@
 		)
 		(uuid "9fcd11c8-246d-5914-9119-f02908759c53")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 309.88 254 0)
+			(at 317.5 241.3 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4322,12 +4322,12 @@
 	)
 	(global_label "MPPSET"
 		(shape bidirectional)
-		(at 149.86 74.93 90)
+		(at 149.86 74.93 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "a1cb413c-52f5-4791-91a9-abd48f0f5eba")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4366,12 +4366,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 123.19 77.47 90)
+		(at 123.19 77.47 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "a37c2170-d5f9-4ee5-ac62-9a35104e3fc1")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4608,16 +4608,16 @@
 	)
 	(global_label "SW_MPPT"
 		(shape bidirectional)
-		(at 181.61 114.3 270)
+		(at 182.88 105.41 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "baa94428-573e-4e82-8f62-169f725c50ca")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 181.61 114.3 0)
+			(at 182.88 105.41 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4630,12 +4630,12 @@
 	)
 	(global_label "+12V"
 		(shape bidirectional)
-		(at 302.26 45.72 270)
+		(at 302.26 45.72 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "bb430001-0000-4000-8000-000000000001")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4647,18 +4647,18 @@
 				(font
 					(size 1.27 1.27)
 				)
-				(justify left)
+				(justify right)
 			)
 		)
 	)
 	(global_label "EN5"
 		(shape bidirectional)
-		(at 302.26 53.34 90)
+		(at 302.26 53.34 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "bb430002-0000-4000-8000-000000000001")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4670,18 +4670,18 @@
 				(font
 					(size 1.27 1.27)
 				)
-				(justify right)
+				(justify left)
 			)
 		)
 	)
 	(global_label "EN5"
 		(shape bidirectional)
-		(at 311.15 45.72 270)
+		(at 311.15 45.72 90)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify right)
+			(justify left)
 		)
 		(uuid "bb440001-0000-4000-8000-000000000001")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4693,18 +4693,18 @@
 				(font
 					(size 1.27 1.27)
 				)
-				(justify left)
+				(justify right)
 			)
 		)
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 311.15 53.34 90)
+		(at 311.15 53.34 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "bb440002-0000-4000-8000-000000000001")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -4716,7 +4716,7 @@
 				(font
 					(size 1.27 1.27)
 				)
-				(justify right)
+				(justify left)
 			)
 		)
 	)
@@ -4923,12 +4923,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 184.15 248.92 0)
+		(at 184.15 248.92 180)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "cd0c4352-153c-4601-8b1c-8085a6affb3e")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -5189,12 +5189,12 @@
 	)
 	(global_label "GND"
 		(shape bidirectional)
-		(at 232.41 154.94 90)
+		(at 232.41 154.94 270)
 		(effects
 			(font
 				(size 1.27 1.27)
 			)
-			(justify left)
+			(justify right)
 		)
 		(uuid "f38b0a07-2a58-41df-848e-952f6611f0ab")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
@@ -6974,7 +6974,7 @@
 	)
 	(symbol
 		(lib_id "Device:C_Polarized")
-		(at 292.1 250.19 0)
+		(at 299.72 237.49 0)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -6984,7 +6984,7 @@
 		(dnp no)
 		(uuid "7d7caac7-8c93-525c-8dd6-55e1a9574ab2")
 		(property "Reference" "C40"
-			(at 295.91 248.92 0)
+			(at 303.53 236.22 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -6995,7 +6995,7 @@
 			)
 		)
 		(property "Value" "22uF 50V"
-			(at 295.91 251.46 0)
+			(at 303.53 238.76 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7005,8 +7005,8 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" "Capacitor_THT:CP_Radial_D5.0mm_P2.00mm"
-			(at 292.1 250.19 0)
+		(property "Footprint" "Capacitor_SMD:CP_Elec_6.3x5.4"
+			(at 299.72 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7017,7 +7017,7 @@
 			)
 		)
 		(property "Datasheet" ""
-			(at 292.1 250.19 0)
+			(at 299.72 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7027,8 +7027,8 @@
 				)
 			)
 		)
-		(property "Description" "Eletrolitico THT, soldar a mao"
-			(at 292.1 250.19 0)
+		(property "Description" "Eletrolitico SMD 6.3x5.3mm 105C, Lelon VZH220M1HTR-0605 (LCSC C249867)"
+			(at 299.72 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7853,7 +7853,7 @@
 	)
 	(symbol
 		(lib_id "Device:D_Zener")
-		(at 340.36 240.03 0)
+		(at 347.98 227.33 0)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -7863,7 +7863,7 @@
 		(dnp no)
 		(uuid "c4c68690-0cb8-556f-b567-01d9fde02e8d")
 		(property "Reference" "D22"
-			(at 340.36 234.95 0)
+			(at 347.98 222.25 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7873,7 +7873,7 @@
 			)
 		)
 		(property "Value" "SMBJ24A"
-			(at 340.36 243.84 0)
+			(at 347.98 231.14 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7883,7 +7883,7 @@
 			)
 		)
 		(property "Footprint" "Diode_SMD:D_SMB"
-			(at 340.36 240.03 0)
+			(at 347.98 227.33 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7894,7 +7894,7 @@
 			)
 		)
 		(property "Datasheet" ""
-			(at 340.36 240.03 0)
+			(at 347.98 227.33 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7905,7 +7905,7 @@
 			)
 		)
 		(property "Description" "TVS unidirecional 24V"
-			(at 340.36 240.03 0)
+			(at 347.98 227.33 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8091,7 +8091,7 @@
 	)
 	(symbol
 		(lib_id "Device:L")
-		(at 181.61 118.11 0)
+		(at 182.88 109.22 0)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -8101,7 +8101,7 @@
 		(dnp no)
 		(uuid "cf58b77f-68b2-42b6-9320-dbfe8085fa76")
 		(property "Reference" "L1"
-			(at 185.42 118.11 0)
+			(at 186.69 109.22 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -8111,7 +8111,7 @@
 			)
 		)
 		(property "Value" "68uH"
-			(at 185.42 119.38 0)
+			(at 186.69 110.49 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -8121,7 +8121,7 @@
 			)
 		)
 		(property "Footprint" "Inductor_SMD:L_Changjiang_FXL1040"
-			(at 181.61 118.11 0)
+			(at 182.88 109.22 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8132,7 +8132,7 @@
 			)
 		)
 		(property "Datasheet" ""
-			(at 181.61 118.11 0)
+			(at 182.88 109.22 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8143,7 +8143,7 @@
 			)
 		)
 		(property "Description" "Inductor"
-			(at 181.61 118.11 0)
+			(at 182.88 109.22 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8920,7 +8920,7 @@
 	)
 	(symbol
 		(lib_id "Device:C_Polarized")
-		(at 309.88 250.19 0)
+		(at 317.5 237.49 0)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -8930,7 +8930,7 @@
 		(dnp no)
 		(uuid "f09501ca-a7f4-544f-8975-02964e8b57aa")
 		(property "Reference" "C41"
-			(at 313.69 248.92 0)
+			(at 321.31 236.22 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -8941,7 +8941,7 @@
 			)
 		)
 		(property "Value" "22uF 50V"
-			(at 313.69 251.46 0)
+			(at 321.31 238.76 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -8951,8 +8951,8 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" "Capacitor_THT:CP_Radial_D5.0mm_P2.00mm"
-			(at 309.88 250.19 0)
+		(property "Footprint" "Capacitor_SMD:CP_Elec_6.3x5.4"
+			(at 317.5 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8963,7 +8963,7 @@
 			)
 		)
 		(property "Datasheet" ""
-			(at 309.88 250.19 0)
+			(at 317.5 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8973,8 +8973,8 @@
 				)
 			)
 		)
-		(property "Description" "Eletrolitico THT, soldar a mao"
-			(at 309.88 250.19 0)
+		(property "Description" "Eletrolitico SMD 6.3x5.3mm 105C, Lelon VZH220M1HTR-0605 (LCSC C249867)"
+			(at 317.5 237.49 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -9161,4 +9161,5 @@
 			(page "1")
 		)
 	)
+	(embedded_fonts no)
 )
