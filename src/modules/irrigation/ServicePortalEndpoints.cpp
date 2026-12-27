@@ -215,7 +215,6 @@ static void hSvcExport(HTTPRequest *req, HTTPResponse *res)
     res->setStatusCode(200);
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Content-Disposition", "attachment; filename=\"irrig-vault.json\"");
-    res->setHeader("Access-Control-Allow-Origin", "*");
     bool ok = irrigationModule->svcPortalExport(
         res, [](void *ctx, const char *data, size_t n) { return writeAll(static_cast<HTTPResponse *>(ctx), data, n); });
     if (ok)

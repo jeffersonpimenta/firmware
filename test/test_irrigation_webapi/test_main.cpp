@@ -1,5 +1,6 @@
 #include "Arduino.h"
 #include "TestUtil.h"
+#include "modules/irrigation/AccessWindowPolicy.h" // WebRequestPolicy
 #include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/HydraulicGroupTable.h"
 #include "modules/irrigation/InterlockTable.h"
@@ -1963,6 +1964,136 @@ static void test_other_lists_at_maximum_fit_scratch_buffer()
     TEST_ASSERT_GREATER_THAN(0, n);
 }
 
+// ── Web server request policy ────────────────────────────────────────────────
+// The panel has no password by design, so these rules are the only thing between the secrets in /prefs and /clientes, or the
+// valves, and an anonymous URL or a web page someone on the LAN happens to open. They must never lock the panel itself out.
+
+static void test_webpolicy_root_serves_panel_files()
+{
+    using WebRequestPolicy::rootFileAllowed;
+    TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/index.html"));
+    TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/gateway/index.html"));
+    TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/shared/style.css"));
+}
+
+// Regression: any LittleFS path used to be served, Wi-Fi password and private key included.
+static void test_webpolicy_root_hides_everything_else()
+{
+    using WebRequestPolicy::rootFileAllowed;
+    TEST_ASSERT_FALSE(rootFileAllowed(""));
+    TEST_ASSERT_FALSE(rootFileAllowed("prefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("prefs/channels.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("/prefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("clientes/import.tmp"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacaoX/index.html"));
+    TEST_ASSERT_FALSE(rootFileAllowed("Irrigacao/index.html")); // LittleFS is case sensitive
+}
+
+static void test_webpolicy_root_rejects_traversal()
+{
+    using WebRequestPolicy::rootFileAllowed;
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/../prefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/gateway/../../prefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/%2e%2e/prefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/..%2fprefs/config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao//index.html"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/..\\prefs\\config.proto"));
+    TEST_ASSERT_FALSE(rootFileAllowed("irrigacao/x\\y"));
+}
+
+// If one of these fails, every POST from the panel answers 403.
+static void test_webpolicy_same_origin_accepted()
+{
+    using WebRequestPolicy::originMatchesHost;
+    TEST_ASSERT_TRUE(originMatchesHost("http://192.168.4.1", "192.168.4.1"));
+    TEST_ASSERT_TRUE(originMatchesHost("https://192.168.4.1", "192.168.4.1"));
+    TEST_ASSERT_TRUE(originMatchesHost("http://irrigacao.local:8080", "irrigacao.local:8080"));
+    TEST_ASSERT_TRUE(originMatchesHost("http://irrigacao.local", "irrigacao.local:80")); // default port, written or not
+    TEST_ASSERT_TRUE(originMatchesHost("https://irrigacao.local:443", "irrigacao.local"));
+    TEST_ASSERT_TRUE(originMatchesHost("HTTP://Irrigacao.Local", "irrigacao.local"));
+    TEST_ASSERT_TRUE(originMatchesHost("http://irrigacao.local.", "irrigacao.local."));
+}
+
+// Regression: any site could operate the valves and read the export, mesh key included.
+static void test_webpolicy_foreign_origin_rejected()
+{
+    using WebRequestPolicy::originMatchesHost;
+    TEST_ASSERT_FALSE(originMatchesHost("http://evil.com", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("null", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("null", "null"));
+    TEST_ASSERT_FALSE(originMatchesHost("", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://", ""));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1", "")); // no Host header
+    TEST_ASSERT_FALSE(originMatchesHost("ftp://192.168.4.1", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("192.168.4.1", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1:8080", "192.168.4.1")); // another service on the same machine
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1", "192.168.4.1:8080"));
+}
+
+static void test_webpolicy_origin_lookalikes_rejected()
+{
+    using WebRequestPolicy::originMatchesHost;
+    TEST_ASSERT_FALSE(originMatchesHost("http://irrigacao.local.evil.com", "irrigacao.local"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://evil-irrigacao.local", "irrigacao.local"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1@evil.com", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1:80@evil.com", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.10", "192.168.4.1"));
+    TEST_ASSERT_FALSE(originMatchesHost("http://192.168.4.1/x", "192.168.4.1"));
+}
+
+static void test_webpolicy_host_list()
+{
+    using WebRequestPolicy::hostAllowed;
+    const char *const known[] = {"irrigacao.local", "192.168.4.1", nullptr, ""};
+    TEST_ASSERT_TRUE(hostAllowed("irrigacao.local", known, 4));
+    TEST_ASSERT_TRUE(hostAllowed("IRRIGACAO.Local", known, 4));
+    TEST_ASSERT_TRUE(hostAllowed("irrigacao.local.", known, 4));
+    TEST_ASSERT_TRUE(hostAllowed("irrigacao.local.:80", known, 4));
+    TEST_ASSERT_TRUE(hostAllowed("192.168.4.1:8080", known, 4));
+
+    TEST_ASSERT_FALSE(hostAllowed("evil.com", known, 4)); // DNS rebinding: its name, our address
+    TEST_ASSERT_FALSE(hostAllowed("irrigacao.local.evil.com", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.10", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.1@evil.com", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("", known, 4)); // must not match the empty entry
+    TEST_ASSERT_FALSE(hostAllowed(".", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed(":80", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.1:", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.1:80x", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.1:99999", known, 4));
+    TEST_ASSERT_FALSE(hostAllowed("192.168.4.1", known, 0));
+}
+
+// The second device on a LAN is renamed irrigacao-2.local by mDNS; its panel must keep working.
+static void test_webpolicy_mdns_names()
+{
+    using WebRequestPolicy::isPanelMdnsHost;
+    TEST_ASSERT_TRUE(isPanelMdnsHost("irrigacao.local"));
+    TEST_ASSERT_TRUE(isPanelMdnsHost("Irrigacao.LOCAL.:80"));
+    TEST_ASSERT_TRUE(isPanelMdnsHost("irrigacao-2.local"));
+    TEST_ASSERT_TRUE(isPanelMdnsHost("irrigacao-12.local:80"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost(""));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao-.local"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao-x.local"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao2.local"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao.local.evil.com"));
+    TEST_ASSERT_FALSE(isPanelMdnsHost("irrigacao-2.evil.com"));
+}
+
+// The captive portal answers any name, so only the API may demand a known Host.
+static void test_webpolicy_known_host_only_for_api()
+{
+    using WebRequestPolicy::needsKnownHost;
+    TEST_ASSERT_TRUE(needsKnownHost("/api/gateway/export"));
+    TEST_ASSERT_TRUE(needsKnownHost("/api/node/wifi/scan?x=1"));
+    TEST_ASSERT_FALSE(needsKnownHost("/"));
+    TEST_ASSERT_FALSE(needsKnownHost("/generate_204"));
+    TEST_ASSERT_FALSE(needsKnownHost("/hotspot-detect.html"));
+    TEST_ASSERT_FALSE(needsKnownHost("/irrigacao/index.html"));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2095,6 +2226,15 @@ void setup()
     RUN_TEST(test_blocks_stop_when_the_client_is_gone);
     RUN_TEST(test_acionamento_at_maximum_is_sent_in_blocks);
     RUN_TEST(test_other_lists_at_maximum_fit_scratch_buffer);
+    RUN_TEST(test_webpolicy_root_serves_panel_files);
+    RUN_TEST(test_webpolicy_root_hides_everything_else);
+    RUN_TEST(test_webpolicy_root_rejects_traversal);
+    RUN_TEST(test_webpolicy_same_origin_accepted);
+    RUN_TEST(test_webpolicy_foreign_origin_rejected);
+    RUN_TEST(test_webpolicy_origin_lookalikes_rejected);
+    RUN_TEST(test_webpolicy_host_list);
+    RUN_TEST(test_webpolicy_mdns_names);
+    RUN_TEST(test_webpolicy_known_host_only_for_api);
     exit(UNITY_END());
 }
 

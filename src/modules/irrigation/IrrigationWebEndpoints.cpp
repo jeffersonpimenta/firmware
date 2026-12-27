@@ -49,7 +49,6 @@ template <class Write> static void sendStreamed(HTTPResponse *res, Write write)
     char chunk[512];
     res->setStatusCode(200);
     res->setHeader("Content-Type", "application/json");
-    res->setHeader("Access-Control-Allow-Origin", "*");
     res->setHeader("Cache-Control", "no-store");
     JsonWriter w(
         chunk, sizeof(chunk),
@@ -614,7 +613,6 @@ static void hAudit(HTTPRequest *req, HTTPResponse *res)
 
     res->setStatusCode(200);
     res->setHeader("Content-Type", wantCsv ? "text/csv" : "application/json");
-    res->setHeader("Access-Control-Allow-Origin", "*");
 
     // Transmite registro a registro (mesmo formato de FlashAuditRing::toCsv/toJson) em vez de montar tudo no heap.
     const FlashAuditRing &log = irrigationModule->auditFlashRef();
@@ -923,7 +921,6 @@ static void hExport(HTTPRequest *req, HTTPResponse *res)
     res->setStatusCode(200);
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Content-Disposition", "attachment; filename=\"irrigacao-backup.json\"");
-    res->setHeader("Access-Control-Allow-Origin", "*");
     writeAll(res, sb.data(), n);
 }
 

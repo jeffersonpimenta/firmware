@@ -142,6 +142,22 @@ struct WifiConnectCtx {
 };
 size_t buildWifiConnect(const WifiConnectCtx &ctx, char *buf, size_t cap);
 
+struct WifiAttempt {
+    bool enabled = false;          // config.network.wifi_enabled
+    bool canReconnect = false;     // false: o Wi-Fi não foi iniciado no boot, só um reboot conecta
+    bool begun = false;            // o WiFi.begin() com as credenciais novas já rodou
+    bool connected = false;        // associado e com IP
+    bool ssidMatches = false;      // a rede associada é a configurada
+    bool timedOut = false;         // passou WIFI_ATTEMPT_TIMEOUT_MS
+    const char *failure = nullptr; // de wifiAttemptFailure()
+};
+// O WiFiAPClient espera 5 s entre desconectar e o begin(): queda antes disso é da tentativa anterior.
+constexpr uint32_t WIFI_BEGIN_DELAY_MS = 5000;
+constexpr uint32_t WIFI_ATTEMPT_TIMEOUT_MS = 45000; // begin (~6 s) + falha transitória + nova tentativa
+void wifiConnectProgress(const WifiAttempt &a, WifiConnectCtx &out);
+// Texto do erro se a queda é falha definitiva da tentativa atual; nullptr = ignorar.
+const char *wifiAttemptFailure(uint8_t reason, bool reconnecting, bool beginDelayElapsed);
+
 struct WifiToggleReq { bool enabled = false; };
 ParseResult parseWifiToggle(const char *json, size_t len, WifiToggleReq &out);
 

@@ -422,6 +422,75 @@ static void test_buildWifiConnect_success()
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"state\":\"success\""));
 }
+// Guards POST /wifi/connect followed by an immediate poll: while the gateway is still on the old network the
+// UI must not be told the new one connected, and it must always get an end state.
+static WifiAttempt runningAttempt()
+{
+    WifiAttempt a;
+    a.enabled = true;
+    a.canReconnect = true;
+    return a;
+}
+static WifiConnectCtx progressOf(const WifiAttempt &a)
+{
+    WifiConnectCtx c = {};
+    wifiConnectProgress(a, c);
+    return c;
+}
+static void test_wifiConnectProgress_old_link_is_not_success()
+{
+    WifiAttempt a = runningAttempt();
+    a.connected = true; // old network, reconnect not started
+    TEST_ASSERT_TRUE(progressOf(a).state == WifiConnectState::Connecting);
+    a.ssidMatches = true; // same SSID with a new password: still the old link
+    TEST_ASSERT_TRUE(progressOf(a).state == WifiConnectState::Connecting);
+    a.begun = true;
+    a.ssidMatches = false;
+    TEST_ASSERT_TRUE(progressOf(a).state == WifiConnectState::Connecting);
+}
+static void test_wifiConnectProgress_success_wins_over_earlier_failure()
+{
+    WifiAttempt a = runningAttempt();
+    a.begun = a.connected = a.ssidMatches = true;
+    a.timedOut = true;
+    a.failure = "Rede nao encontrada."; // the client keeps retrying and may still get in
+    WifiConnectCtx c = progressOf(a);
+    TEST_ASSERT_TRUE(c.state == WifiConnectState::Success);
+    TEST_ASSERT_EQUAL_STRING("", c.error);
+}
+static void test_wifiConnectProgress_always_ends()
+{
+    WifiAttempt a = runningAttempt();
+    TEST_ASSERT_TRUE(progressOf(a).state == WifiConnectState::Connecting);
+    a.timedOut = true;
+    TEST_ASSERT_TRUE(progressOf(a).state == WifiConnectState::Error);
+    a.failure = "Senha incorreta."; // the specific cause beats the timeout text
+    TEST_ASSERT_EQUAL_STRING("Senha incorreta.", progressOf(a).error);
+
+    a = runningAttempt();
+    a.enabled = false; // forgotten or switched off mid-attempt
+    TEST_ASSERT_EQUAL_STRING("Wi-Fi desativado.", progressOf(a).error);
+
+    a = runningAttempt();
+    a.canReconnect = false; // nothing will retry before a reboot
+    WifiConnectCtx c = progressOf(a);
+    TEST_ASSERT_TRUE(c.state == WifiConnectState::Error);
+    TEST_ASSERT_EQUAL_STRING("Rede salva. Reinicie o gateway para conectar.", c.error); // fits error[48]
+}
+static void test_wifiAttemptFailure_ignores_previous_attempt()
+{
+    TEST_ASSERT_NULL(wifiAttemptFailure(201, false, false)); // before begin() can have run
+    TEST_ASSERT_NULL(wifiAttemptFailure(15, true, true));    // between disconnect and begin()
+}
+static void test_wifiAttemptFailure_maps_definitive_reasons()
+{
+    TEST_ASSERT_EQUAL_STRING("Rede nao encontrada.", wifiAttemptFailure(201, false, true));
+    TEST_ASSERT_EQUAL_STRING("Senha incorreta.", wifiAttemptFailure(15, false, true));
+    TEST_ASSERT_EQUAL_STRING("Senha incorreta.", wifiAttemptFailure(202, false, true));
+    TEST_ASSERT_EQUAL_STRING("Senha incorreta.", wifiAttemptFailure(204, false, true));
+    TEST_ASSERT_NULL(wifiAttemptFailure(8, false, true)); // ASSOC_LEAVE: our own disconnect
+    TEST_ASSERT_NULL(wifiAttemptFailure(2, false, true)); // AUTH_EXPIRE: transient, retried
+}
 static void test_parseWifiToggle_true()
 {
     WifiToggleReq t = {};
@@ -599,6 +668,11 @@ void setup()
     RUN_TEST(test_buildWifiConnect_connecting);
     RUN_TEST(test_buildWifiConnect_error);
     RUN_TEST(test_buildWifiConnect_success);
+    RUN_TEST(test_wifiConnectProgress_old_link_is_not_success);
+    RUN_TEST(test_wifiConnectProgress_success_wins_over_earlier_failure);
+    RUN_TEST(test_wifiConnectProgress_always_ends);
+    RUN_TEST(test_wifiAttemptFailure_ignores_previous_attempt);
+    RUN_TEST(test_wifiAttemptFailure_maps_definitive_reasons);
     RUN_TEST(test_parseWifiToggle_true);
     RUN_TEST(test_parseWifiToggle_rejectsMissing);
     RUN_TEST(test_buildWifiScan_truncationReturnsZero);

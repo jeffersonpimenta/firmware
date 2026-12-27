@@ -4668,6 +4668,34 @@ void IrrigationModule::handleGwSetConfig(const meshtastic_MeshPacket &mp, const 
 #include "mesh/wifi/WiFiAPClient.h" // needReconnect (extern bool)
 #include <WiFi.h>
 
+extern bool isReconnecting; // WiFiAPClient.cpp: true entre o disconnect e o WiFi.begin()
+
+static volatile uint32_t wifiAttemptMs = 0;
+static const char *volatile wifiAttemptError = nullptr; // escrito pela task de eventos do WiFi
+
+static void startWifiAttempt()
+{
+    static bool hooked = false;
+    if (!hooked) {
+        hooked = true;
+        // WiFi.status() volta a WL_DISCONNECTED entre as tentativas: o motivo só é confiável no evento.
+        WiFi.onEvent(
+            [](WiFiEvent_t, WiFiEventInfo_t info) {
+                const bool delayElapsed = Throttle::hasElapsed(wifiAttemptMs, IrrigationWeb::WIFI_BEGIN_DELAY_MS);
+                const char *e =
+                    IrrigationWeb::wifiAttemptFailure(info.wifi_sta_disconnected.reason, isReconnecting, delayElapsed);
+                if (e)
+                    wifiAttemptError = e;
+            },
+            WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    }
+    wifiAttemptMs = millis();
+    wifiAttemptError = nullptr;
+    needReconnect = true;
+    if (wifiReconnect)
+        wifiReconnect->setIntervalFromNow(1000); // conectado, ele dorme 5 min; 1 s deixa a resposta HTTP sair
+}
+
 void IrrigationModule::portalWifiStatus(IrrigationWeb::WifiStatusCtx &out)
 {
     out.enabled = config.network.wifi_enabled;
@@ -4712,23 +4740,22 @@ bool IrrigationModule::portalWifiConnect(const IrrigationWeb::WifiConnectReq &re
     strncpy(config.network.wifi_psk, req.psk, sizeof(config.network.wifi_psk) - 1);
     config.network.wifi_enabled = true;
     nodeDB->saveToDisk(SEGMENT_CONFIG);
-    needReconnect = true;
+    startWifiAttempt();
     return true;
 }
 
 void IrrigationModule::portalWifiConnectProgress(IrrigationWeb::WifiConnectCtx &out)
 {
     strncpy(out.ssid, config.network.wifi_ssid, sizeof(out.ssid) - 1);
-    wl_status_t st = WiFi.status();
-    if (st == WL_CONNECTED) {
-        out.state = IrrigationWeb::WifiConnectState::Success;
-    } else if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) {
-        out.state = IrrigationWeb::WifiConnectState::Error;
-        strncpy(out.error, st == WL_NO_SSID_AVAIL ? "Rede nao encontrada." : "Senha incorreta.",
-                sizeof(out.error) - 1);
-    } else {
-        out.state = IrrigationWeb::WifiConnectState::Connecting;
-    }
+    IrrigationWeb::WifiAttempt a;
+    a.enabled = config.network.wifi_enabled;
+    a.canReconnect = wifiReconnect != nullptr;
+    a.begun = !needReconnect && !isReconnecting;
+    a.connected = WiFi.isConnected();
+    a.ssidMatches = WiFi.SSID() == config.network.wifi_ssid;
+    a.timedOut = Throttle::hasElapsed(wifiAttemptMs, IrrigationWeb::WIFI_ATTEMPT_TIMEOUT_MS);
+    a.failure = wifiAttemptError;
+    IrrigationWeb::wifiConnectProgress(a, out);
 }
 
 void IrrigationModule::portalWifiForget()
@@ -4745,7 +4772,7 @@ void IrrigationModule::portalWifiToggle(bool enabled)
     config.network.wifi_enabled = enabled;
     nodeDB->saveToDisk(SEGMENT_CONFIG);
     if (enabled) {
-        needReconnect = true;
+        startWifiAttempt();
     } else {
         WiFi.disconnect(false, true);
     }

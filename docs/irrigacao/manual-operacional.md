@@ -27,7 +27,8 @@ Sistema automático de irrigação via LoRa mesh (rádio de longo alcance, sem i
    - Painel aparece (sem login, rede privada)
 
 2. **Remotamente** (com internet):
-   - Necessário VPN ou port forwarding
+   - Necessário VPN até a rede do gateway
+   - Nunca abra a porta do painel para a internet: não há login, e qualquer pessoa poderia operar o sistema
    - Solicite ao administrador
 
 ### 2.2 Visão Geral (aba principal)

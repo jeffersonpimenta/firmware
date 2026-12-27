@@ -313,6 +313,43 @@ size_t buildWifiConnect(const WifiConnectCtx &ctx, char *buf, size_t cap)
     return w.done();
 }
 
+void wifiConnectProgress(const WifiAttempt &a, WifiConnectCtx &out)
+{
+    const char *error = nullptr;
+    if (!a.enabled)
+        error = "Wi-Fi desativado.";
+    else if (a.begun && a.connected && a.ssidMatches)
+        out.state = WifiConnectState::Success;
+    else if (!a.canReconnect)
+        error = "Rede salva. Reinicie o gateway para conectar.";
+    else if (a.failure)
+        error = a.failure;
+    else if (a.timedOut)
+        error = "Tempo esgotado. Verifique a rede e a senha.";
+    else
+        out.state = WifiConnectState::Connecting;
+    if (error) {
+        out.state = WifiConnectState::Error;
+        strncpy(out.error, error, sizeof(out.error) - 1);
+    }
+}
+
+const char *wifiAttemptFailure(uint8_t reason, bool reconnecting, bool beginDelayElapsed)
+{
+    if (reconnecting || !beginDelayElapsed)
+        return nullptr;
+    switch (reason) { // wifi_err_reason_t
+    case 201:         // NO_AP_FOUND
+        return "Rede nao encontrada.";
+    case 15:  // 4WAY_HANDSHAKE_TIMEOUT
+    case 202: // AUTH_FAIL
+    case 204: // HANDSHAKE_TIMEOUT
+        return "Senha incorreta.";
+    default: // inclui ASSOC_LEAVE (desconexão nossa) e quedas transitórias
+        return nullptr;
+    }
+}
+
 ParseResult parseWifiToggle(const char *json, size_t len, WifiToggleReq &out)
 {
     ParseResult r;

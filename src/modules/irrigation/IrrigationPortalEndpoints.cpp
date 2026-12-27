@@ -1,6 +1,7 @@
 #include "modules/irrigation/IrrigationPortalEndpoints.h"
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
 
+#include "modules/irrigation/AccessWindowPolicy.h"        // WebRequestPolicy
 #include "modules/irrigation/IrrigationEndpointHelpers.h" // sendJson/sendParseErrors/readBody
 #include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/IrrigationWebApi.h"    // JsonReader
@@ -8,6 +9,13 @@
 #include "modules/irrigation/ServicePortalApi.h" // buildStationConfig (hNodeBackup)
 
 #include <Arduino.h>
+#include <WiFi.h>
+#if HAS_ETHERNET && defined(USE_WS5500)
+#include <ETH.h>
+#include "platform/esp32/SharedBusEthernet.h" // troca ETH pelo driver próprio com ETH_SHARED_SPI
+#elif HAS_ETHERNET && defined(USE_CH390D)
+#include "ESP32_CH390.h"
+#endif
 #include <cstdlib> // malloc/free explícitos (hLog aloca ~10 KB no heap)
 #include <functional>
 
@@ -34,6 +42,41 @@ static void boundedBodyMiddleware(HTTPRequest *req, HTTPResponse *res, std::func
     req->setHeader("Content-Length", "0");
     *req = HTTPRequest(nullptr, req->getHTTPHeaders(), req->getResolvedNode(), req->getMethod(), req->getParams(),
                        req->getRequestString());
+}
+
+// Sem senha local, quem está na rede opera tudo; aqui só se barra o que outro site manda pelo navegador dele.
+static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
+{
+    const std::string host = req->getHeader("Host");
+    const HTTPHeader *origin = req->getHTTPHeaders()->get("Origin");
+    if (origin && !WebRequestPolicy::originMatchesHost(origin->_value.c_str(), host.c_str())) {
+        res->setStatusText("Forbidden");
+        sendJson(res, "{\"ok\":false,\"errors\":[\"pedido de outro site recusado\"]}", 403);
+        return;
+    }
+    if (WebRequestPolicy::needsKnownHost(req->getRequestString().c_str()) && !WebRequestPolicy::isPanelMdnsHost(host.c_str())) {
+        const IPAddress ips[] = {
+            WiFi.softAPIP(),
+            WiFi.localIP(),
+#if HAS_ETHERNET && defined(USE_WS5500)
+            ETH.localIP(),
+#elif HAS_ETHERNET && defined(USE_CH390D)
+            CH390.localIP(),
+#endif
+        };
+        bool known = false;
+        for (const IPAddress &ip : ips) {
+            const String text = ip.toString();
+            const char *name = text.c_str();
+            known = known || (ip != IPAddress(0, 0, 0, 0) && WebRequestPolicy::hostAllowed(host.c_str(), &name, 1));
+        }
+        if (!known) {
+            res->setStatusText("Forbidden");
+            sendJson(res, "{\"ok\":false,\"errors\":[\"abra o painel por irrigacao.local ou pelo IP do aparelho\"]}", 403);
+            return;
+        }
+    }
+    next();
 }
 
 static void hNode(HTTPRequest *req, HTTPResponse *res)
@@ -563,6 +606,7 @@ static void hPortalBle(HTTPRequest *req, HTTPResponse *res)
 void registerIrrigationPortalHandlers(HTTPServer *server)
 {
     server->addMiddleware(&boundedBodyMiddleware); // vale para todas as rotas deste servidor
+    server->addMiddleware(&requestGuardMiddleware); // depois: a de cima ainda esvazia o corpo do pedido recusado
     server->registerNode(new ResourceNode("/api/node/provision", "POST", &hProvision));
     server->registerNode(new ResourceNode("/api/node/node", "GET", &hNode));
     server->registerNode(new ResourceNode("/api/node/node/backup", "GET", &hNodeBackup));

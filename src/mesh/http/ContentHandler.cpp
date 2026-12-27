@@ -49,6 +49,7 @@ using namespace httpsserver;
 
 #include "mesh/http/ContentHandler.h"
 #if !MESHTASTIC_EXCLUDE_IRRIGATION
+#include "modules/irrigation/AccessWindowPolicy.h" // WebRequestPolicy
 #include "modules/irrigation/IrrigationPortalEndpoints.h"
 #include "modules/irrigation/IrrigationWebEndpoints.h"
 #include "modules/irrigation/ServicePortalEndpoints.h"
@@ -76,35 +77,47 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     // For every resource available on the server, we need to create a ResourceNode
     // The ResourceNode links URL and HTTP method to a handler function
 
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
+    // Entrega a config inteira, com a chave privada, a quem pedir: o portal HTTP sem senha não a expõe.
     ResourceNode *nodeAPIv1ToRadioOptions = new ResourceNode("/api/v1/toradio", "OPTIONS", &handleAPIv1ToRadio);
     ResourceNode *nodeAPIv1ToRadio = new ResourceNode("/api/v1/toradio", "PUT", &handleAPIv1ToRadio);
     ResourceNode *nodeAPIv1FromRadioOptions = new ResourceNode("/api/v1/fromradio", "OPTIONS", &handleAPIv1FromRadio);
     ResourceNode *nodeAPIv1FromRadio = new ResourceNode("/api/v1/fromradio", "GET", &handleAPIv1FromRadio);
+#endif
 
     ResourceNode *nodeAdmin = new ResourceNode("/admin", "GET", &handleAdmin);
 
     ResourceNode *nodeRestart = new ResourceNode("/restart", "POST", &handleRestart);
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
+    // Gravam e apagam fora de /static (inclusive /prefs): o portal sem senha não os usa.
     ResourceNode *nodeFormUpload = new ResourceNode("/upload", "POST", &handleFormUpload);
+    ResourceNode *nodeJsonDelete = new ResourceNode("/json/fs/delete/static", "DELETE", &handleFsDeleteStatic);
+#endif
 
     ResourceNode *nodeJsonScanNetworks = new ResourceNode("/json/scanNetworks", "GET", &handleScanNetworks);
     ResourceNode *nodeJsonReport = new ResourceNode("/json/report", "GET", &handleReport);
     ResourceNode *nodeJsonNodes = new ResourceNode("/json/nodes", "GET", &handleNodes);
     ResourceNode *nodeJsonFsBrowseStatic = new ResourceNode("/json/fs/browse/static", "GET", &handleFsBrowseStatic);
-    ResourceNode *nodeJsonDelete = new ResourceNode("/json/fs/delete/static", "DELETE", &handleFsDeleteStatic);
 
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
 
     // Secure nodes — pulados quando secureServer == nullptr (portal AP serve só HTTP:80, sem cert SSL).
     if (secureServer) {
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     secureServer->registerNode(nodeAPIv1ToRadioOptions);
     secureServer->registerNode(nodeAPIv1ToRadio);
     secureServer->registerNode(nodeAPIv1FromRadioOptions);
     secureServer->registerNode(nodeAPIv1FromRadio);
+#endif
     secureServer->registerNode(nodeRestart);
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     secureServer->registerNode(nodeFormUpload);
+#endif
     secureServer->registerNode(nodeJsonScanNetworks);
     secureServer->registerNode(nodeJsonFsBrowseStatic);
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     secureServer->registerNode(nodeJsonDelete);
+#endif
     secureServer->registerNode(nodeJsonReport);
     secureServer->registerNode(nodeJsonNodes);
     secureServer->registerNode(nodeAdmin);
@@ -126,15 +139,21 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     }
 
     // Insecure nodes
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     insecureServer->registerNode(nodeAPIv1ToRadioOptions);
     insecureServer->registerNode(nodeAPIv1ToRadio);
     insecureServer->registerNode(nodeAPIv1FromRadioOptions);
     insecureServer->registerNode(nodeAPIv1FromRadio);
+#endif
     insecureServer->registerNode(nodeRestart);
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     insecureServer->registerNode(nodeFormUpload);
+#endif
     insecureServer->registerNode(nodeJsonScanNetworks);
     insecureServer->registerNode(nodeJsonFsBrowseStatic);
+#if !MESHTASTIC_PORTAL_HTTP_ONLY
     insecureServer->registerNode(nodeJsonDelete);
+#endif
     insecureServer->registerNode(nodeJsonReport);
     insecureServer->registerNode(nodeAdmin);
 #if !MESHTASTIC_EXCLUDE_IRRIGATION
@@ -469,10 +488,20 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
         if (parameter1.rfind("irrigacao", 0) == 0)
             res->setHeader("Cache-Control", "no-cache");
 
-        // Caminho de diretório sob irrigacao (ex.: "irrigacao/" ou "irrigacao/gateway/")
+        // Caminho de diretório sob irrigacao (ex.: "irrigacao", "irrigacao/" ou "irrigacao/gateway/")
         // resolve para o index.html daquela pasta — ESP8266/ESP32 não fazem index-de-diretório.
-        if (parameter1.rfind("irrigacao", 0) == 0 && !parameter1.empty() && parameter1.back() == '/')
+        if (parameter1 == "irrigacao")
+            parameter1 += '/';
+        if (parameter1.rfind("irrigacao", 0) == 0 && parameter1.back() == '/')
             parameter1 += "index.html";
+
+        // O LittleFS resolve "..": sem isto, "/../prefs/x" sai de /static.
+        const bool staticAllowed = parameter1.find("..") == std::string::npos;
+#if !MESHTASTIC_EXCLUDE_IRRIGATION
+        const bool rootAllowed = WebRequestPolicy::rootFileAllowed(parameter1.c_str());
+#else
+        const bool rootAllowed = false;
+#endif
 
 #if !MESHTASTIC_EXCLUDE_IRRIGATION
         // Portal cativo de irrigação: quando o softAP do portal está no ar, qualquer navegação que
@@ -483,9 +512,10 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
             bool haveFile = false;
             if (!parameter1.empty() && parameter1 != "/") {
                 concurrency::LockGuard g(spiLock);
-                haveFile = FSCom.exists(("/" + parameter1).c_str()) || FSCom.exists(("/" + parameter1 + ".gz").c_str()) ||
-                           FSCom.exists(("/static/" + parameter1).c_str()) ||
-                           FSCom.exists(("/static/" + parameter1 + ".gz").c_str());
+                haveFile = (rootAllowed && (FSCom.exists(("/" + parameter1).c_str()) ||
+                                            FSCom.exists(("/" + parameter1 + ".gz").c_str()))) ||
+                           (staticAllowed && (FSCom.exists(("/static/" + parameter1).c_str()) ||
+                                              FSCom.exists(("/static/" + parameter1 + ".gz").c_str())));
             }
             if (!haveFile) {
                 res->setStatusCode(302);
@@ -504,8 +534,8 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
 
         std::string filename = "/static/" + parameter1;
         std::string filenameGzip = "/static/" + parameter1 + ".gz";
-        // Painel de irrigação e afins vivem na raiz do LittleFS (ex.: /irrigacao/*), não em /static/.
-        // Fallback: se não achar sob /static/, tenta o caminho cru a partir da raiz.
+        // O painel de irrigação vive na raiz do LittleFS (/irrigacao/*), não em /static/.
+        // Fallback: se não achar sob /static/, tenta a partir da raiz, só dentro dessa pasta (rootAllowed).
         std::string filenameRoot = "/" + parameter1;
         std::string filenameRootGzip = "/" + parameter1 + ".gz";
 
@@ -527,16 +557,15 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
         size_t size;
         {
             concurrency::LockGuard g(spiLock);
-            exists = FSCom.exists(filename.c_str());
+            exists = staticAllowed && FSCom.exists(filename.c_str());
             if (!exists) {
-                gzipExists = FSCom.exists(filenameGzip.c_str());
+                gzipExists = staticAllowed && FSCom.exists(filenameGzip.c_str());
                 if (!gzipExists) {
-                    // Fallback: irrigação e afins vivem na raiz do LittleFS (ex.: /irrigacao/*), não em /static/.
-                    // Tenta o caminho cru a partir da raiz antes de cair no index.html padrão.
-                    if (FSCom.exists(filenameRoot.c_str())) {
+                    // Tenta a pasta do painel, na raiz, antes de cair no index.html padrão.
+                    if (rootAllowed && FSCom.exists(filenameRoot.c_str())) {
                         filename = filenameRoot; // para o content-type ser deduzido pela extensão certa
                         exists = true;
-                    } else if (FSCom.exists(filenameRootGzip.c_str())) {
+                    } else if (rootAllowed && FSCom.exists(filenameRootGzip.c_str())) {
                         filename = filenameRoot;
                         filenameGzip = filenameRootGzip;
                         gzipExists = true;
