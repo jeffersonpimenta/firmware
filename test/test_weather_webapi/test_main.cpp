@@ -85,6 +85,77 @@ static void test_parse_config_ok()
     TEST_ASSERT_EQUAL_INT32(-466000000, p.lonE7);
 }
 
+static WeatherConfigParse parseCfg(const char *body)
+{
+    return parseWeatherConfig(body, strlen(body));
+}
+
+static void test_parse_config_requires_location_when_enabled()
+{
+    WeatherConfigParse p = parseCfg("{\"enabled\":true,\"lat\":0,\"lon\":0}");
+    TEST_ASSERT_FALSE(p.ok);
+    TEST_ASSERT_EQUAL_STRING("informe a localização", p.err);
+    TEST_ASSERT_TRUE(parseCfg("{\"enabled\":false,\"lat\":0,\"lon\":0}").ok);
+    TEST_ASSERT_TRUE(parseCfg("{\"enabled\":true,\"lat\":0,\"lon\":-46.6}").ok); // on the equator
+    TEST_ASSERT_EQUAL_STRING("enabled ausente", parseCfg("{\"lat\":1,\"lon\":1}").err);
+    TEST_ASSERT_EQUAL_STRING("lat/lon ausentes", parseCfg("{\"enabled\":true,\"lat\":1}").err);
+}
+
+static void test_parse_config_out_of_range_does_not_wrap()
+{
+    // 430 * 1e7 wraps an int32 to a latitude that looks valid
+    TEST_ASSERT_EQUAL_STRING("lat fora de -90..90", parseCfg("{\"enabled\":true,\"lat\":430,\"lon\":1}").err);
+    TEST_ASSERT_EQUAL_STRING("lat fora de -90..90", parseCfg("{\"enabled\":true,\"lat\":-90.1,\"lon\":1}").err);
+    TEST_ASSERT_EQUAL_STRING("lon fora de -180..180", parseCfg("{\"enabled\":true,\"lat\":1,\"lon\":180.5}").err);
+}
+
+// Between -1 and 0 degrees the integer part is 0 and the sign was lost on the way out.
+static void test_negative_fraction_survives_the_round_trip()
+{
+    WeatherConfigParse p = parseCfg("{\"enabled\":true,\"lat\":-0.5,\"lon\":-0.0000001}");
+    TEST_ASSERT_TRUE(p.ok);
+    TEST_ASSERT_EQUAL_INT32(-5000000, p.latE7);
+    TEST_ASSERT_EQUAL_INT32(-1, p.lonE7);
+    WeatherConfig cfg;
+    cfg.latE7 = p.latE7;
+    cfg.lonE7 = p.lonE7;
+    WeatherCache cache;
+    WeatherRuleTable rules;
+    WeatherStatusCtx ctx;
+    ctx.cfg = &cfg;
+    ctx.cache = &cache;
+    ctx.rules = &rules;
+    char buf[1024];
+    TEST_ASSERT_GREATER_THAN(0, buildWeatherStatus(ctx, buf, sizeof(buf)));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"lat\":-0.5000000,\"lon\":-0.0000001,"));
+    cfg.latE7 = 5000000;
+    cfg.lonE7 = -1800000000;
+    TEST_ASSERT_GREATER_THAN(0, buildWeatherStatus(ctx, buf, sizeof(buf)));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"lat\":0.5000000,\"lon\":-180.0000000,"));
+}
+
+// From the two panel forms to the verdict used by the scheduler, for a zone rule and a group rule.
+static void test_rule_from_panel_suppresses_with_fresh_cache()
+{
+    const char *body =
+        "{\"nome\":\"Previsão de chuva forte à tarde\",\"limiarMm\":5,\"limiarPct\":60,\"zonaIds\":[3],\"grupoIds\":[2]}";
+    WeatherRuleParse p = parseWeatherRule(body, strlen(body));
+    TEST_ASSERT_TRUE(p.ok);
+    TEST_ASSERT_EQUAL_STRING("Previsão de chuva forte à tar", p.rule.nome);
+    p.rule.id = 1;
+    WeatherRuleTable rules;
+    TEST_ASSERT_TRUE(rules.upsert(p.rule));
+    WeatherCache cache;
+    cache.valid = true;
+    cache.fetchEpoch = 1000000;
+    cache.chuvaPrevista12hCenti = 850;
+    cache.probChuvaPct = 80;
+    TEST_ASSERT_TRUE(WeatherEngine::zoneVerdict(3, cache, rules, 1000060, 24).suppress);
+    TEST_ASSERT_TRUE(WeatherEngine::groupVerdict(2, cache, rules, 1000060, 24).suppress);
+    TEST_ASSERT_FALSE(WeatherEngine::zoneVerdict(4, cache, rules, 1000060, 24).suppress);
+    TEST_ASSERT_FALSE(WeatherEngine::zoneVerdict(3, WeatherCache{}, rules, 1000060, 24).suppress); // cache of the old place
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -94,6 +165,10 @@ void setup()
     RUN_TEST(test_parse_rule_requires_target);
     RUN_TEST(test_parse_rule_requires_name);
     RUN_TEST(test_parse_config_ok);
+    RUN_TEST(test_parse_config_requires_location_when_enabled);
+    RUN_TEST(test_parse_config_out_of_range_does_not_wrap);
+    RUN_TEST(test_negative_fraction_survives_the_round_trip);
+    RUN_TEST(test_rule_from_panel_suppresses_with_fresh_cache);
     exit(UNITY_END());
 }
 void loop() {}

@@ -54,6 +54,39 @@ async function postJson(path, body) {
   }
 }
 
+// O aparelho guarda nomes em bytes e um acento ocupa 2: data-maxb="15" corta enquanto se digita.
+const utf8Len = (s) => new TextEncoder().encode(s).length;
+function limitBytes(el) {
+  const max = +el.dataset.maxb;
+  const at = el.selectionStart;
+  const tail = el.value.slice(at);
+  const head = [...el.value.slice(0, at)]; // por caractere: não parte emoji ao meio
+  if (utf8Len(el.value) <= max) return false;
+  while (head.length && utf8Len(head.join('') + tail) > max) head.pop();
+  const h = head.join('');
+  el.value = h + tail;
+  el.setSelectionRange(h.length, h.length);
+  toast('Limite de tamanho atingido. Cada acento conta como 2 letras.');
+  return true;
+}
+// Na captura, antes de a tela ler o valor. Durante a composição (acentos, teclado do celular) só corta no fim.
+document.addEventListener('input', (e) => {
+  if (e.target.matches('[data-maxb]') && !e.isComposing && !/^delete/.test(e.inputType)) limitBytes(e.target);
+}, true);
+document.addEventListener('compositionend', (e) => {
+  if (e.target.matches('[data-maxb]') && limitBytes(e.target)) e.target.dispatchEvent(new Event('input', { bubbles: true }));
+}, true);
+
+// Seletor de arquivo próprio: o do navegador vem no idioma dele. O <input type="file"> oculto segue a .file-pick-row.
+function showPicked(inp) {
+  inp.previousElementSibling.firstElementChild.textContent = inp.files[0] ? inp.files[0].name : 'Nenhum arquivo';
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-pick]');
+  if (b) document.getElementById(b.dataset.pick).click();
+});
+document.addEventListener('change', (e) => e.target.type === 'file' && showPicked(e.target));
+
 // Portal helper — recebe URL completa + options (compatível com portal/app.js).
 // Retorna { ok, body } para GET e POST.
 async function j(url, opts) {

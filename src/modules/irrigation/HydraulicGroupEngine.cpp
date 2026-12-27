@@ -55,6 +55,68 @@ bool HydraulicGroupEngine::resolve(const ZoneTable &zones, uint8_t zoneId, Group
     return true;
 }
 
+void HydraulicGroupEngine::dropWish(uint8_t groupId, ZoneRt &z)
+{
+    z.wanted = false;
+    pushAlert(groupId, GA_OPEN_FAIL_PUMPOFF, z.zoneId);
+}
+
+bool HydraulicGroupEngine::alertArg(const GroupAlert &ga, uint32_t &arg)
+{
+    if (ga.code == GA_NONE || ga.code == GA_PUMP_ON || ga.code == GA_PUMP_OFF)
+        return false;
+    arg = ga.code | ((uint32_t)ga.zoneId << 8) | ((uint32_t)ga.groupId << 16);
+    return true;
+}
+
+bool HydraulicGroupEngine::busy(uint8_t groupId) const
+{
+    const State st = stateOf(groupId);
+    return st != State::IDLE && st != State::DEFERRED;
+}
+
+bool HydraulicGroupEngine::anyBusy() const
+{
+    for (uint8_t id = 1; id <= MAX_GROUPS; id++)
+        if (busy(id))
+            return true;
+    return false;
+}
+
+bool HydraulicGroupEngine::zoneBusy(const HydraulicGroupTable &tbl, uint8_t zoneId) const
+{
+    for (size_t i = 0; i < tbl.count(); i++) {
+        const HydraulicGroup *cfg = tbl.groupAt(i);
+        if (!cfg || !busy(cfg->id))
+            continue;
+        if (cfg->bombaZoneId == zoneId)
+            return true;
+        for (uint8_t k = 0; k < cfg->zoneCount && k < 8; k++)
+            if (cfg->zoneIds[k] == zoneId)
+                return true;
+    }
+    return false;
+}
+
+void HydraulicGroupEngine::forget(uint8_t groupId)
+{
+    if (groupId >= 1 && groupId <= MAX_GROUPS)
+        rtOf(groupId) = GroupRt{};
+}
+
+void HydraulicGroupEngine::keepMembers(const HydraulicGroup &cfg)
+{
+    if (cfg.id == 0 || cfg.id > MAX_GROUPS)
+        return;
+    for (auto &z : rtOf(cfg.id).zones) {
+        bool member = false;
+        for (uint8_t k = 0; k < cfg.zoneCount && k < 8; k++)
+            member |= (cfg.zoneIds[k] == z.zoneId);
+        if (!member)
+            z = ZoneRt{};
+    }
+}
+
 uint16_t HydraulicGroupEngine::pumpDur(uint16_t zoneDurS) const
 {
     uint32_t d = (uint32_t)zoneDurS + PUMP_MARGIN_S;
@@ -299,6 +361,10 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             ZoneRt *w = firstWantedUnconfirmed();
             if (!w)
                 break;
+            if (cfg->bombaZoneId != 0 && !zones.byId(cfg->bombaZoneId)) { // sem bomba: nem abre as válvulas
+                dropWish(groupId, *w);
+                break;
+            }
             // Guarda max_partidas_hora: se o budget de partidas estiver esgotado, adia.
             if (cfg->bombaZoneId != 0 && cfg->maxStartsHour != 0 &&
                 pruneStarts(g, nowMs) >= cfg->maxStartsHour) {
@@ -306,8 +372,10 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
                 pushAlert(groupId, GA_DEFER_RATE, 0);
                 break; // NÃO abre válvula sem bomba
             }
-            if (!resolve(zones, w->zoneId, e))
+            if (!resolve(zones, w->zoneId, e)) {
+                dropWish(groupId, *w);
                 break;
+            }
             e.action = 1;
             e.durationS = w->wantDurS;
             g.pend = {true, e.node, 0, w->zoneId, 1};
@@ -330,8 +398,10 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             if (confirmedCount(g) < (size_t)cfg->minOpen) {
                 ZoneRt *w = firstWantedUnconfirmed();
                 if (w) {
-                    if (!resolve(zones, w->zoneId, e))
+                    if (!resolve(zones, w->zoneId, e)) {
+                        dropWish(groupId, *w);
                         break;
+                    }
                     e.action = 1;
                     e.durationS = w->wantDurS;
                     g.pend = {true, e.node, 0, w->zoneId, 1};
@@ -466,8 +536,10 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
                     }
                     // sem antiga a fechar: cai no fluxo de abrir (abaixo)
                 }
-                if (!resolve(zones, w->zoneId, e))
+                if (!resolve(zones, w->zoneId, e)) {
+                    dropWish(groupId, *w);
                     break;
+                }
                 e.action = 1;
                 e.durationS = w->wantDurS;
                 g.pend = {true, e.node, 0, w->zoneId, 1};

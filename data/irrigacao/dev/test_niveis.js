@@ -20,7 +20,7 @@ global.confirm = () => true; global.alert = () => {};
 
 // Captura as funções puras (eval estrito não vaza declarações; Object.assign no fim, mesmo escopo).
 global.L = {};
-eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
+eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, groupAlert, auditTarget, parseDeg, suppressed, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
 
 const stations = [
   { node: 0xa1b2c3d4, name: 'Horta Norte' },
@@ -45,7 +45,7 @@ t(L.fmtDur(3600) === '1 h', 'fmtDur 3600');
 t(L.fmtDur(0) === '0 s', 'fmtDur 0');
 t(L.fmtLeft(9) === '9 s' && L.fmtLeft(245) === '4:05' && L.fmtLeft(4800) === '1 h 20 min', 'fmtLeft');
 t(L.sensorName(sensors, 0xa1b2c3d4, 1) === 'Nível', 'sensorName resolve nome');
-t(L.sensorName(sensors, 0xa1b2c3d4, 9) === 's9', 'sensorName fallback s{idx}');
+t(L.sensorName(sensors, 0xa1b2c3d4, 9) === 'Sensor 10', 'sensorName: sem nome, número a partir de 1');
 t(L.zoneName(zones, 3) === 'Pastagem', 'zoneName resolve nome');
 t(L.zoneName(zones, 99) === 'zona 99', 'zoneName fallback');
 t(L.nextId(zones) === 2 && L.nextId([]) === 1, 'nextId: menor id livre, nunca 0 (o gateway recusa)');
@@ -53,12 +53,36 @@ t(L.nextId(zones) === 2 && L.nextId([]) === 1, 'nextId: menor id livre, nunca 0 
 // ---- tempo: sempre no relógio e fuso do gateway ----
 t(L.posixHours('<-03>3') === -3 && L.posixHours('GMT0') == 0 && L.posixHours('') === 0, 'posixHours');
 t(L.fmtEpoch(0) === 'sem relógio', 'fmtEpoch sem relógio');
-t(L.fmtEpoch(Date.UTC(2026, 0, 2, 6, 5) / 1000) === '02/01/2026 06:05', 'fmtEpoch: epoch local, sem somar fuso');
+t(L.fmtEpoch(Date.UTC(2026, 0, 2, 6, 5) / 1000) === '02/01/26 06:05', 'fmtEpoch: epoch local, sem somar fuso');
 const seg0600 = new Date(Date.UTC(2026, 0, 5, 6, 0)); // segunda-feira
 t(L.nextFireMinutes(127, 420, seg0600) === 60, 'próxima: hoje');
 t(L.nextFireMinutes(127, 360, seg0600) === 1440, 'próxima: já passou, amanhã');
 t(L.nextFireMinutes(2, 300, seg0600) === 7 * 1440 - 60, 'próxima: só segunda, semana que vem');
 t(L.nextFireMinutes(0, 300, seg0600) === Infinity, 'próxima: sem dias nunca roda');
+
+// ---- alerta de grupo: arg = código | zona << 8 | grupo << 16 ----
+const groups = [{ id: 2, nome: 'Norte', bombaZoneId: 3 }];
+const ga = (code, zone) => L.groupAlert(code | (zone << 8) | (2 << 16), zones, groups);
+t([3, 4, 5, 6, 7, 8, 9].every((c) => ga(c, 1)[2] === 'Norte' && !ga(c, 1)[0].startsWith('Problema')), 'groupAlert: texto e grupo para todos os códigos');
+t(ga(4, 1)[0].includes('Horta') && ga(4, 1)[1] === 'red' && ga(3, 1)[1] === 'amber', 'groupAlert: zona e cor');
+t(ga(4, 3)[0].includes('bomba não ligou') && ga(5, 3)[0].includes('bomba não desligou'), 'groupAlert: falha na própria bomba');
+t(ga(99, 0)[0] === 'Problema no grupo hidráulico', 'groupAlert: código desconhecido');
+
+// ---- alvo do registro ----
+const ad = { zones, stations, programs: [{ id: 4, startMinute: 390 }], self: 0xa0a0a0a };
+const alvo = (origem, acao, v, node) => L.auditTarget({ origem, acao, alvo: v, node }, ad);
+const st0 = 0xa1b2c3d4;
+t(alvo(2, 1, 3, st0) === 'Pastagem' && alvo(2, 1, 3, ad.self) === 'válvula 4', 'alvo: painel fecha zona (rádio) ou válvula local');
+t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === '', 'alvo: grupo, ambíguo no gateway');
+t(alvo(6, 1, 1, st0) === 'Horta' && alvo(6, 1, 1, 0) === 'válvula 2', 'alvo: intertravamento por zona ou local');
+t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 4, st0) === '', 'alvo: rejeitado');
+t(alvo(3, 1, 1, 0) === '' && alvo(3, 0, 1, 0) === 'Horta' && alvo(0, 11, 0, 0) === '', 'alvo: portal e reinício');
+t(alvo(2, 1, 3, 0x999) === '', 'alvo: nó desconhecido não arrisca');
+
+// ---- meteorologia ----
+t(L.parseDeg('-22,9068') === -22.9068 && L.parseDeg(' -22.5 ') === -22.5 && L.parseDeg('') === 0 && Number.isNaN(L.parseDeg('22,9,1')), 'parseDeg');
+const wx = { enabled: true, lat: -22, lon: -47, rules: [{ triggered: true, zonaIds: [1], nome: 'R' }] };
+t(L.suppressed(wx, 'zonaIds')[1] === 'R' && !L.suppressed({ ...wx, enabled: false }, 'zonaIds')[1] && !L.suppressed({ ...wx, lat: 0, lon: 0 }, 'zonaIds')[1], 'suspensão só com a meteorologia ligada');
 
 // ---- nvDigitalSensors: só tipo 0 ----
 const digs = L.nvDigitalSensors(sensors, 0xa1b2c3d4);

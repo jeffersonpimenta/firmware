@@ -84,6 +84,34 @@ static void test_retry_wait_is_capped()
     TEST_ASSERT_TRUE(s.due(DAY + 9 * 3600, WeatherPollSchedule::RETRY_MAX_MS, 4, 16));
 }
 
+// Open-Meteo stamps "current" every 15 min and "hourly" every hour. Matching the full text only worked at hh:00; at
+// any other time the last hour was used, the 12 h rain sum came out 0 and nothing was ever suppressed.
+static void test_current_time_between_hours_uses_its_hour()
+{
+    std::string s = reply();
+    const std::string at = "\"time\":\"2025-08-07T01:00\",\"temp";
+    s.replace(s.find(at), at.size(), "\"time\":\"2025-08-07T01:45\",\"temp");
+    WeatherCache c;
+    TEST_ASSERT_TRUE(parseWeather(s.c_str(), c));
+    TEST_ASSERT_EQUAL_UINT16(225, c.chuvaPrevista12hCenti);
+    TEST_ASSERT_EQUAL_UINT16(150, c.chuvaAcum24hCenti);
+}
+
+// Enabling the feature or moving the farm must not wait for the next scheduled hour nor for a retry delay.
+static void test_request_polls_now()
+{
+    WeatherPollSchedule s;
+    s.due(DAY + 9 * 3600, 1000, 4, 16);
+    s.onResult(true, 2000);
+    TEST_ASSERT_FALSE(s.due(DAY + 9 * 3600, 3000, 4, 16));
+    s.request();
+    TEST_ASSERT_TRUE(s.due(DAY + 9 * 3600, 3000, 4, 16));
+    s.onResult(false, 4000);
+    TEST_ASSERT_FALSE(s.due(DAY + 9 * 3600, 5000, 4, 16));
+    s.request();
+    TEST_ASSERT_TRUE(s.due(DAY + 9 * 3600, 5000, 4, 16));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -94,6 +122,8 @@ void setup()
     RUN_TEST(test_polls_once_after_boot_then_at_configured_hours);
     RUN_TEST(test_failure_is_retried_with_growing_wait);
     RUN_TEST(test_retry_wait_is_capped);
+    RUN_TEST(test_current_time_between_hours_uses_its_hour);
+    RUN_TEST(test_request_polls_now);
     exit(UNITY_END());
 }
 void loop() {}

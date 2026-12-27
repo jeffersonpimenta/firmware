@@ -11,9 +11,20 @@ namespace IrrigationWeb
 void JsonWriter::putc_(char c)
 {
     if (_ovf) return;
-    if (_len + 1 >= _cap) { _ovf = true; return; } // +1 mantém espaço pro '\0'
+    if (_len + 1 >= _cap && !flush_()) {
+        _ovf = true;
+        return;
+    } // +1 mantém espaço pro '\0'
     _b[_len++] = c;
     _b[_len] = '\0';
+}
+bool JsonWriter::flush_()
+{
+    if (!_sink || _len == 0 || !_sink(_ctx, _b, _len))
+        return false;
+    _sent += _len;
+    _len = 0;
+    return true;
 }
 void JsonWriter::puts_(const char *s) { while (*s) putc_(*s++); }
 void JsonWriter::sep_() { if (_needComma) putc_(','); _needComma = false; }
@@ -23,16 +34,44 @@ void JsonWriter::endObject() { putc_('}'); _needComma = true; }
 void JsonWriter::beginArray() { sep_(); putc_('['); }
 void JsonWriter::endArray() { putc_(']'); _needComma = true; }
 void JsonWriter::key(const char *k) { sep_(); putc_('"'); puts_(k); puts_("\":"); _needComma = false; }
+
+// Bytes do caractere UTF-8 em s (terminado em NUL); 0 = sequência inválida ou cortada.
+static size_t utf8CharBytes(const char *s)
+{
+    const uint8_t b = (uint8_t)s[0];
+    if (b < 0x80)
+        return 1;
+    const size_t n = (b >= 0xC2 && b <= 0xDF) ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b >= 0xF0 && b <= 0xF4) ? 4 : 0;
+    for (size_t i = 1; i < n; i++)
+        if (((uint8_t)s[i] & 0xC0) != 0x80)
+            return 0;
+    const uint8_t c = n > 2 ? (uint8_t)s[1] : 0;
+    if ((b == 0xE0 && c < 0xA0) || (b == 0xED && c > 0x9F) || (b == 0xF0 && c < 0x90) || (b == 0xF4 && c > 0x8F))
+        return 0; // forma longa demais, surrogate ou acima de U+10FFFF
+    return n;
+}
+
 void JsonWriter::str(const char *v)
 {
     sep_(); // vírgula entre elementos (no-op após key(), que zera _needComma)
     putc_('"');
     for (const char *p = v; *p; ++p) {
         char c = *p;
-        if (c == '"' || c == '\\') { putc_('\\'); putc_(c); }
-        else if (c == '\n') { putc_('\\'); putc_('n'); }
-        else if ((unsigned char)c < 0x20) { /* controle: descarta */ }
-        else putc_(c);
+        if ((unsigned char)c >= 0x80) { // nome cortado a meio de um acento (versões antigas): sai sem o pedaço
+            const size_t n = utf8CharBytes(p);
+            for (size_t i = 0; i < n; i++)
+                putc_(p[i]);
+            if (n)
+                p += n - 1;
+        } else if (c == '"' || c == '\\') {
+            putc_('\\');
+            putc_(c);
+        } else if (c == '\n') {
+            putc_('\\');
+            putc_('n');
+        } else if ((unsigned char)c < 0x20) { /* controle: descarta */
+        } else
+            putc_(c);
     }
     putc_('"');
     _needComma = true;
@@ -63,7 +102,12 @@ void JsonWriter::boolean(bool v)
     _needComma = true;
 }
 void JsonWriter::raw(const char *v) { sep_(); puts_(v); _needComma = true; }
-size_t JsonWriter::done() { return _ovf ? 0 : _len; }
+size_t JsonWriter::done()
+{
+    if (_sink && !_ovf && _len > 0 && !flush_())
+        _ovf = true;
+    return _ovf ? 0 : _sent + _len;
+}
 
 SyncState computeSync(uint32_t desiredEpoch, uint32_t reportedEpoch, bool silent)
 {
@@ -190,9 +234,8 @@ size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, char *buf, size_t cap)
     return w.done();
 }
 
-size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap)
+void writeStations(JsonWriter &w, const StationView *views, size_t n)
 {
-    JsonWriter w(buf, cap);
     w.beginArray();
     for (size_t i = 0; i < n; i++) {
         const StationView &v = views[i];
@@ -225,6 +268,11 @@ size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap)
         w.endObject();
     }
     w.endArray();
+}
+size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    writeStations(w, views, n);
     return w.done();
 }
 
@@ -367,6 +415,35 @@ bool JsonReader::getStr(const char *key, char *out, size_t cap) const
     return (v < end && *v == '"'); // só ok se fechou a string dentro dos limites
 }
 
+bool JsonReader::getText(const char *key, char *out, size_t cap) const
+{
+    const char *v = findValue(key);
+    const char *end = _j + _len;
+    if (!v || v >= end || *v != '"' || cap == 0)
+        return false;
+    v++; // pula a aspa de abertura
+    size_t i = 0;
+    bool full = false;
+    while (v < end && *v != '"') {
+        if (*v == '\\' && v + 1 < end)
+            v++; // escape simples, como em getStr
+        if (!full && i + 1 >= cap) {
+            full = true;
+            if (((unsigned char)*v & 0xC0) == 0x80) { // 1º byte de fora continua um caractere: tira-o inteiro
+                while (i > 0 && ((unsigned char)out[i - 1] & 0xC0) == 0x80)
+                    i--;
+                if (i > 0)
+                    i--;
+            }
+        }
+        if (!full)
+            out[i++] = *v;
+        v++;
+    }
+    out[i] = '\0';
+    return v < end; // só ok se a string fechou
+}
+
 ParseResult parseZoneUpsert(const char *json, size_t len, Zone &out)
 {
     ParseResult r;
@@ -374,7 +451,8 @@ ParseResult parseZoneUpsert(const char *json, size_t len, Zone &out)
     int64_t id = 0, node = 0, tipo = 0, index = 0, maxMin = 0, padraoMin = 0;
     char name[16] = {0};
     if (!rd.getInt("id", id) || id < 1 || id > 255) r.fail("id invalido (1..255)");
-    if (!rd.getStr("name", name, sizeof(name)) || name[0] == '\0') r.fail("nome vazio/ausente");
+    if (!rd.getText("name", name, sizeof(name)) || name[0] == '\0')
+        r.fail("nome vazio/ausente");
     if (!rd.getInt("node", node) || node == 0) r.fail("node ausente/zero");
     if (!rd.getInt("tipo", tipo) || (tipo != 0 && tipo != 1)) r.fail("tipo deve ser 0 ou 1");
     if (!rd.getInt("index", index) || index < 0 || index > 7) r.fail("index fora de 0..7");
@@ -523,7 +601,17 @@ ParseResult parseStationConfig(const char *json, size_t len, StationConfigReq &o
     ParseResult r;
     JsonReader rd(json, len);
     int64_t node = 0, hb = -1, aviso = -1, critica = -1, latE7 = 0, lonE7 = 0;
+    out = StationConfigReq{};
     if (!rd.getInt("node", node) || node == 0) r.fail("node ausente/zero");
+    out.hasName = rd.getText("name", out.name, sizeof(out.name));
+    // Qualquer campo de config exige o conjunto; sem nenhum, é só uma troca de nome.
+    int64_t any = 0;
+    out.hasConfig = !out.hasName || rd.getInt("hbMinutes", any) || rd.getInt("vbatAvisoCentiV", any) ||
+                    rd.getInt("vbatCriticaCentiV", any) || rd.getInt("latE7", any) || rd.getInt("lonE7", any);
+    if (!out.hasConfig) {
+        out.node = (uint32_t)node;
+        return r;
+    }
     if (!rd.getInt("hbMinutes", hb) || hb < 1 || hb > 1440) r.fail("hbMinutes fora de 1..1440");
     if (!rd.getInt("vbatAvisoCentiV", aviso) || aviso < 800 || aviso > 1500) r.fail("vbatAvisoCentiV fora de 800..1500");
     if (!rd.getInt("vbatCriticaCentiV", critica) || critica < 800 || critica > 1500)
@@ -627,7 +715,7 @@ ParseResult parseInterlockUpsert(const char *json, size_t len, InterlockRule &ou
     rd.getInt("acao", acao);
     rd.getBool("todas", todas);
     rd.getInt("maxAbertas", maxAb);
-    rd.getStr("mensagem", mensagem, sizeof(mensagem));
+    rd.getText("mensagem", mensagem, sizeof(mensagem));
 
     // Lê array "zonas" replicando a técnica de parseProgramUpsert.
     const char *sp = strstr(json, "\"zonas\"");
@@ -750,19 +838,15 @@ ParseResult parseSensorName(const char *json, size_t len,
     ParseResult r;
     JsonReader rd(json, len);
     int64_t node = 0, sensor = 0;
-    char nome[64] = {0};
+    char nome[16] = {0}; // = SensorName::name
     if (!rd.getInt("node", node) || node == 0) r.fail("node ausente/zero");
     if (!rd.getInt("sensor", sensor) || sensor < 0 || sensor > 3) r.fail("sensor fora de 0..3");
-    if (!rd.getStr("nome", nome, sizeof(nome))) r.fail("nome ausente");
+    if (!rd.getText("nome", nome, nameCap < sizeof(nome) ? nameCap : sizeof(nome)))
+        r.fail("nome ausente");
     if (!r.ok) return r;
     outNode = (uint32_t)node;
     outIdx = (uint8_t)sensor;
-    if (nameCap > 0) {
-        size_t src = strlen(nome);
-        size_t cpy = src < nameCap - 1 ? src : nameCap - 1;
-        memcpy(outName, nome, cpy);
-        outName[cpy] = '\0';
-    }
+    memcpy(outName, nome, strlen(nome) + 1);
     return r;
 }
 
@@ -778,7 +862,7 @@ ParseResult parseGroupUpsert(const char *json, size_t len, HydraulicGroup &out)
 
     if (!rd.getInt("id", id) || id < 0 || id > (int64_t)HydraulicGroupTable::MAX)
         r.fail("id invalido (0..8)");
-    rd.getStr("nome", nome, sizeof(nome));
+    rd.getText("nome", nome, sizeof(nome));
     rd.getInt("bombaZoneId", bomba);
     rd.getInt("minOpen", minOpen);
     rd.getInt("maxOpen", maxOpen);
@@ -905,6 +989,37 @@ bool validateGroupZones(const HydraulicGroup &g, const ZoneTable &zones, char *e
     return true;
 }
 
+bool zoneInUse(uint8_t zoneId, const HydraulicGroupTable &groups, const LevelControlTable &levels, const ProgramScheduler &sched,
+               const RemoteButtonTable &remotes, char *where, size_t cap)
+{
+    const HydraulicGroup *g = groups.byZone(zoneId);
+    if (!g)
+        g = groups.byPumpZone(zoneId);
+    if (g) {
+        snprintf(where, cap, "no grupo %s", g->name[0] ? g->name : "hidráulico");
+        return true;
+    }
+    for (size_t i = 0; i < levels.count(); i++)
+        if (levels.ruleAt(i) && levels.ruleAt(i)->targetZoneId == zoneId) {
+            snprintf(where, cap, "no controle de nível");
+            return true;
+        }
+    for (size_t i = 0; i < sched.count(); i++) {
+        const Program *p = sched.programAt(i);
+        for (uint8_t k = 0; p && k < p->stepCount && k < 8; k++)
+            if (p->steps[k].zoneId == zoneId) {
+                snprintf(where, cap, "no programa %u", p->id);
+                return true;
+            }
+    }
+    for (size_t i = 0; i < remotes.count(); i++)
+        if (remotes.assocAt(i) && remotes.assocAt(i)->targetZoneId == zoneId) {
+            snprintf(where, cap, "numa entrada de acionamento");
+            return true;
+        }
+    return false;
+}
+
 // ── Fase 7b — groupStateLabel / buildGroups / buildGroupsStatus ───────────────
 
 const char *groupStateLabel(uint8_t state)
@@ -1018,7 +1133,7 @@ ParseResult parseLevelUpsert(const char *json, size_t len, LevelRule &out)
     rd.getInt("minOnS", minOn);
     rd.getInt("minOffS", minOff);
     rd.getInt("staleTimeoutS", stale);
-    rd.getStr("mensagem", msg, sizeof(msg));
+    rd.getText("mensagem", msg, sizeof(msg));
 
     if (sidx < 0 || sidx > 3)
         r.fail("sensorIdx invalido (0..3)");
@@ -1276,10 +1391,9 @@ static void fmtE7ToDecimal(char *out, size_t cap, int32_t e7)
 {
     // ex.: e7=-235000000 → "-23.5000000"
     // Emitimos com 4 casas (precisão suficiente para UI; task 13 usa o valor).
-    int32_t intPart = e7 / 10000000;
-    int32_t fracPart = e7 % 10000000;
-    if (fracPart < 0) fracPart = -fracPart;
-    snprintf(out, cap, "%d.%07d", intPart, fracPart);
+    // O sinal sai à parte: entre -1 e 0 a parte inteira é 0 e perderia o "-".
+    const uint32_t mag = e7 < 0 ? 0u - (uint32_t)e7 : (uint32_t)e7;
+    snprintf(out, cap, "%s%u.%07u", e7 < 0 ? "-" : "", (unsigned)(mag / 10000000u), (unsigned)(mag % 10000000u));
 }
 
 size_t buildWeatherStatus(const WeatherStatusCtx &ctx, char *buf, size_t cap)
@@ -1393,6 +1507,10 @@ static bool scanDecimalCenti(const char *body, size_t n, const char *key, int32_
             // ignorar dígitos extras além da 2ª casa
             while (q < end && *q >= '0' && *q <= '9') q++;
         }
+        if (intPart > 655) { // teto do uint16_t de destino
+            intPart = 655;
+            fracCenti = 35;
+        }
         int64_t centi = intPart * 100 + fracCenti;
         out = (int32_t)(neg ? -centi : centi);
         return true;
@@ -1440,6 +1558,8 @@ static bool scanDecimalE7(const char *body, size_t n, const char *key, int32_t &
         } else {
             fracE7 = 0;
         }
+        if (intPart > 200)
+            intPart = 200; // fora de qualquer faixa válida: não pode dar a volta no int32
         int64_t e7 = intPart * 10000000LL + fracE7;
         // arredondamento: ½ ULP
         out = (int32_t)(neg ? -e7 : e7);
@@ -1493,7 +1613,7 @@ WeatherRuleParse parseWeatherRule(const char *body, size_t n)
 
     // nome (obrigatório, não-vazio)
     char nome[WeatherRule::NOME_LEN] = {0};
-    if (!rd.getStr("nome", nome, sizeof(nome)) || nome[0] == '\0') {
+    if (!rd.getText("nome", nome, sizeof(nome)) || nome[0] == '\0') {
         result.err = "nome vazio/ausente";
         return result;
     }
@@ -1515,7 +1635,7 @@ WeatherRuleParse parseWeatherRule(const char *body, size_t n)
 
     // mensagem (opcional)
     char mensagem[WeatherRule::MSG_LEN] = {0};
-    rd.getStr("mensagem", mensagem, sizeof(mensagem));
+    rd.getText("mensagem", mensagem, sizeof(mensagem));
 
     // zonaIds e grupoIds (arrays de uint8)
     uint8_t zonaIds[WeatherRule::MAX_ZONE_TARGETS] = {0};
@@ -1562,6 +1682,11 @@ WeatherConfigParse parseWeatherConfig(const char *body, size_t n)
         if (rd.getInt("enabled", en)) { enabled = (en != 0); hasEnabled = true; }
     }
 
+    if (!hasEnabled) {
+        result.err = "enabled ausente";
+        return result;
+    }
+
     // lat e lon (decimais → E7)
     int32_t latE7 = 0, lonE7 = 0;
     bool hasLat = scanDecimalE7(body, n, "lat", latE7);
@@ -1579,6 +1704,10 @@ WeatherConfigParse parseWeatherConfig(const char *body, size_t n)
     }
     if (lonE7 < -1800000000 || lonE7 > 1800000000) {
         result.err = "lon fora de -180..180";
+        return result;
+    }
+    if (enabled && latE7 == 0 && lonE7 == 0) {
+        result.err = "informe a localização";
         return result;
     }
 
@@ -1826,6 +1955,14 @@ size_t buildAcionamento(char *buf, size_t cap,
                         const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN])
 {
     JsonWriter w(buf, cap);
+    writeAcionamento(w, selfNode, selfName, zones, remoteButtons, settings, telemetry, liveActive);
+    return w.done();
+}
+
+void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
+                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                      const StationTelemetryCache &telemetry, const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN])
+{
     w.beginObject();
     w.key("nodes");
     w.beginArray();
@@ -1862,7 +1999,6 @@ size_t buildAcionamento(char *buf, size_t cap,
 
     w.endArray();
     w.endObject();
-    return w.done();
 }
 
 } // namespace IrrigationWeb

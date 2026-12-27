@@ -12,6 +12,12 @@ bool WeatherPollSchedule::due(uint32_t nowLocalSecs, uint32_t nowMs, uint8_t hou
     return pending && (waitMs == 0 || (uint32_t)(nowMs - failedAtMs) >= waitMs);
 }
 
+void WeatherPollSchedule::request()
+{
+    pending = true;
+    waitMs = 0;
+}
+
 void WeatherPollSchedule::onResult(bool ok, uint32_t nowMs)
 {
     if (ok) {

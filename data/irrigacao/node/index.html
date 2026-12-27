@@ -18,7 +18,7 @@
         <button type="button" class="wz-role" aria-pressed="false" data-role="3">Serviço<small>Manutenção itinerante de vários clientes</small></button>
         <button type="button" class="wz-role" aria-pressed="false" data-role="2">Repetidor<small>Só retransmite o canal da fazenda</small></button>
       </div>
-      <label id="wz-farm-wrap">Nome da fazenda (opcional) <input id="wz-farm" maxlength="12" placeholder="Ex.: Bela Vista" /></label>
+      <label id="wz-farm-wrap">Nome da fazenda (opcional) <input id="wz-farm" data-maxb="11" placeholder="Ex.: Bela Vista" /></label>
       <button type="button" id="wz-go">Continuar</button>
       <p id="wz-msg" class="muted" role="status"></p>
     </div>
@@ -103,7 +103,11 @@
       <div class="card stack">
         <h2>Cofre de clientes</h2>
         <button type="button" id="exportBtn" class="btn solid big">Exportar cofre (.json)</button>
-        <label>Arquivo para importar <input type="file" id="importFile" accept=".json,application/json" /></label>
+        <div>
+          <div class="fp-lbl">Arquivo para importar</div>
+          <div class="file-pick-row"><span class="file-pick-name" role="status">Nenhum arquivo</span><button type="button" class="file-pick-btn" data-pick="importFile">Escolher .json</button></div>
+          <input type="file" id="importFile" accept=".json,application/json" hidden />
+        </div>
         <div class="fp-btns">
           <button type="button" id="importBtn" class="btn outline sm">Importar e juntar</button>
           <button type="button" id="importReplaceBtn" class="btn dangerline">Importar e substituir</button>
@@ -220,7 +224,11 @@
           <div class="card stack">
             <h2>Restaurar</h2>
             <p>Reaplica um backup neste nó. O vínculo com o gateway é mantido e ele é avisado da mudança.</p>
-            <label>Arquivo de backup <input type="file" id="sis-restore-file" accept=".json,application/json" /></label>
+            <div>
+              <div class="fp-lbl">Arquivo de backup</div>
+              <div class="file-pick-row"><span class="file-pick-name" role="status">Nenhum arquivo</span><button type="button" class="file-pick-btn" data-pick="sis-restore-file">Escolher .json</button></div>
+              <input type="file" id="sis-restore-file" accept=".json,application/json" hidden />
+            </div>
             <button type="button" id="sis-restore-btn" class="btn outline big">Restaurar backup</button>
             <div id="sis-restore-confirm" class="hidden"></div>
           </div>

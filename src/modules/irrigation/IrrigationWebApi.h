@@ -23,16 +23,18 @@ namespace IrrigationWeb
 // Writer JSON mínimo: escreve em um buffer fixo do chamador. overflow() vira true e
 // todas as escritas subsequentes viram no-op; done() devolve bytes escritos ou 0 se
 // houve overflow. Sem alocação, sem dependência externa.
+// Com `sink`, o buffer é só um bloco: quando enche vai para o sink, e a saída não tem limite.
 class JsonWriter
 {
   public:
-    JsonWriter(char *buf, size_t cap) : _b(buf), _cap(cap) {}
+    using Sink = bool (*)(void *ctx, const char *data, size_t n); // false = desiste do resto
+    JsonWriter(char *buf, size_t cap, Sink sink = nullptr, void *ctx = nullptr) : _b(buf), _cap(cap), _sink(sink), _ctx(ctx) {}
     void beginObject();
     void endObject();
     void beginArray();
     void endArray();
     void key(const char *k);          // escreve "k": e arma vírgula pós-valor
-    void str(const char *v);          // valor string (com escape básico)
+    void str(const char *v);          // valor string (com escape básico; descarta UTF-8 inválido)
     void num(int64_t v);              // valor inteiro
     void boolean(bool v);
     void raw(const char *v);          // valor já-JSON (ex.: objeto aninhado montado à parte)
@@ -40,15 +42,19 @@ class JsonWriter
     void keyNum(const char *k, int64_t v) { key(k); num(v); }
     void keyBool(const char *k, bool v) { key(k); boolean(v); }
     bool overflow() const { return _ovf; }
-    size_t done();                    // fecha nada; devolve _len (0 se overflow)
+    size_t done(); // fecha nada; entrega o último bloco e devolve o total (0 se overflow)
 
   private:
     void putc_(char c);
+    bool flush_();
     void puts_(const char *s);
     void sep_();                      // vírgula entre itens conforme estado
     char *_b;
     size_t _cap;
+    Sink _sink;
+    void *_ctx;
     size_t _len = 0;
+    size_t _sent = 0; // já entregue ao sink
     bool _ovf = false;
     bool _needComma = false;
 };
@@ -126,6 +132,7 @@ struct StationView {
     StationOutput outputs[MAX_OUTPUTS];
     uint8_t outputCount = 0;
 };
+void writeStations(JsonWriter &w, const StationView *views, size_t n);
 size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap);
 
 // live[i] = estado ao vivo de zoneAt(i); nullptr omite aberta/restanteS (backup: só configuração).
@@ -150,7 +157,9 @@ class JsonReader
   public:
     JsonReader(const char *json, size_t len) : _j(json), _len(len) {}
     bool getInt(const char *key, int64_t &out) const;
-    bool getStr(const char *key, char *out, size_t cap) const;
+    bool getStr(const char *key, char *out, size_t cap) const; // false se não couber: identificadores, senhas
+    // Texto livre (nomes, mensagens): o que não couber é cortado, sem partir um caractere UTF-8.
+    bool getText(const char *key, char *out, size_t cap) const;
     bool getBool(const char *key, bool &out) const;
 
   private:
@@ -188,8 +197,12 @@ ParseResult parseCommand(const char *json, size_t len, WebCommand &out);
 // ── Fase 9 — configuração/remoção/pulso de estação ───────────────────────────
 // Config de estação (POST /stations/config). Tudo inteiro (JsonReader é int-only):
 // volts em centi-volt, coordenadas em graus×1e7 (mesma escala do blob latE7/lonE7).
+// `name` é opcional (vazio = apagar). Só com node + name, hasConfig fica false e o resto não muda.
 struct StationConfigReq {
     uint32_t node = 0;
+    bool hasName = false;
+    bool hasConfig = false;
+    char name[sizeof(StationEntry::name)] = {0};
     uint16_t hbMinutes = 10;
     uint16_t vbatAvisoCentiV = 1220;
     uint16_t vbatCriticaCentiV = 1180;
@@ -256,6 +269,11 @@ ParseResult parseGroupCommand(const char *json, size_t len, uint8_t &outId, bool
 
 // Validação semântica (precisa da ZoneTable). true=ok; senão preenche err (>=48 bytes).
 bool validateGroupZones(const HydraulicGroup &g, const ZoneTable &zones, char *err, size_t errCap);
+
+// Quem ainda pode abrir esta zona sozinho ("no grupo X", "num programa"...); false = ninguém. Impede a exclusão:
+// a próxima zona criada recebe o id livre e herdaria os comandos da antiga.
+bool zoneInUse(uint8_t zoneId, const HydraulicGroupTable &groups, const LevelControlTable &levels, const ProgramScheduler &sched,
+               const RemoteButtonTable &remotes, char *where, size_t cap);
 
 const char *groupStateLabel(uint8_t state);
 size_t buildGroups(const HydraulicGroupTable &tbl, char *buf, size_t cap);
@@ -398,6 +416,9 @@ ParseResult parseAcionamentoEntradaDelete(const char *json, size_t len, uint32_t
 // Nó local (isSelf=true) primeiro; depois estações do cache com inputCount>0.
 // liveActive[MAX_DIGITAL_IN]: estado ao vivo das InputActuationPolicy do gateway (nó local).
 // selfName: label do nó local (long_name do gateway ou "Gateway").
+void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
+                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                      const StationTelemetryCache &telemetry, const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN]);
 size_t buildAcionamento(char *buf, size_t cap,
                         uint32_t selfNode, const char *selfName,
                         const ZoneTable &zones,

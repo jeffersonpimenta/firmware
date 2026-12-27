@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Quantos bytes de s[0..n) cabem em `max` sem partir um caractere UTF-8.
+size_t utf8Fit(const char *s, size_t n, size_t max);
+
 struct Zone {
     uint8_t id = 0;          // 0 = slot vazio
     char name[16] = {0};
@@ -57,6 +60,8 @@ class StationRegistry {
     static constexpr size_t SERIALIZED_MAX = 6 + MAX * SERIALIZED_ENTRY;
     bool upsert(const StationEntry &e);  // por node; false = cheio
     bool removeByNode(uint32_t node);
+    // (Re)pareamento: a estação volta a "sem config", mas mantém o nome já guardado (o operador pode tê-lo mudado).
+    bool registerPaired(uint32_t node, const char *name, size_t nameLen); // false = tabela cheia
     const StationEntry *byNode(uint32_t node) const;
     StationEntry *mutableByNode(uint32_t node);
     const StationEntry *nodeAt(size_t index) const; // index-ésima entrada ocupada; nullptr se >= count()

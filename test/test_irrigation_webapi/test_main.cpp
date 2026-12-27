@@ -9,6 +9,7 @@
 #include "modules/irrigation/RemoteButtonTable.h"
 #include "modules/irrigation/ScratchBuffer.h"
 #include <string.h>
+#include <string>
 #include <unity.h>
 
 using namespace IrrigationWeb;
@@ -1598,20 +1599,9 @@ static void test_full_tables_fit_scratch_buffer()
         TEST_ASSERT_TRUE(t.upsert(z));
         live[i] = {false, 0xFFFFFFFF};
     }
-    TEST_ASSERT_GREATER_THAN(0, buildZones(t, live, buf, sizeof(buf)));
-
-    StationView v[StationRegistry::MAX];
-    for (auto &s : v) {
-        s.node = s.secsSinceHeard = 0xFFFFFFFF;
-        s.name = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"";
-        s.vbatCentiV = s.vpanelCentiV = s.rebootCount = s.hbMinutes = s.vbatAvisoCentiV = s.vbatCriticaCentiV = 0xFFFF;
-        s.snrQuarterDb = -128;
-        s.rssiDbm = -32768;
-        s.flags = 0xFF;
-        s.lat = s.lon = -18000000;
-        s.outputCount = 6;
-    }
-    TEST_ASSERT_GREATER_THAN(0, buildStations(v, StationRegistry::MAX, buf, sizeof(buf)));
+    const size_t n = buildZones(t, live, buf, sizeof(buf));
+    printf("zones max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
 }
 
 static void test_parseCommand_close_all()
@@ -1620,6 +1610,357 @@ static void test_parseCommand_close_all()
     const char *j = "{\"kind\":\"close_all\"}";
     TEST_ASSERT_TRUE(parseCommand(j, strlen(j), c).ok);
     TEST_ASSERT_EQUAL(CmdKind::CLOSE_ALL, c.kind);
+}
+
+// ── Names with accents ───────────────────────────────────────────────────────
+// 15 letters with accents need more than 15 bytes: the name was refused as empty, or stored with half a character.
+
+static void test_getText_cuts_between_characters()
+{
+    const char *j = "{\"a\":\"Irrigação do Pomar\",\"b\":\"xxxxxxxxxxxxxxç\",\"c\":\"abc\",\"d\":\"sem fim";
+    JsonReader rd(j, strlen(j));
+    char out[16];
+    TEST_ASSERT_TRUE(rd.getText("a", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Irrigação do ", out); // 14 bytes
+    TEST_ASSERT_FALSE(rd.getStr("a", out, sizeof(out)));
+    TEST_ASSERT_TRUE(rd.getText("b", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("xxxxxxxxxxxxxx", out); // the "ç" would take bytes 15 and 16
+    TEST_ASSERT_TRUE(rd.getText("c", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("abc", out);
+    TEST_ASSERT_FALSE(rd.getText("d", out, sizeof(out)));
+    TEST_ASSERT_FALSE(rd.getText("e", out, sizeof(out)));
+}
+
+static void test_long_accented_text_accepted_in_every_form()
+{
+    Zone z;
+    const char *jz = "{\"id\":1,\"name\":\"Válvula do sótão\",\"node\":1,\"tipo\":0,\"index\":0,\"maxMin\":30,\"padraoMin\":15}";
+    TEST_ASSERT_TRUE(parseZoneUpsert(jz, strlen(jz), z).ok);
+    TEST_ASSERT_EQUAL_STRING("Válvula do só", z.name);
+
+    HydraulicGroup g;
+    const char *jg = "{\"id\":0,\"nome\":\"Irrigação áéíóú\",\"zonas\":[1]}";
+    TEST_ASSERT_TRUE(parseGroupUpsert(jg, strlen(jg), g).ok);
+    TEST_ASSERT_EQUAL_STRING("Irrigação á", g.name);
+
+    InterlockRule r;
+    const char *ji = "{\"id\":1,\"mensagem\":\"Pressão baixa na tubulação\"}";
+    TEST_ASSERT_TRUE(parseInterlockUpsert(ji, strlen(ji), r).ok);
+    TEST_ASSERT_EQUAL_STRING("Pressão baixa na tubul", r.mensagem);
+
+    LevelRule l;
+    const char *jl = "{\"id\":0,\"sensorNode\":1,\"targetZoneId\":2,\"mensagem\":\"Caixa d'água não enche já\"}";
+    TEST_ASSERT_TRUE(parseLevelUpsert(jl, strlen(jl), l).ok);
+    TEST_ASSERT_EQUAL_STRING("Caixa d'água não ench", l.mensagem);
+
+    uint32_t node;
+    uint8_t idx;
+    char name[16];
+    const char *js = "{\"node\":1,\"sensor\":0,\"nome\":\"Pressão da linhá\"}";
+    TEST_ASSERT_TRUE(parseSensorName(js, strlen(js), node, idx, name, sizeof(name)).ok);
+    TEST_ASSERT_EQUAL_STRING("Pressão da lin", name);
+}
+
+// Older versions stored names cut in the middle of a character; the reply must still be valid UTF-8.
+static void test_jsonWriter_drops_broken_utf8()
+{
+    char buf[128];
+    JsonWriter w(buf, sizeof(buf));
+    w.beginArray();
+    w.str("ação");
+    w.str("a\xC3");     // cut
+    w.str("a\xE2\x82"); // cut
+    w.str("\xA7"
+          "b"); // stray continuation
+    w.str("\xC0\xAF"
+          "c"); // overlong
+    w.str("\xED\xA0\x80"
+          "d"); // surrogate
+    w.str("€\xF0\x9F\x92\xA7");
+    w.endArray();
+    TEST_ASSERT_GREATER_THAN(0, w.done());
+    TEST_ASSERT_EQUAL_STRING("[\"ação\",\"a\",\"a\",\"b\",\"c\",\"d\",\"€\xF0\x9F\x92\xA7\"]", buf);
+}
+
+// ── Station name ─────────────────────────────────────────────────────────────
+
+static void test_parseStationConfig_name_is_optional()
+{
+    StationConfigReq r;
+    const char *full = "{\"node\":1,\"name\":\"Pomar\",\"hbMinutes\":10,\"vbatAvisoCentiV\":1220,\"vbatCriticaCentiV\":1180}";
+    TEST_ASSERT_TRUE(parseStationConfig(full, strlen(full), r).ok);
+    TEST_ASSERT_TRUE(r.hasName && r.hasConfig);
+    TEST_ASSERT_EQUAL_STRING("Pomar", r.name);
+
+    const char *old = "{\"node\":1,\"hbMinutes\":10,\"vbatAvisoCentiV\":1220,\"vbatCriticaCentiV\":1180}";
+    TEST_ASSERT_TRUE(parseStationConfig(old, strlen(old), r).ok);
+    TEST_ASSERT_FALSE(r.hasName); // absent keeps the current name
+
+    const char *clear = "{\"node\":1,\"name\":\"\"}";
+    TEST_ASSERT_TRUE(parseStationConfig(clear, strlen(clear), r).ok);
+    TEST_ASSERT_TRUE(r.hasName);
+    TEST_ASSERT_FALSE(r.hasConfig);
+    TEST_ASSERT_EQUAL_STRING("", r.name);
+
+    const char *partial = "{\"node\":1,\"name\":\"x\",\"hbMinutes\":10}";
+    TEST_ASSERT_FALSE(parseStationConfig(partial, strlen(partial), r).ok);
+    TEST_ASSERT_FALSE(parseStationConfig("{\"node\":1}", 10, r).ok);
+}
+
+// ── Zone still referenced ────────────────────────────────────────────────────
+// The panel gives the lowest free id to the next zone, which would inherit whatever still points to the old one.
+
+static void test_zoneInUse_reports_who_can_open_it()
+{
+    HydraulicGroupTable groups;
+    LevelControlTable levels;
+    ProgramScheduler sched;
+    RemoteButtonTable remotes;
+    char where[32];
+    auto used = [&](uint8_t id) { return zoneInUse(id, groups, levels, sched, remotes, where, sizeof(where)); };
+    TEST_ASSERT_FALSE(used(1));
+
+    HydraulicGroup g;
+    g.id = 1;
+    strcpy(g.name, "Horta");
+    g.bombaZoneId = 9;
+    g.zoneIds[0] = 1;
+    g.zoneCount = 1;
+    TEST_ASSERT_TRUE(groups.upsert(g));
+    TEST_ASSERT_TRUE(used(1));
+    TEST_ASSERT_EQUAL_STRING("no grupo Horta", where);
+    TEST_ASSERT_TRUE(used(9)); // pump
+
+    LevelRule l;
+    l.id = 1;
+    l.sensorNode = 5;
+    l.targetZoneId = 2;
+    TEST_ASSERT_TRUE(levels.upsert(l));
+    TEST_ASSERT_TRUE(used(2));
+    TEST_ASSERT_EQUAL_STRING("no controle de nível", where);
+
+    Program p;
+    p.id = 4;
+    p.stepCount = 1;
+    p.steps[0] = {3, 10};
+    p.steps[1] = {5, 10}; // beyond stepCount
+    TEST_ASSERT_TRUE(sched.upsert(p));
+    TEST_ASSERT_TRUE(used(3));
+    TEST_ASSERT_EQUAL_STRING("no programa 4", where);
+    TEST_ASSERT_FALSE(used(5));
+
+    RemoteAssoc a;
+    a.id = 1;
+    a.targetZoneId = 6;
+    a.triggers[0].node = 7;
+    TEST_ASSERT_TRUE(remotes.upsert(a));
+    TEST_ASSERT_TRUE(used(6));
+    TEST_ASSERT_EQUAL_STRING("numa entrada de acionamento", where);
+}
+
+// ── Replies larger than the shared buffer ────────────────────────────────────
+
+struct Collected {
+    std::string text;
+    size_t blocks = 0;
+    size_t failAt = 0; // 0 = never
+};
+static bool collect(void *ctx, const char *data, size_t n)
+{
+    auto *c = static_cast<Collected *>(ctx);
+    if (++c->blocks == c->failAt)
+        return false;
+    c->text.append(data, n);
+    return true;
+}
+
+static const char *const WORST_NAME = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""; // 15 quotes: each one becomes two bytes
+
+static void fillWorstStations(StationView (&v)[StationRegistry::MAX])
+{
+    for (auto &s : v) {
+        s.node = s.secsSinceHeard = 0xFFFFFFFF;
+        s.name = WORST_NAME;
+        s.sync = SyncState::INALCANCAVEL;
+        s.vbatCentiV = s.vpanelCentiV = s.rebootCount = s.hbMinutes = s.vbatAvisoCentiV = s.vbatCriticaCentiV = 0xFFFF;
+        s.snrQuarterDb = -128;
+        s.rssiDbm = -32768;
+        s.flags = 0xFF;
+        s.lat = s.lon = -18000000;
+        s.outputCount = StationView::MAX_OUTPUTS;
+    }
+}
+
+static void test_stations_at_maximum_are_sent_in_blocks()
+{
+    StationView v[StationRegistry::MAX];
+    fillWorstStations(v);
+    static char whole[16384];
+    const size_t n = buildStations(v, StationRegistry::MAX, whole, sizeof(whole));
+    printf("stations max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(ScratchBuffer::SIZE, n); // why it answered 500
+    static char scratch[ScratchBuffer::SIZE];
+    TEST_ASSERT_EQUAL_UINT(0, buildStations(v, StationRegistry::MAX, scratch, sizeof(scratch)));
+
+    Collected out;
+    char chunk[512]; // = sendStreamed
+    JsonWriter w(chunk, sizeof(chunk), collect, &out);
+    writeStations(w, v, StationRegistry::MAX);
+    TEST_ASSERT_EQUAL_UINT(n, w.done());
+    TEST_ASSERT_EQUAL_UINT(n, out.text.size());
+    TEST_ASSERT_TRUE(out.text == whole); // same JSON, byte by byte
+}
+
+static void test_blocks_stop_when_the_client_is_gone()
+{
+    StationView v[StationRegistry::MAX];
+    fillWorstStations(v);
+    Collected out;
+    out.failAt = 3;
+    char chunk[512];
+    JsonWriter w(chunk, sizeof(chunk), collect, &out);
+    writeStations(w, v, StationRegistry::MAX);
+    TEST_ASSERT_EQUAL_UINT(0, w.done());
+    TEST_ASSERT_EQUAL_UINT(3, out.blocks);
+}
+
+static void test_acionamento_at_maximum_is_sent_in_blocks()
+{
+    static ZoneTable zones;
+    static RemoteButtonTable remotes;
+    static StationTelemetryCache cache;
+    for (uint8_t i = 0; i < RemoteButtonTable::MAX; i++) {
+        Zone z;
+        z.id = (uint8_t)(200 + i);
+        strcpy(z.name, WORST_NAME);
+        z.node = 1;
+        zones.upsert(z);
+        RemoteAssoc a;
+        a.id = (uint8_t)(1 + i);
+        a.targetZoneId = z.id;
+        for (uint8_t k = 0; k < RemoteAssoc::MAX_TRIGGERS; k++) {
+            a.triggers[k].node = 0xFFFFFF00u + (i % 2) * 4 + k;
+            a.triggers[k].inputIdx = i / 2;
+        }
+        TEST_ASSERT_TRUE(remotes.upsert(a));
+    }
+    for (uint8_t i = 0; i < StationTelemetryCache::MAX; i++) {
+        StationTelemetry t;
+        t.node = 0xFFFFFF00u + i;
+        t.inputCount = 4;
+        cache.update(t);
+    }
+    IrrigationSettings cfg;
+    const bool live[IrrigationSettings::MAX_DIGITAL_IN] = {false};
+    static char whole[16384];
+    const size_t n = buildAcionamento(whole, sizeof(whole), 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    printf("acionamento max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
+    Collected out;
+    char chunk[512];
+    JsonWriter w(chunk, sizeof(chunk), collect, &out);
+    writeAcionamento(w, 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    TEST_ASSERT_EQUAL_UINT(n, w.done());
+    TEST_ASSERT_TRUE(out.text == whole);
+}
+
+// The other lists still use the shared buffer: with full tables and the longest values they must fit.
+static void test_other_lists_at_maximum_fit_scratch_buffer()
+{
+    static char buf[ScratchBuffer::SIZE];
+    size_t n;
+
+    static ProgramScheduler sched;
+    for (uint8_t i = 0; i < ProgramScheduler::MAX_PROGRAMS; i++) {
+        Program p;
+        p.id = (uint8_t)(200 + i);
+        p.enabled = false;
+        p.daysMask = 0xFF;
+        p.startMinute = 0xFFFF;
+        p.stepCount = 8;
+        for (auto &s : p.steps)
+            s = {255, 720};
+        TEST_ASSERT_TRUE(sched.upsert(p));
+    }
+    n = buildPrograms(sched, buf, sizeof(buf));
+    printf("programs max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
+
+    static InterlockTable il;
+    for (uint8_t i = 0; i < InterlockTable::MAX; i++) {
+        InterlockRule r;
+        r.id = (uint8_t)(200 + i);
+        r.tipo = r.sensorIdx = r.condicao = r.acao = r.maxAbertas = 0xFF;
+        r.node = 0xFFFFFFFF;
+        r.valorCenti = INT32_MIN;
+        r.histereseCenti = 0xFFFF;
+        memset(r.zoneIds, 0xFF, sizeof(r.zoneIds));
+        memset(r.mensagem, '"', sizeof(r.mensagem) - 1);
+        TEST_ASSERT_TRUE(il.upsert(r));
+    }
+    n = buildInterlocks(il, buf, sizeof(buf));
+    printf("interlocks max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
+
+    static HydraulicGroupTable groups;
+    for (uint8_t i = 0; i < HydraulicGroupTable::MAX; i++) {
+        HydraulicGroup g;
+        g.id = (uint8_t)(1 + i);
+        strcpy(g.name, WORST_NAME);
+        g.bombaZoneId = 255;
+        g.zoneCount = 8;
+        for (uint8_t k = 0; k < 8; k++)
+            g.zoneIds[k] = (uint8_t)(100 + i * 8 + k);
+        g.minOpen = 8;
+        g.maxOpen = g.transicao = g.maxStartsHour = 0xFF;
+        g.overlapS = g.startAfterOpenS = g.stopBeforeCloseS = g.minRunMin = 0xFFFF;
+        TEST_ASSERT_TRUE(groups.upsert(g));
+    }
+    n = buildGroups(groups, buf, sizeof(buf));
+    printf("groups max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
+
+    static GwStationSensors sens[StationTelemetryCache::MAX];
+    for (auto &s : sens) {
+        s.node = 0xFFFFFFFF;
+        s.stationName = WORST_NAME;
+        s.tamper = false;
+        s.count = IrrigationProto::HB_MAX_SENSORS;
+        for (auto &it : s.itens)
+            it = {255, 255, -32768, WORST_NAME};
+    }
+    n = buildSensorsGateway(sens, StationTelemetryCache::MAX, buf, sizeof(buf));
+    printf("sensors max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
+
+    static WeatherRuleTable rules;
+    for (uint8_t i = 0; i < WeatherRuleTable::MAX; i++) {
+        WeatherRule r;
+        r.id = (uint8_t)(200 + i);
+        r.enabled = 0;
+        r.limiarMmCenti = 0xFFFF;
+        r.limiarPct = 0xFF;
+        memset(r.zonaIds, 0xFF, sizeof(r.zonaIds));
+        memset(r.grupoIds, 0xFF, sizeof(r.grupoIds));
+        memset(r.nome, '"', sizeof(r.nome) - 1);
+        memset(r.mensagem, '"', sizeof(r.mensagem) - 1);
+        TEST_ASSERT_TRUE(rules.upsert(r));
+    }
+    WeatherConfig cfg;
+    cfg.latE7 = cfg.lonE7 = -1800000000;
+    WeatherCache cache;
+    cache.fetchEpoch = 0xFFFFFFFF;
+    cache.chuvaPrevista12hCenti = cache.chuvaAcum24hCenti = cache.ventoRajadaCenti = cache.et0Centi = 0xFFFF;
+    cache.probChuvaPct = cache.umidadeRelPct = cache.umidadeSoloPct = 0xFF;
+    cache.tempAtualCenti = cache.tempMinCenti = cache.tempMaxCenti = -32768;
+    WeatherStatusCtx ctx;
+    ctx.cfg = &cfg;
+    ctx.cache = &cache;
+    ctx.rules = &rules;
+    ctx.location = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""; // long_name: 39
+    n = buildWeatherStatus(ctx, buf, sizeof(buf));
+    printf("weather max = %u bytes\n", (unsigned)n);
+    TEST_ASSERT_GREATER_THAN(0, n);
 }
 
 void setup()
@@ -1745,6 +2086,15 @@ void setup()
     RUN_TEST(test_zones_backup_has_no_live_state);
     RUN_TEST(test_full_tables_fit_scratch_buffer);
     RUN_TEST(test_parseCommand_close_all);
+    RUN_TEST(test_getText_cuts_between_characters);
+    RUN_TEST(test_long_accented_text_accepted_in_every_form);
+    RUN_TEST(test_jsonWriter_drops_broken_utf8);
+    RUN_TEST(test_parseStationConfig_name_is_optional);
+    RUN_TEST(test_zoneInUse_reports_who_can_open_it);
+    RUN_TEST(test_stations_at_maximum_are_sent_in_blocks);
+    RUN_TEST(test_blocks_stop_when_the_client_is_gone);
+    RUN_TEST(test_acionamento_at_maximum_is_sent_in_blocks);
+    RUN_TEST(test_other_lists_at_maximum_fit_scratch_buffer);
     exit(UNITY_END());
 }
 

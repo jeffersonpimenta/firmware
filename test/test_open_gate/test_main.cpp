@@ -140,6 +140,25 @@ static void test_reopened_zone_leaves_the_close_queue()
     TEST_ASSERT_EQUAL_UINT(0, q.size());
 }
 
+static void test_cancel_frees_slot_and_drops_only_its_queued_open()
+{
+    OpenGate g;
+    g.setCap(1);
+    g.request(1, 60);
+    g.request(2, 60);
+    g.request(3, 70);
+    g.request(4, 80);
+    g.cancel(3); // waiting
+    TEST_ASSERT_TRUE(g.isOpen(1));
+    g.cancel(1); // open
+    TEST_ASSERT_FALSE(g.isOpen(1));
+    TEST_ASSERT_EQUAL_UINT8(2, g.nextAdmittable().zoneId);
+    OpenGate::Pending p = g.nextAdmittable();
+    TEST_ASSERT_EQUAL_UINT8(4, p.zoneId);
+    TEST_ASSERT_EQUAL_UINT16(80, p.durationS);
+    TEST_ASSERT_EQUAL_UINT8(0, g.nextAdmittable().zoneId);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -155,6 +174,7 @@ void setup()
     RUN_TEST(test_valve_waits_for_pump_stop_and_drain);
     RUN_TEST(test_valve_stays_open_when_its_pump_did_not_stop);
     RUN_TEST(test_reopened_zone_leaves_the_close_queue);
+    RUN_TEST(test_cancel_frees_slot_and_drops_only_its_queued_open);
     exit(UNITY_END());
 }
 void loop() {}

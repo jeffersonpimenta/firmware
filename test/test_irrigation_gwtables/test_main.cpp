@@ -276,6 +276,33 @@ static void test_is_local_target()
     TEST_ASSERT_FALSE(isLocalTarget(0, 0x1234abcd));           // slot vazio
 }
 
+static void test_utf8Fit_never_splits_a_character()
+{
+    TEST_ASSERT_EQUAL_UINT(3, utf8Fit("abc", 3, 15));
+    TEST_ASSERT_EQUAL_UINT(2, utf8Fit("abc", 3, 2));
+    TEST_ASSERT_EQUAL_UINT(1, utf8Fit("aç", 3, 2));
+    TEST_ASSERT_EQUAL_UINT(3, utf8Fit("açb", 4, 3));
+    TEST_ASSERT_EQUAL_UINT(1, utf8Fit("a€", 4, 3));
+    TEST_ASSERT_EQUAL_UINT(0, utf8Fit("€", 3, 2));
+}
+
+// Pairing again rewrote the whole entry, so a name typed in the panel was lost.
+static void test_registerPaired_keeps_the_name_already_stored()
+{
+    StationRegistry r;
+    TEST_ASSERT_TRUE(r.registerPaired(0x11, "Estação da várzea", strlen("Estação da várzea")));
+    TEST_ASSERT_EQUAL_STRING("Estação da v", r.byNode(0x11)->name); // 15 bytes would split the "á"
+    strcpy(r.mutableByNode(0x11)->name, "Pomar");
+    r.mutableByNode(0x11)->desiredEpoch = 7;
+    TEST_ASSERT_TRUE(r.registerPaired(0x11, "Meshtastic", 10));
+    TEST_ASSERT_EQUAL_STRING("Pomar", r.byNode(0x11)->name);
+    TEST_ASSERT_EQUAL_UINT32(0, r.byNode(0x11)->desiredEpoch);
+    TEST_ASSERT_EQUAL_UINT(1, r.count());
+    r.mutableByNode(0x11)->name[0] = '\0';
+    TEST_ASSERT_TRUE(r.registerPaired(0x11, "Meshtastic", 10));
+    TEST_ASSERT_EQUAL_STRING("Meshtastic", r.byNode(0x11)->name);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -293,6 +320,8 @@ void setup()
     RUN_TEST(test_cache_guarda_sensores_e_tamper);
     RUN_TEST(test_entry_at_itera_ocupados);
     RUN_TEST(test_zone_v3_roundtrip_preserves_fields);
+    RUN_TEST(test_utf8Fit_never_splits_a_character);
+    RUN_TEST(test_registerPaired_keeps_the_name_already_stored);
     exit(UNITY_END());
 }
 

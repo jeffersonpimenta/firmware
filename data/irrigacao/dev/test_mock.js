@@ -181,8 +181,37 @@ async function testLiveState() {
     }
     check((await post(url, { ...b, id: 200 })).ok === true, url + ': id válido aceito');
   }
+  // Meteorologia: desligada de fábrica; recusas como no firmware.
+  const wx = () => get('/api/gateway/weather');
+  const wxPost = (p, b) => post('/api/gateway/weather' + p, b);
+  let w = await wx();
+  check(!w.enabled && !w.updatedEpoch && !w.anySuppressed, 'clima: desligado e sem consulta');
+  check((await wxPost('/refresh', {})).status === 400, 'clima: atualizar desligado recusado');
+  check((await wxPost('/config', { enabled: true, lat: 0, lon: 0 })).status === 400, 'clima: ligar sem local recusado');
+  check((await wxPost('/config', { enabled: true, lat: 91, lon: 0 })).status === 400, 'clima: latitude fora da faixa');
+  check((await wxPost('/config', { enabled: true, lat: -22.5, lon: -47 })).ok, 'clima: liga');
+  check((await wxPost('/refresh', {})).status === 400, 'clima: atualizar sem Wi-Fi recusado');
+  await post('/api/node/wifi/connect', { ssid: 'Casa', psk: '12345678' });
+  check((await wxPost('/refresh', {})).ok, 'clima: atualizar');
+
+  // Grupo irrigando: edição, exclusão e importação recusadas.
+  const g1 = (await get('/api/gateway/groups'))[0];
+  const z1 = { id: 1, name: 'Horta', node: 0xa1b2c3d4, tipo: 0, index: 0, maxMin: 45, padraoMin: 20 };
+  await command({ kind: 'open', zoneId: 1, durationS: 600 });
+  for (const [u, b] of [['groups', g1], ['groups/delete', { id: 1 }], ['zones', { ...z1, index: 5 }], ['zones/delete', { id: 1 }], ['import', {}]]) {
+    const r = await post('/api/gateway/' + u, b);
+    check(r.status === 400 && /irrigação/.test(r.errors[0]), u + ': recusado com o grupo irrigando');
+  }
+  check((await post('/api/gateway/zones', { ...z1, name: 'Horta 2' })).ok, 'grupo irrigando: renomear a zona é aceito');
+  await command({ kind: 'close_all' });
+  clockMs += 5000;
+  check((await post('/api/gateway/groups', g1)).ok && (await post('/api/gateway/zones', z1)).ok, 'grupo parado: edição aceita');
+  check(/no grupo/.test((await post('/api/gateway/zones/delete', { id: 1 })).errors[0]), 'zona em uso não é excluída');
+  await post('/api/gateway/stations/config', { node: 0xa1b2c3d4, name: 'Açude' });
+  check((await get('/api/gateway/stations'))[0].name === 'Açude', 'stations/config grava o nome');
+  check((await wxPost('/refresh', {})).ok, 'clima: atualizar de novo');
   const { nowEpoch } = await get('/api/gateway/overview');
-  const { updatedEpoch } = await get('/api/gateway/weather/status');
+  const { updatedEpoch } = await get('/api/gateway/weather');
   check(nowEpoch - updatedEpoch === 3 * 3600, 'clima: updatedEpoch em hora local');
 }
 

@@ -1518,17 +1518,9 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
     saveAllowlist();
 
     // Task 6, decisão §4: registrar a estação no StationRegistry no momento do pareamento.
-    {
-        StationEntry entry;
-        entry.node = mp.from;
-        entry.desiredEpoch = 0; // epoch 0 = defaults; será atualizado na primeira reconciliação
-        uint8_t cpyLen = pa.nameLen < (uint8_t)(sizeof(entry.name) - 1) ? pa.nameLen : (uint8_t)(sizeof(entry.name) - 1);
-        memcpy(entry.name, pa.name, cpyLen);
-        entry.name[cpyLen] = '\0';
-        if (gateway.stations.upsert(entry)) {
-            saveGatewayState(); // persiste após mutação (decisão §5)
-            LOG_INFO("Irrigation: station 0x%08x registered in gateway registry", mp.from);
-        }
+    if (gateway.stations.registerPaired(mp.from, pa.name, pa.nameLen)) {
+        saveGatewayState(); // persiste após mutação (decisão §5)
+        LOG_INFO("Irrigation: station 0x%08x registered in gateway registry", mp.from);
     }
 
     LOG_INFO("Irrigation: granted pairing to 0x%08x (%.*s)", mp.from, (int)pa.nameLen, pa.name);
@@ -2631,8 +2623,29 @@ void IrrigationModule::gwDriveZone(uint8_t zoneId, bool open, uint16_t durS)
         if (routeZoneToGroup(zoneId, false, 0))
             return;
         gateway.openGate.release(zoneId);
-        gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1);
+        if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1)) // sem pacote livre: a fila insiste
+            gateway.closeQueue.push(zoneId, !isLocalTarget(z->node, nodeDB->getNodeNum()));
     }
+}
+
+void IrrigationModule::gwStopProgramZone(uint8_t zoneId)
+{
+    if (zoneId == 0)
+        return;
+    gateway.openGate.cancel(zoneId); // podia ainda estar à espera de vaga: não abrir depois
+    gwDriveZone(zoneId, false, 0);
+}
+
+bool IrrigationModule::gwStopZoneOutput(const Zone &z)
+{
+    uint8_t zone = 0, action = 0;
+    const bool opening = gateway.tracker.pendingFor(z.node, z.index, z.tipo, zone, action) && action == 1;
+    if ((opening || gateway.closeQueue.has(z.id) || gateway.openGate.isOpen(z.id) || gwZoneLive(z).open) &&
+        !gwSendValveCmd(z.node, z.index, z.tipo, 0, 0, z.id, CLOSE_ATTEMPTS))
+        return false;
+    gateway.openGate.cancel(z.id);
+    gateway.closeQueue.cancel(z.id);
+    return true;
 }
 
 // Avalia as regras de controle de nível 1×/tick. Resolve cada boia no cache de
@@ -2900,13 +2913,7 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
     meshtastic_MeshPacket *p = newPacket(node);
     if (!p) {
         // Nem todo chamador trata o 0: avisa aqui, sem repetir enquanto houver alerta igual pendente.
-        bool known = false;
-        for (size_t i = 0; i < gateway.alerts.count() && !known; i++) {
-            const Alert &al = gateway.alerts.at(i);
-            known = !al.acked && al.type == AlertType::CMD_FAIL && al.node == node && al.arg == zoneId;
-        }
-        if (!known)
-            gateway.alerts.push({AlertType::CMD_FAIL, node, zoneId, millis()});
+        gateway.alerts.pushUnique({AlertType::CMD_FAIL, node, zoneId, millis()});
         return 0;
     }
     uint32_t usedSeq = ++txSeq; // mesmo seq p/ CmdGpo/CmdValvula e o tracker.track abaixo
@@ -3033,10 +3040,20 @@ bool IrrigationModule::gwSyncNtpNow()
 // --- Supressão meteorológica (Task 10) ---
 bool IrrigationModule::gwWeatherSetConfig(uint8_t enabled, int32_t latE7, int32_t lonE7)
 {
+    const WeatherConfig old = gateway.weatherConfig;
     gateway.weatherConfig.enabled = enabled ? 1 : 0;
     gateway.weatherConfig.latE7 = latE7;
     gateway.weatherConfig.lonE7 = lonE7;
-    return saveWeatherConfig();
+    if (!saveWeatherConfig()) {
+        gateway.weatherConfig = old; // o painel vai dizer que falhou: não deixar a mudança valendo até o reboot
+        return false;
+    }
+    const bool moved = old.latE7 != latE7 || old.lonE7 != lonE7;
+    if (moved)
+        gateway.weatherCache = WeatherCache{}; // previsão de outro lugar não suprime nada
+    if (moved || (enabled && !old.enabled))
+        weatherClient.requestPoll(moved);
+    return true;
 }
 
 uint8_t IrrigationModule::gwWeatherUpsertRule(const WeatherRule &rIn)
@@ -3061,15 +3078,17 @@ bool IrrigationModule::gwWeatherDeleteRule(uint8_t id)
     return saveWeatherRules();
 }
 
-bool IrrigationModule::gwWeatherRefresh()
+const char *IrrigationModule::gwWeatherRefresh()
 {
-#if defined(ARCH_ESP32)
-    if (!WiFi.isConnected())
-        return false;
-    return weatherClient.startPoll(gateway.weatherConfig);
-#else
-    return false;
-#endif
+    if (!gateway.weatherConfig.enabled)
+        return "meteorologia desativada: ative-a e informe a localização";
+    if (!gwStaConnected())
+        return "gateway sem Wi-Fi";
+    if (!gwHasRtc())
+        return "relógio do gateway não acertado";
+    if (!weatherClient.startPoll(gateway.weatherConfig))
+        return "sem memória para a consulta agora: tente mais tarde";
+    return nullptr;
 }
 
 // --- Serviço do painel web (gateway). Ponte entre a cola HTTP (Task 10) e o estado do gateway. ---
@@ -3077,6 +3096,9 @@ bool IrrigationModule::gwIsGateway() const
 {
     return settings.role == (uint8_t)IrrigationRole::GATEWAY;
 }
+
+static const char *const ERR_GROUP_BUSY = "grupo em irrigação: feche as zonas e aguarde a bomba parar";
+static const char *const ERR_CLOSE_NOT_SENT = "não foi possível fechar a saída da zona: tente de novo";
 
 // --- Fase 6b Task 18: gwApply* para intertravamentos/sensores (remove const_cast dos endpoints) ---
 bool IrrigationModule::gwApplyInterlockUpsert(const InterlockRule &r)
@@ -3097,6 +3119,11 @@ bool IrrigationModule::gwApplyInterlockDelete(uint8_t id)
 }
 bool IrrigationModule::gwApplyGroupUpsert(HydraulicGroup &g, char *err, size_t errCap)
 {
+    // Com a bomba ligada, trocar bomba ou membros deixaria o motor sem quem desligar.
+    if (gwGroupBusy(g.id)) {
+        snprintf(err, errCap, "%s", ERR_GROUP_BUSY);
+        return false;
+    }
     if (!IrrigationWeb::validateGroupZones(g, gateway.zones, err, errCap))
         return false; // err preenchido
     if (g.id == 0) {
@@ -3111,18 +3138,38 @@ bool IrrigationModule::gwApplyGroupUpsert(HydraulicGroup &g, char *err, size_t e
         }
         g.id = freeId;
     }
+    uint8_t joined = 0; // bit k = zoneIds[k] não era membro deste grupo
+    for (uint8_t k = 0; k < g.zoneCount && k < 8; k++) {
+        const HydraulicGroup *prev = gateway.groups.byZone(g.zoneIds[k]);
+        if (!prev || prev->id != g.id)
+            joined |= (uint8_t)(1u << k);
+    }
     if (!gateway.groups.upsert(g)) {
         snprintf(err, errCap, "grupo invalido (zona em outro grupo?)");
         return false;
+    }
+    gateway.groupEngine.keepMembers(g);
+    // Zona que entrou já aberta: o motor não a sabe aberta e nunca a fecharia.
+    for (uint8_t k = 0; k < g.zoneCount && k < 8; k++) {
+        const Zone *z = (joined >> k) & 1u ? gateway.zones.byId(g.zoneIds[k]) : nullptr;
+        if (z && !gwStopZoneOutput(*z))
+            gateway.closeQueue.push(z->id, true);
     }
     saveGroups();
     return true;
 }
 
-bool IrrigationModule::gwApplyGroupDelete(uint8_t id)
+bool IrrigationModule::gwApplyGroupDelete(uint8_t id, char *err, size_t errCap)
 {
-    if (!gateway.groups.removeById(id))
+    if (gwGroupBusy(id)) {
+        snprintf(err, errCap, "%s", ERR_GROUP_BUSY);
         return false;
+    }
+    if (!gateway.groups.removeById(id)) {
+        snprintf(err, errCap, "grupo inexistente");
+        return false;
+    }
+    gateway.groupEngine.forget(id);
     saveGroups();
     return true;
 }
@@ -3150,6 +3197,8 @@ bool IrrigationModule::gwRunGroupCommand(uint8_t id, bool open, uint16_t duratio
     bool anyOpened = false;
     for (uint8_t i = 0; i < g->zoneCount && i < 8; i++) {
         uint8_t zid = g->zoneIds[i];
+        if (!gateway.zones.byId(zid))
+            continue;
         if (open) {
             if (gateway.interlockEngine.zoneVerdict(zid).bloqueada)
                 continue; // pula zona bloqueada
@@ -3226,28 +3275,67 @@ uint32_t IrrigationModule::gwSelfNode() const
     return nodeDB->getNodeNum();
 }
 
-bool IrrigationModule::gwApplyZoneUpsert(const Zone &z)
+bool IrrigationModule::gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap)
 {
-    if (!gateway.zones.upsert(z))
+    const Zone *old = gateway.zones.byId(z.id);
+    const bool moved = !old || old->node != z.node || old->tipo != z.tipo || old->index != z.index;
+    if (old && moved) { // nome e limites podem mudar a qualquer hora; a saída, só fechada
+        if (gateway.groupEngine.zoneBusy(gateway.groups, z.id)) {
+            snprintf(err, errCap, "%s", ERR_GROUP_BUSY);
+            return false;
+        }
+        if (!gwStopZoneOutput(*old)) {
+            snprintf(err, errCap, "%s", ERR_CLOSE_NOT_SENT);
+            return false;
+        }
+    }
+    if (!gateway.zones.upsert(z)) {
+        snprintf(err, errCap, "tabela cheia");
         return false;
-    gateway.zoneTimers.clear(z.id); // a saída pode ter mudado
+    }
+    if (moved) {
+        gateway.zoneTimers.clear(z.id);
+        interlockClosedMask[z.id >> 3] &= (uint8_t) ~(1u << (z.id & 7)); // regra ativa: fecha também a saída nova
+    }
     saveGatewayState();
+    if (moved)
+        gwRebuildLocalInterlocks(); // a réplica na estação é por saída, não por zona
     return true;
 }
-bool IrrigationModule::gwApplyZoneDelete(uint8_t id)
+bool IrrigationModule::gwApplyZoneDelete(uint8_t id, char *err, size_t errCap)
 {
-    bool ok = gateway.zones.removeById(id);
-    if (ok) {
-        gateway.zoneTimers.clear(id);
-        gateway.closeQueue.cancel(id);
-        saveGatewayState();
+    const Zone *z = gateway.zones.byId(id);
+    if (!z) {
+        snprintf(err, errCap, "zona inexistente");
+        return false;
     }
-    return ok;
+    if (gateway.groupEngine.zoneBusy(gateway.groups, id)) {
+        snprintf(err, errCap, "%s", ERR_GROUP_BUSY);
+        return false;
+    }
+    char where[32];
+    if (IrrigationWeb::zoneInUse(id, gateway.groups, gateway.levels, gateway.scheduler, gateway.remoteButtons, where,
+                                 sizeof(where))) {
+        snprintf(err, errCap, "zona em uso %s: retire-a de lá antes de excluir", where);
+        return false;
+    }
+    if (!gwStopZoneOutput(*z)) {
+        snprintf(err, errCap, "%s", ERR_CLOSE_NOT_SENT);
+        return false;
+    }
+    gateway.zones.removeById(id);
+    gateway.zoneTimers.clear(id);
+    interlockClosedMask[id >> 3] &= (uint8_t) ~(1u << (id & 7));
+    saveGatewayState();
+    gwRebuildLocalInterlocks();
+    return true;
 }
 bool IrrigationModule::gwApplyProgramUpsert(const Program &p)
 {
-    if (!gateway.scheduler.upsert(p))
+    const uint8_t zoneId = gateway.scheduler.openZoneOf(p.id);
+    if (!gateway.scheduler.upsert(p)) // em execução: upsert aborta, mas quem fecha a zona é a cola
         return false;
+    gwStopProgramZone(zoneId);
     saveGatewayState();
     return true;
 }
@@ -3257,11 +3345,11 @@ bool IrrigationModule::gwApplyProgramToggle(uint8_t id, bool enabled)
     for (size_t i = 0; i < gateway.scheduler.count(); i++) {
         const Program *cur = gateway.scheduler.programAt(i);
         if (cur && cur->id == id) {
+            if (cur->enabled == enabled)
+                return true; // nada muda: não interromper um programa em execução
             Program np = *cur;
             np.enabled = enabled;
-            gateway.scheduler.upsert(np);
-            saveGatewayState();
-            return true;
+            return gwApplyProgramUpsert(np);
         }
     }
     return false;
@@ -3271,15 +3359,12 @@ bool IrrigationModule::gwApplyProgramDelete(uint8_t id)
     // Só mexe na saída se o programa EXCLUÍDO for o que está em execução. removeById()
     // já aborta o scheduler internamente, mas não emite o CLOSE de rádio — a cola fecha
     // a zona corrente aqui. Excluir um programa ocioso não deve perturbar outro em curso.
-    if (gateway.scheduler.runningProgramId() == id && gateway.scheduler.currentZone() != 0) {
-        const Zone *z = gateway.zones.byId(gateway.scheduler.currentZone());
-        if (z)
-            gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1);
-    }
-    bool ok = gateway.scheduler.removeById(id);
-    if (ok)
-        saveGatewayState();
-    return ok;
+    const uint8_t zoneId = gateway.scheduler.openZoneOf(id);
+    if (!gateway.scheduler.removeById(id))
+        return false;
+    gwStopProgramZone(zoneId);
+    saveGatewayState();
+    return true;
 }
 bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
 {
@@ -3335,8 +3420,7 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
 
 bool IrrigationModule::gwGroupBusy(uint8_t groupId) const
 {
-    const HydraulicGroupEngine::State st = gateway.groupEngine.stateOf(groupId);
-    return st != HydraulicGroupEngine::State::IDLE && st != HydraulicGroupEngine::State::DEFERRED;
+    return gateway.groupEngine.busy(groupId);
 }
 
 const HydraulicGroup *IrrigationModule::gwGroupOfPump(uint8_t zoneId) const
@@ -3434,14 +3518,25 @@ void IrrigationModule::gwCloseQueueTick()
 
 // --- Fase 9: painel de estação (config / remoção / pulso) ---
 
-bool IrrigationModule::gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r)
+bool IrrigationModule::gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r, char *err, size_t errCap)
 {
     StationEntry *e = gateway.stations.mutableByNode(r.node);
-    if (!e || e->desiredEpoch == 0)
-        return false; // sem blob adotado ainda (§5.4): nada a editar/empurrar
-    IrrigationSettings cfg;
-    if (!migrateIrrigationSettings(e->blob, sizeof(e->blob), cfg))
+    if (!e) {
+        snprintf(err, errCap, "estação inexistente");
         return false;
+    }
+    if (r.hasName && strcmp(e->name, r.name) != 0) { // o nome é só do gateway: não depende da config da estação
+        memcpy(e->name, r.name, sizeof(e->name));
+        saveGatewayState();
+    }
+    if (!r.hasConfig)
+        return true;
+    IrrigationSettings cfg;
+    // Sem blob adotado ainda (§5.4) não há o que editar nem empurrar.
+    if (e->desiredEpoch == 0 || !migrateIrrigationSettings(e->blob, sizeof(e->blob), cfg)) {
+        snprintf(err, errCap, "%sa estação ainda não enviou a configuração dela", r.hasName ? "só o nome foi salvo: " : "");
+        return false;
+    }
     cfg.hbMinutes = r.hbMinutes;
     cfg.vbatAvisoCentiV = r.vbatAvisoCentiV;
     cfg.vbatCriticaCentiV = r.vbatCriticaCentiV;
@@ -3717,15 +3812,29 @@ size_t IrrigationModule::gwBuildAlerts(char *buf, size_t cap)
 
 bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, size_t respCap)
 {
+    // Trocar zonas e grupos sob irrigação deixaria saídas abertas sem quem as feche.
+    const char *busy = gateway.groupEngine.anyBusy() ? ERR_GROUP_BUSY
+                       : gateway.scheduler.running() ? "programa em execução: feche tudo antes de importar"
+                                                     : nullptr;
+    for (size_t i = 0; !busy && i < gateway.zones.count(); i++)
+        if (gwZoneLive(*gateway.zones.zoneAt(i)).open)
+            busy = "há zona aberta: feche tudo antes de importar";
+    if (busy) {
+        snprintf(resp, respCap, "{\"ok\":false,\"errors\":[\"%s\"]}", busy);
+        return false;
+    }
     IrrigationWeb::ImportCounts c;
     char err[48];
     if (!IrrigationWeb::importConfigTablesFromBackup(json, len, gateway.zones, gateway.scheduler,
                                                      gateway.interlocks, gateway.groups,
                                                      c, err, sizeof(err))) {
-        snprintf(resp, respCap, "{\"ok\":false,\"err\":\"%s\"}", err);
+        snprintf(resp, respCap, "{\"ok\":false,\"errors\":[\"%s\"]}", err);
         return false;
     }
     gateway.zoneTimers.clearAll(); // os ids podem apontar agora para outras saídas
+    memset(interlockClosedMask, 0, sizeof(interlockClosedMask));
+    for (size_t i = 0; i < gateway.groups.count(); i++)
+        gateway.groupEngine.keepMembers(*gateway.groups.groupAt(i));
     // Importa a tabela de botões remotos (§5.5 Modo Remoto).
     size_t remoteCount = IrrigationWeb::importRemoteButtonsFromBackup(json, len, gateway.remoteButtons);
     // Persiste as tabelas recém-importadas.
@@ -3733,6 +3842,7 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     saveInterlocks();    // tabela de intertravamentos (arquivo separado)
     saveGroups();        // tabela de grupos hidráulicos (arquivo separado)
     saveRemoteButtons(); // associações botoeira→zona (§5.5 Modo Remoto)
+    gwRebuildLocalInterlocks();
     // §8.9: audita importação de configuração — CONFIG_EPOCH é a ação existente mais próxima
     // de "substituição em bloco das tabelas de config via painel".
     auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, AuditResult::OK);
@@ -4141,13 +4251,9 @@ void IrrigationModule::gwTick()
         }
         HydraulicGroupEngine::GroupAlert ga;
         while (gateway.groupEngine.takeAlert(ga)) {
-            Alert al;
-            al.type = AlertType::CMD_FAIL;
-            al.node = 0;
-            al.arg = ga.code;
-            al.atMs = millis();
-            gateway.alerts.push(al);
-            auditEvent(AuditOrigin::GRUPO_HIDRAULICO, AuditAction::CMD_REJEITADO, ga.zoneId, AuditResult::NACK, 0);
+            uint32_t arg = 0;
+            if (HydraulicGroupEngine::alertArg(ga, arg) && gateway.alerts.pushUnique({AlertType::GRUPO, 0, arg, millis()}))
+                auditEvent(AuditOrigin::GRUPO_HIDRAULICO, AuditAction::CMD_REJEITADO, ga.zoneId, AuditResult::NACK, 0);
         }
     }
 
@@ -4195,7 +4301,7 @@ void IrrigationModule::gwTick()
             a.node = r.node;
             a.arg = r.zoneId;
             a.atMs = millis();
-            gateway.alerts.push(a);
+            gateway.alerts.pushUnique(a); // o motor de grupos insiste: a mesma falha volta a cada ~24 s
             // Fase 7a: notifica o motor de grupos p/ tratar falha de comando da zona.
             gateway.groupEngine.onCmdFailed(r.node, r.zoneId, r.action);
             resolveZoneFeedback(r.zoneId, false);
@@ -4381,7 +4487,7 @@ void IrrigationModule::confirmLocalCommand(const LocalAck &a)
 {
     const bool ok = (a.reason == REASON_NONE);
     if (!ok)
-        gateway.alerts.push({AlertType::CMD_FAIL, a.node, a.reason, millis()});
+        gateway.alerts.pushUnique({AlertType::CMD_FAIL, a.node, a.reason, millis()});
     confirmCommand(a.node, a.seq, a.reason, ok); // sem pendência no tracker: só o motor de grupos reage
     resolveZoneFeedback(a.zoneId, ok);
 }
@@ -4407,7 +4513,7 @@ void IrrigationModule::confirmCommand(uint32_t node, uint32_t seq, uint8_t reaso
             a.node = node;
             a.arg = reason; // reason como arg conforme decisão §6
             a.atMs = millis();
-            gateway.alerts.push(a);
+            gateway.alerts.pushUnique(a);
         }
         // Fase 7a: NACK é FALHA — o motor de grupos NÃO deve avançar como se tivesse ligado.
         gateway.groupEngine.onNack(node, seq);

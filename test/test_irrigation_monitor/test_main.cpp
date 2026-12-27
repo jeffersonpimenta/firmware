@@ -152,6 +152,19 @@ static void test_unregisteredNeverEvictsRegistered()
     TEST_ASSERT_EQUAL_UINT32(1000, m.lastHeardMs(1));
 }
 
+static void test_pushUnique_skips_identical_pending_alert()
+{
+    AlertCenter c;
+    TEST_ASSERT_TRUE(c.pushUnique({AlertType::GRUPO, 0, 0x010205, 100}));
+    TEST_ASSERT_FALSE(c.pushUnique({AlertType::GRUPO, 0, 0x010205, 200}));
+    TEST_ASSERT_TRUE(c.pushUnique({AlertType::GRUPO, 0, 0x010305, 200})); // another zone
+    TEST_ASSERT_TRUE(c.pushUnique({AlertType::CMD_FAIL, 0, 0x010205, 200}));
+    TEST_ASSERT_EQUAL_UINT(3, c.count());
+    c.ackAll();
+    TEST_ASSERT_TRUE(c.pushUnique({AlertType::GRUPO, 0, 0x010205, 300})); // acknowledged, happened again
+    TEST_ASSERT_EQUAL_UINT8(11, (uint8_t)AlertType::GRUPO);               // number known by the panel
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -166,6 +179,7 @@ void setup()
     RUN_TEST(test_removeFreesSlot);
     RUN_TEST(test_fullEvictsLeastRecentlyHeardAcrossWrap);
     RUN_TEST(test_unregisteredNeverEvictsRegistered);
+    RUN_TEST(test_pushUnique_skips_identical_pending_alert);
     exit(UNITY_END());
 }
 

@@ -29,6 +29,20 @@ OpenGate::Decision OpenGate::request(uint8_t zoneId, uint16_t durationS) {
 void OpenGate::release(uint8_t zoneId) {
     for (uint8_t &z : open) if (z == zoneId) { z = 0; return; }
 }
+void OpenGate::cancel(uint8_t zoneId)
+{
+    release(zoneId);
+    for (size_t n = qSize; n > 0; n--) { // uma volta completa na fila mantém a ordem dos demais
+        const Pending p = queue[qHead];
+        qHead = (qHead + 1) % MAX_QUEUE;
+        qSize--;
+        if (p.zoneId == zoneId)
+            continue;
+        queue[qTail] = p;
+        qTail = (qTail + 1) % MAX_QUEUE;
+        qSize++;
+    }
+}
 OpenGate::Pending OpenGate::nextAdmittable() {
     if (qSize == 0 || !hasCapacity()) return {};
     Pending p = queue[qHead]; qHead = (qHead + 1) % MAX_QUEUE; qSize--;

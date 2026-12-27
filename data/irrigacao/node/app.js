@@ -1,11 +1,11 @@
 const ROLE_ESTACAO = 0, ROLE_GATEWAY = 1, ROLE_REPETIDOR = 2, ROLE_SERVICO = 3;
 const ROLES = ["Estação", "Gateway", "Repetidor", "Serviço"];
 // Índices = enums persistidos do firmware (AuditOrigin / AuditAction / AuditResult / NackReason): só acrescentar no fim.
-const ORIGENS = ["Sistema", "Cronograma", "Painel", "Este portal", "Botão", "Entrada física", "Intertravamento",
-  "Tempo esgotado", "Serviço", "Grupo hidráulico", "Nível", "Clima", "Botoeira remota"];
-const ACOES = ["Abrir", "Fechar", "Teste de pulso", "Ligar saída", "Desligar saída", "Pareamento", "Reset de fábrica",
-  "Configuração alterada", "Entrou em modo seguro", "Saiu do modo seguro", "Violação", "Reinício", "Hibernou",
-  "Saiu da hibernação", "Comando rejeitado", "Acionamento", "Suprimido pelo clima", "Modo atualização"];
+const ORIGENS = ["Sistema", "Programa", "Painel", "Este portal", "Botão físico", "Entrada física", "Intertravamento",
+  "Limite de segurança", "Serviço", "Grupo hidráulico", "Nível", "Meteorologia", "Botoeira remota"];
+const ACOES = ["Abrir", "Fechar", "Teste de pulso", "Ligar saída", "Desligar saída", "Parear", "Reset de fábrica",
+  "Configuração alterada", "Entrou em modo seguro", "Saiu do modo seguro", "Violação", "Reinício", "Entrou em hibernação",
+  "Saiu da hibernação", "Comando rejeitado", "Acionamento", "Suspenso pela meteorologia", "Modo atualização"];
 const RESULTADOS = ["", "recusado", "sem resposta"];
 const MOTIVOS = ["", "bateria baixa", "excesso de comandos", "saída inexistente", "não autorizado", "versão incompatível",
   "pedido inválido", "modo seguro", "dados corrompidos", "configuração grande demais", "fragmento inválido",
@@ -277,7 +277,7 @@ function renderNode(s) {
       <span>Gateway ${s.boundGateway ? `<span class="fp-mono">${nodeHex(s.boundGateway)}</span>` : ""}</span>
       <span class="syn ${dot}"><span class="dot ${dot}"></span>${s.boundGateway ? "Vinculado" : "Não pareado"}</span>
     </div>
-    ${rep ? "" : `<div class="mt8"><div class="fp-lbl">Válvulas</div><div class="fp-pills">${valves || muted("nenhuma válvula configurada")}</div></div>`}`);
+    ${rep ? "" : `<div class="mt12"><div class="fp-lbl">Válvulas</div><div class="fp-pills">${valves || muted("nenhuma válvula configurada")}</div></div>`}`);
 }
 
 // ── Saídas auxiliares ───────────────────────────────────────────────────────
@@ -314,9 +314,10 @@ async function loadSensors() {
 }
 
 function auditTarget(r) {
-  if (r.acao === 14) return r.origem === 2 || r.origem === 3 ? MOTIVOS[r.alvo] || "" : "zona " + r.alvo;
+  if (r.acao === 14) return r.origem === 2 || r.origem === 3 ? MOTIVOS[r.alvo] || "" : r.origem === 1 || !r.alvo ? "" : "zona " + r.alvo;
   if (r.acao === 2) return "válvula " + (r.alvo + 1);
   if (r.acao === 3 || r.acao === 4) return "saída " + (r.alvo + 1);
+  if (r.acao === 10 && r.origem === 2) return "janela de manutenção " + (r.alvo ? "aberta" : "fechada");
   if (r.acao === 10) return r.alvo ? "" : "normalizada";
   if (r.acao > 1) return "";
   // Fechar por este portal grava zona ou válvula no mesmo campo: só o índice 0 é inequívoco.
@@ -500,7 +501,7 @@ async function loadLink() {
   const { ok, body } = await api("/api/node/link");
   if (!ok) { if (!el._loaded) loadFailed(el); return; }
   const hist = body.history || [], lo = Math.min(...hist), hi = Math.max(...hist);
-  $("enlSnr").textContent = hist.length ? dec(body.snrQuarterDb / 4, 2) + " dB" : "—";
+  $("enlSnr").textContent = hist.length ? dec(body.snrQuarterDb / 4, 1) + " dB" : "—";
   $("enlRssi").textContent = hist.length ? body.rssiDbm + " dBm" : "—";
   // SNR do LoRa costuma ser negativo: a altura é relativa à faixa medida, não a zero.
   setHtml($("enlSpark"), hist.map((v) => `<i style="height:${hi > lo ? Math.round(12 + (88 * (v - lo)) / (hi - lo)) : 50}%"></i>`).join(""));
@@ -637,7 +638,7 @@ async function importVault(replace) {
   const send = async () => {
     const r = await cmd($(replace ? "importReplaceBtn" : "importBtn"), replace ? "Cofre substituído." : "Clientes importados.", "Cofre não importado",
       "/api/node/service/import" + (replace ? "/replace" : ""), f.text, 60000);
-    if (r.ok) $("importFile").value = "";
+    if (r.ok) { $("importFile").value = ""; showPicked($("importFile")); }
     loadClients();
   };
   if (!replace) return send();

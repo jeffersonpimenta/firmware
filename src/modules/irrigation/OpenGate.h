@@ -16,6 +16,7 @@ class OpenGate {
     void setCap(uint8_t cap) { capOpen = cap; } // 0 = sem limite
     Decision request(uint8_t zoneId, uint16_t durationS); // registra abertura; enfileira se cheia
     void release(uint8_t zoneId);      // zona fechou
+    void cancel(uint8_t zoneId);       // release + desiste da abertura em espera, se houver
     Pending nextAdmittable();          // {0,0} = nada a admitir agora; senão desenfileira 1
     size_t openCount() const;
     void dropQueued(); // desiste das aberturas em espera

@@ -11,7 +11,7 @@ const MOCK_DATA = {
     hasRtc: true,
     stationCount: 4,
     // running, runningZoneId, runningRemain*, openCount e nowEpoch: calculados em overviewView().
-    alertCount: 2,
+    alertCount: 3,
     pairingPending: true,
     pairingNodeId: 0xc0ffee01,
     pairingSecondsLeft: 90,
@@ -110,7 +110,6 @@ const MOCK_DATA = {
       index: 0,
       maxMin: 120,
       padraoMin: 30,
-      fonteInput: -1,
     },
     {
       id: 1,
@@ -120,7 +119,6 @@ const MOCK_DATA = {
       index: 0,
       maxMin: 45,
       padraoMin: 20,
-      fonteInput: -1,
     },
     {
       id: 2,
@@ -130,7 +128,6 @@ const MOCK_DATA = {
       index: 1,
       maxMin: 60,
       padraoMin: 30,
-      fonteInput: -1,
     },
     {
       id: 3,
@@ -140,7 +137,6 @@ const MOCK_DATA = {
       index: 0,
       maxMin: 90,
       padraoMin: 45,
-      fonteInput: -1,
     },
     {
       id: 4,
@@ -150,7 +146,6 @@ const MOCK_DATA = {
       index: 0,
       maxMin: 1,
       padraoMin: 0,
-      fonteInput: -1,
     },
   ],
   programs: [
@@ -210,25 +205,14 @@ const MOCK_DATA = {
       maxAbertas: 0,
     },
   ],
+  // Do mais novo para o mais antigo, como o gateway envia.
   audit: [
-    {
-      ts: localTs(600),
-      origem: 1,
-      acao: 0,
-      alvo: 1,
-      resultado: 0,
-      node: 0xa1b2c3d4,
-      seq: 42,
-    },
-    {
-      ts: localTs(300),
-      origem: 2,
-      acao: 0,
-      alvo: 2,
-      resultado: 0,
-      node: 0xa1b2c3d4,
-      seq: 43,
-    },
+    { ts: localTs(300), origem: 2, acao: 1, alvo: 2, resultado: 0, node: 0xa1b2c3d4, seq: 0 }, // "fechar tudo": zona 2
+    { ts: localTs(420), origem: 1, acao: 3, alvo: 0, resultado: 0, node: 0x0a0a0a0a, seq: 0 }, // saída local do gateway
+    { ts: localTs(600), origem: 9, acao: 0, alvo: 1, resultado: 0, node: 0xa1b2c3d4, seq: 0 }, // grupo: zona 1
+    { ts: localTs(900), origem: 11, acao: 16, alvo: 3, resultado: 0, node: 0xe5f6a7b8, seq: 0 },
+    { ts: localTs(3600), origem: 9, acao: 14, alvo: 0, resultado: 1, node: 0, seq: 0 },
+    { ts: 0, origem: 0, acao: 11, alvo: 0, resultado: 0, node: 0, seq: 0 },
   ],
   groups: [
     {
@@ -292,12 +276,6 @@ const MOCK_DATA = {
       idadeS: 120,
     },
   ],
-  // Modo Espelhamento — espelha entradas físicas do gateway para saídas de zona nos nós.
-  // enabled: flag global. Cada zona com fonteInput >= 0 tem uma associação (porta → zona).
-  // ports[i].active: estado simulado da entrada física (lido pelo firmware via GPIO).
-  mirrorEnabled: false,
-  mirrorPortsActive: [false, false, false, false], // estado ao vivo simulado das 4 portas
-
   // Fonte de Acionamento — entradas físicas de qualquer nó acionam zonas.
   // Chave: "<node>:<i>" → { node, i, mode, invertido, targetZoneId, active, driving }
   acInputs: {
@@ -310,6 +288,8 @@ const MOCK_DATA = {
   alerts: [
     { type: 5, node: 0xe5f6a7b8, arg: 0, atMs: 1000, ageS: 2400 }, // Estação silenciosa
     { type: 1, node: 0xa1b2c3d4, arg: 0, atMs: 2000, ageS: 300 },  // Bateria em aviso
+    // Grupo hidráulico: arg = código | zona << 8 | grupo << 16. Código 4: zona 2 não abriu, bomba desligada.
+    { type: 11, node: 0, arg: 4 | (2 << 8) | (1 << 16), atMs: 3000, ageS: 60 },
   ],
   // Portal do nó (/api/node/*). provisioned é ajustado abaixo por ?wizard=1.
   portalNode: {
@@ -349,13 +329,13 @@ const MOCK_DATA = {
   // Meteorologia (§ supressão por previsão de chuva). Espelha WeatherCache +
   // WeatherRuleTable. Valores de exemplo simples: chuva leve, NÃO dispara
   // supressão (limiar da regra fica acima das métricas → badge "Suprimindo" off).
-  // updatedEpoch é reescrito com "agora" em cada GET/refresh (fmtAgo → "há N s").
+  // Desligada de fábrica, como no firmware. ?wx=1 começa ligada, com internet e previsão recente.
   weather: {
-    enabled: true,
-    lat: -22.90680,
-    lon: -47.06160,
+    enabled: false,
+    lat: 0,
+    lon: 0,
+    fetchedAt: 0, // hora local da última consulta; 0 = nunca
     isMock: false, // dados "reais" fictícios; troque p/ true p/ ver banner "estimativa offline"
-    staUp: true,
     location: 'Fazenda Bela Vista',
     metrics: {
       chuvaPrevista12hCenti: 320, // 3.2 mm (Σ próximas 12h)
@@ -376,7 +356,7 @@ const MOCK_DATA = {
         enabled: 1,
         limiarMmCenti: 1000, // 10 mm — acima da chuva prevista (3.2) → não dispara
         limiarPct: 70,       // 70 % — acima da prob (45) → não dispara
-        mensagem: 'Previsão de chuva significativa nas próximas 12h',
+        mensagem: 'Chuva prevista nas próximas 12 h',
         zonaIds: [1, 2],
         grupoIds: [1],
       },
@@ -525,6 +505,11 @@ let wifiState = {
   connectSsid: null,
 };
 
+if (/[?&]wx=1/.test(location.search)) {
+  Object.assign(STATE.weather, { enabled: true, lat: -22.9068, lon: -47.0616, fetchedAt: localTs() });
+  Object.assign(wifiState, { enabled: true, connectedSsid: 'Casa' });
+}
+
 // Estado do relógio do gateway — endpoints /time, /timezone, /time/sync (página Horário).
 // posix → rótulo (espelha tzLabelFor do backend: nome IANA, 'Personalizado' se desconhecido).
 const TZ_LABELS = {
@@ -569,10 +554,10 @@ const mockNum = (v) => Number(v) || 0;
 function mockWeatherStatus() {
   const w = STATE.weather;
   const m = w.metrics || {};
-  const now = localTs();
+  const fresh = w.fetchedAt > 0 && localTs() - w.fetchedAt < 24 * 3600;
   // regra dispara ⟺ enabled && chuva12h > limiarMm && prob > limiarPct (ambos ">").
   const rules = (Array.isArray(w.rules) ? w.rules : []).map((r) => {
-    const trig = !!r.enabled &&
+    const trig = !!r.enabled && fresh &&
       mockNum(m.chuvaPrevista12hCenti) > mockNum(r.limiarMmCenti) &&
       mockNum(m.probChuva) > mockNum(r.limiarPct);
     return {
@@ -585,7 +570,7 @@ function mockWeatherStatus() {
       zonaIds: Array.isArray(r.zonaIds) ? r.zonaIds : [],
       grupoIds: Array.isArray(r.grupoIds) ? r.grupoIds : [],
       triggered: trig,
-      fresh: true, // mock sempre fresco (cacheFresh=true)
+      fresh,
       chuvaAtualCenti: mockNum(m.chuvaPrevista12hCenti),
       probAtual: mockNum(m.probChuva),
     };
@@ -594,11 +579,11 @@ function mockWeatherStatus() {
     enabled: !!w.enabled,
     lat: w.lat,
     lon: w.lon,
-    updatedEpoch: now,
+    updatedEpoch: w.fetchedAt,
     isMock: !!w.isMock,
-    staUp: !!w.staUp,
+    staUp: !!wifiState.connectedSsid,
     location: w.location || '',
-    metrics: m,
+    metrics: w.fetchedAt ? m : Object.fromEntries(Object.keys(m).map((k) => [k, 0])),
     rules,
     anySuppressed: rules.some((r) => r.triggered),
   };
@@ -838,22 +823,6 @@ window.fetch = async function (url, opts) {
     });
     return mockResponse({ nodes });
   }
-  if (path.startsWith('/mirror')) {
-    // Constrói a resposta a partir de STATE.zones (fonteInput >= 0 → associação ativa).
-    const ports = [0, 1, 2, 3].map((i) => {
-      const zone = STATE.zones.find((z) => z.fonteInput === i);
-      const active = STATE.mirrorPortsActive[i] || false;
-      if (zone) {
-        const invertido = !!zone.fonteInvertido;
-        const habilitado = zone.fonteEnabled !== false; // default true
-        // Se invertido, o driving é o inverso de active; senão direto.
-        const driving = habilitado && (invertido ? !active : active);
-        return { i, active, invertido, zoneId: zone.id, zoneName: zone.name || ('Zona ' + zone.id), habilitado, driving };
-      }
-      return { i, active, invertido: false, zoneId: null, zoneName: null, habilitado: false, driving: false };
-    });
-    return mockResponse({ enabled: STATE.mirrorEnabled, ports });
-  }
 
   // Fallback API real
   return origFetch(url, opts);
@@ -908,6 +877,20 @@ function svcConfigWrite(b) {
   return mockResponse({ ok: true });
 }
 
+// Recusas do firmware enquanto um grupo irriga (HydraulicGroupEngine::busy).
+const groupBusy = (g) => !!g && [g.bombaZoneId, ...(g.zonas || [])].some((id) => zoneLive[id] && zoneLive[id].until > Date.now());
+const busyReply = () => mockResponse({ errors: ['grupo em irrigação: feche as zonas e aguarde a bomba parar'] }, 400);
+const zoneBusy = (id) => STATE.groups.some((g) => (g.bombaZoneId === id || (g.zonas || []).includes(id)) && groupBusy(g));
+// Onde a zona ainda é usada; '' = pode excluir.
+function zoneInUse(id) {
+  const g = STATE.groups.find((x) => x.bombaZoneId === id || (x.zonas || []).includes(id));
+  if (g) return 'no grupo ' + g.nome;
+  if (STATE.levels.some((l) => l.targetZoneId === id)) return 'no controle de nível';
+  const p = STATE.programs.find((x) => x.steps.some((s) => s.zoneId === id));
+  if (p) return 'no programa ' + p.id;
+  return Object.values(STATE.acInputs).some((i) => i.targetZoneId === id) ? 'numa entrada de acionamento' : '';
+}
+
 const intIn = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
 
 function handlePost(path, body) {
@@ -941,6 +924,8 @@ function handlePost(path, body) {
     if (!intIn(body.maxMin, 1, 120)) errors.push('maxMin fora de 1..120');
     if (!intIn(body.padraoMin, 1, body.maxMin)) errors.push('padraoMin fora de 1..maxMin');
     if (errors.length) return mockResponse({ errors }, 400);
+    const old = STATE.zones.find((z) => z.id === body.id); // nome e limites mudam a qualquer hora; a saída, não
+    if (old && ['node', 'tipo', 'index'].some((k) => old[k] !== body[k]) && zoneBusy(body.id)) return busyReply();
     delete body.aberta; // campos ao vivo não são configuração
     delete body.restanteS;
     const idx = STATE.zones.findIndex(z => z.id === body.id);
@@ -949,6 +934,9 @@ function handlePost(path, body) {
     return mockResponse({ ok: true });
   }
   if (path === '/zones/delete') {
+    if (zoneBusy(body.id)) return busyReply();
+    const where = zoneInUse(body.id);
+    if (where) return mockResponse({ errors: ['zona em uso ' + where + ': retire-a de lá antes de excluir'] }, 400);
     STATE.zones = STATE.zones.filter(z => z.id !== body.id);
     delete zoneLive[body.id];
     return mockResponse({ ok: true });
@@ -1050,11 +1038,16 @@ function handlePost(path, body) {
   if (path === '/stations/config') {
     const st = STATE.stations.find((s) => s.node === body.node);
     if (!st) return mockResponse({ errors: ['estação inexistente'] }, 400);
+    if (body.name !== undefined && body.hbMinutes === undefined) { // só o nome
+      st.name = String(body.name);
+      return mockResponse({ ok: true });
+    }
     const aviso = Number(body.vbatAvisoCentiV);
     const critica = Number(body.vbatCriticaCentiV);
     const hb = Number(body.hbMinutes);
     if (!(hb >= 1 && hb <= 1440)) return mockResponse({ errors: ['Heartbeat deve ser 1..1440 min.'] }, 400);
     if (!(aviso > critica)) return mockResponse({ errors: ['Limiar de aviso deve ser maior que o crítico.'] }, 400);
+    if (body.name !== undefined) st.name = String(body.name); // opcional
     st.hbMinutes = hb;
     st.vbatAvisoCentiV = aviso;
     st.vbatCriticaCentiV = critica;
@@ -1100,6 +1093,7 @@ function handlePost(path, body) {
 
   // Grupos
   if (path === '/groups') {
+    if (groupBusy(STATE.groups.find((g) => g.id === body.id))) return busyReply();
     body.id = body.id || (Math.max(...STATE.groups.map(g => g.id), 0) + 1);
     const idx = STATE.groups.findIndex(g => g.id === body.id);
     if (idx >= 0) STATE.groups[idx] = body;
@@ -1107,6 +1101,7 @@ function handlePost(path, body) {
     return mockResponse({ ok: true });
   }
   if (path === '/groups/delete') {
+    if (groupBusy(STATE.groups.find((g) => g.id === body.id))) return busyReply();
     STATE.groups = STATE.groups.filter(g => g.id !== body.id);
     return mockResponse({ ok: true });
   }
@@ -1143,8 +1138,25 @@ function handlePost(path, body) {
 
   // Meteorologia
   if (path === '/weather/refresh') {
-    // Simula poll Open-Meteo bem-sucedido (mock sempre "com WiFi").
-    STATE.weather.isMock = false;
+    const w = STATE.weather;
+    if (!w.enabled) return mockResponse({ errors: ['meteorologia desativada: ative-a e informe a localização'] }, 400);
+    if (!wifiState.connectedSsid) return mockResponse({ errors: ['gateway sem Wi-Fi'] }, 400);
+    w.isMock = false;
+    w.fetchedAt = localTs();
+    return mockResponse({ ok: true });
+  }
+  if (path === '/weather/config') { // mesmas regras de parseWeatherConfig()
+    const { enabled, lat, lon } = body;
+    const errors = [];
+    if (typeof enabled !== 'boolean') errors.push('enabled ausente');
+    if (typeof lat !== 'number' || typeof lon !== 'number') errors.push('lat/lon ausentes');
+    else if (Math.abs(lat) > 90) errors.push('lat fora de -90..90');
+    else if (Math.abs(lon) > 180) errors.push('lon fora de -180..180');
+    else if (enabled && !lat && !lon) errors.push('informe a localização');
+    if (errors.length) return mockResponse({ errors: errors.slice(0, 1) }, 400);
+    if (lat !== STATE.weather.lat || lon !== STATE.weather.lon) STATE.weather.fetchedAt = 0; // previsão de outro lugar
+    Object.assign(STATE.weather, { enabled, lat, lon });
+    if (enabled && wifiState.connectedSsid) STATE.weather.fetchedAt = localTs(); // o gateway consulta em seguida
     return mockResponse({ ok: true });
   }
   if (path === '/weather/rule') {
@@ -1223,46 +1235,9 @@ function handlePost(path, body) {
     delete STATE.acInputs[key];
     return mockResponse({ ok: true });
   }
-  // Modo Espelhamento
-  if (path === '/mirror') {
-    // Toggle do flag global enabled.
-    if (body.enabled !== undefined) STATE.mirrorEnabled = !!body.enabled;
-    return mockResponse({ ok: true });
-  }
-  if (path === '/mirror/mapping') {
-    // Valida: input 0..3, zoneId existente.
-    const input = Number(body.input);
-    const zoneId = Number(body.zoneId);
-    if (input < 0 || input > 3 || !Number.isInteger(input))
-      return mockResponse({ errors: ['Porta inválida (0..3).'] }, 400);
-    const zone = STATE.zones.find((z) => z.id === zoneId);
-    if (!zone) return mockResponse({ errors: ['Zona não encontrada.'] }, 400);
-    // Limpa qualquer associação anterior nesta mesma zona ou porta.
-    STATE.zones.forEach((z) => {
-      if (z.fonteInput === input && z.id !== zoneId) {
-        z.fonteInput = -1;
-        z.fonteInvertido = false;
-        z.fonteEnabled = false;
-      }
-    });
-    zone.fonteInput = input;
-    zone.fonteInvertido = !!body.invertido;
-    zone.fonteEnabled = body.habilitado !== false;
-    return mockResponse({ ok: true });
-  }
-  if (path === '/mirror/mapping/delete') {
-    const input = Number(body.input);
-    const zone = STATE.zones.find((z) => z.fonteInput === input);
-    if (zone) {
-      zone.fonteInput = -1;
-      zone.fonteInvertido = false;
-      zone.fonteEnabled = false;
-    }
-    return mockResponse({ ok: true });
-  }
-
   // Importar backup (restaurar)
   if (path === '/import') {
+    if (STATE.groups.some(groupBusy)) return busyReply();
     // body já é o objeto parseado (o fetch intercept faz JSON.parse(opts.body))
     const clients = Array.isArray(body.clients) ? body.clients : [];
     const client = clients[0] || {};

@@ -172,10 +172,22 @@ bool WeatherClient::startPoll(const WeatherConfig &cfg)
 #endif
 }
 
+void WeatherClient::requestPoll(bool newPlace)
+{
+    schedule.request();
+    if (newPlace && state.load(std::memory_order_acquire) != State::IDLE)
+        discard = true;
+}
+
 bool WeatherClient::tick(const WeatherConfig &cfg, uint32_t nowLocalSecs, bool staUp, WeatherCache &out)
 {
 #if defined(ARCH_ESP32)
     if (state.load(std::memory_order_acquire) == State::DONE) {
+        if (discard) { // a agenda segue pendente: o próximo tick consulta o local novo
+            discard = false;
+            state.store(State::IDLE, std::memory_order_release);
+            return false;
+        }
         const bool ok = (error == nullptr);
         if (ok) {
             out = result;

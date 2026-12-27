@@ -32,6 +32,15 @@ bool checkHeader(const uint8_t *buf, size_t n, uint32_t magic, size_t entrySize,
 }
 } // namespace
 
+size_t utf8Fit(const char *s, size_t n, size_t max)
+{
+    if (n <= max)
+        return n;
+    while (max > 0 && ((uint8_t)s[max] & 0xC0) == 0x80) // s[max] continua o caractere anterior: recua até o início dele
+        max--;
+    return max;
+}
+
 // ---- ZoneTable ----
 // v3 (Task 7): fonteInput/fonteEnabled removidos (absorvidos pela Fonte de Acionamento).
 // Layout por entrada: id(1)+name(16)+node(4)+tipo(1)+index(1)+maxMin(2)+padraoMin(2) = 27.
@@ -162,6 +171,18 @@ bool StationRegistry::upsert(const StationEntry &e)
             return true;
         }
     return false;
+}
+
+bool StationRegistry::registerPaired(uint32_t node, const char *name, size_t nameLen)
+{
+    StationEntry e;
+    e.node = node;
+    const StationEntry *old = byNode(node);
+    if (old && old->name[0])
+        memcpy(e.name, old->name, sizeof(e.name));
+    else
+        memcpy(e.name, name, utf8Fit(name, nameLen, sizeof(e.name) - 1));
+    return upsert(e);
 }
 
 bool StationRegistry::removeByNode(uint32_t node)

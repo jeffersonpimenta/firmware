@@ -552,6 +552,15 @@ static void test_parseValveClose()
     TEST_ASSERT_EQUAL_UINT8(7, id);
 }
 
+static void test_parseProvision_long_farm_name_is_cut_between_characters()
+{
+    ProvisionReq p = {};
+    const char *j = "{\"role\":1,\"farmName\":\"Fazenda São João\"}";
+    TEST_ASSERT_TRUE(parseProvision(j, strlen(j), p).ok);
+    TEST_ASSERT_TRUE(p.hasFarmName);
+    TEST_ASSERT_EQUAL_STRING("Fazenda Sã", p.farmName); // a channel name holds 11 bytes; this is 11
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -600,6 +609,7 @@ void setup()
     RUN_TEST(test_buildNodeState_valve_remaining);
     RUN_TEST(test_buildNodeState_worst_case_fits_handler_buffer);
     RUN_TEST(test_parseValveClose);
+    RUN_TEST(test_parseProvision_long_farm_name_is_cut_between_characters);
     UNITY_END();
 }
 

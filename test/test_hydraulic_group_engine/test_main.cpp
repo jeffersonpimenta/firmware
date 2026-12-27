@@ -571,6 +571,142 @@ static void test_failed_open_after_stop_does_not_reopen()
     TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
 }
 
+// Normal pump starts and stops used to reach the panel as "command failed".
+static void test_alert_arg_skips_pump_on_and_off()
+{
+    using E = HydraulicGroupEngine;
+    uint32_t arg = 0;
+    TEST_ASSERT_FALSE(E::alertArg({3, E::GA_PUMP_ON, 9}, arg));
+    TEST_ASSERT_FALSE(E::alertArg({3, E::GA_PUMP_OFF, 9}, arg));
+    TEST_ASSERT_FALSE(E::alertArg({3, E::GA_NONE, 0}, arg));
+}
+
+// The panel decodes this layout: code | zone << 8 | group << 16, with these exact code values.
+static void test_alert_arg_layout()
+{
+    using E = HydraulicGroupEngine;
+    const uint8_t codes[] = {E::GA_OPEN_FAIL_RENEW, E::GA_OPEN_FAIL_PUMPOFF, E::GA_CLOSE_FAIL,      E::GA_ORDERED_SHUTDOWN,
+                             E::GA_DEFER_RATE,      E::GA_DEFER_MINOPEN,     E::GA_REBOOT_RECONCILE};
+    for (uint8_t i = 0; i < sizeof(codes); i++) {
+        uint32_t arg = 0;
+        TEST_ASSERT_TRUE(E::alertArg({8, codes[i], 255}, arg));
+        TEST_ASSERT_EQUAL_HEX32(0x08FF00u | (3u + i), arg);
+    }
+}
+
+static void startPump(HydraulicGroupEngine &e, const HydraulicGroupTable &t, const ZoneTable &z)
+{
+    e.setDesired(1, 1, true, 600);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1);
+    tick1(e, t, z, 6000);
+    e.noteSent(NODE, 9, 1, 2);
+    e.onAck(NODE, 2);
+    TEST_ASSERT_TRUE(e.pumpOn(1));
+}
+
+// Edits are refused on this answer: it must cover the pump and every member, and only while the cycle runs.
+static void test_busy_covers_pump_and_members_during_cycle()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    TEST_ASSERT_FALSE(e.anyBusy());
+    TEST_ASSERT_FALSE(e.zoneBusy(t, 1));
+    startPump(e, t, z);
+    TEST_ASSERT_TRUE(e.anyBusy());
+    TEST_ASSERT_TRUE(e.busy(1));
+    TEST_ASSERT_TRUE(e.zoneBusy(t, 1));
+    TEST_ASSERT_TRUE(e.zoneBusy(t, 2)); // closed member, still part of the cycle
+    TEST_ASSERT_TRUE(e.zoneBusy(t, 9));
+    TEST_ASSERT_FALSE(e.zoneBusy(t, 5));
+    TEST_ASSERT_FALSE(e.busy(0));
+}
+
+// A deferred group is not busy, but it still holds the wish to open; a new group reusing the id must not inherit it.
+static void test_forget_drops_deferred_wish()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    HydraulicGroup g = grp();
+    g.maxStartsHour = 1;
+    t.upsert(g);
+    HydraulicGroupEngine e;
+    startPump(e, t, z);
+    e.setDesired(1, 1, false, 0);
+    tick1(e, t, z, 7000); // pump off
+    e.noteSent(NODE, 9, 0, 3);
+    e.onAck(NODE, 3);
+    tick1(e, t, z, 20000);
+    e.noteSent(NODE, 1, 0, 4);
+    e.onAck(NODE, 4);
+    e.setDesired(1, 2, true, 600);
+    tickNone(e, t, z, 21000);
+    TEST_ASSERT_EQUAL(State::DEFERRED, e.stateOf(1));
+    TEST_ASSERT_FALSE(e.busy(1));
+
+    t.removeById(1);
+    e.forget(1);
+    t.upsert(g);
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+    tickNone(e, t, z, 22000);
+    tickNone(e, t, z, 21000 + HydraulicGroupEngine::START_WINDOW_MS);
+}
+
+// Zones that left the group kept their runtime slot: their wish still fired, and after 8 of them no zone could enter.
+static void test_keepMembers_drops_zones_that_left()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    HydraulicGroupEngine e;
+    HydraulicGroup g = grp();
+    for (uint8_t id = 20; id < 28; id++)
+        e.setDesired(1, id, true, 60); // former members, all 8 slots taken
+    t.upsert(g);
+    e.keepMembers(g);
+    tickNone(e, t, z, 1000);
+    e.setDesired(1, 2, true, 60);
+    TEST_ASSERT_EQUAL_UINT8(2, tick1(e, t, z, 2000).zoneId);
+}
+
+// A restored backup can name a pump that does not exist. The group must not open valves and then wait for it forever.
+static void test_missing_pump_zone_never_opens_a_valve()
+{
+    ZoneTable z;
+    seedZones(z);
+    z.removeById(9);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.setDesired(1, 1, true, 600);
+    tickNone(e, t, z, 1000);
+    tickNone(e, t, z, 2000);
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+    HydraulicGroupEngine::GroupAlert ga;
+    TEST_ASSERT_TRUE(e.takeAlert(ga));
+    TEST_ASSERT_EQUAL_UINT8(HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF, ga.code);
+    TEST_ASSERT_FALSE(e.takeAlert(ga)); // once, not every tick
+}
+
+static void test_missing_member_zone_does_not_block_the_others()
+{
+    ZoneTable z;
+    seedZones(z);
+    z.removeById(1);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.setDesired(1, 1, true, 600);
+    e.setDesired(1, 2, true, 600);
+    tickNone(e, t, z, 1000);
+    TEST_ASSERT_EQUAL_UINT8(2, tick1(e, t, z, 2000).zoneId);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -593,6 +729,13 @@ void setup()
     RUN_TEST(test_stop_before_pump_start_never_starts_it);
     RUN_TEST(test_stop_closes_every_open_valve);
     RUN_TEST(test_failed_open_after_stop_does_not_reopen);
+    RUN_TEST(test_alert_arg_skips_pump_on_and_off);
+    RUN_TEST(test_alert_arg_layout);
+    RUN_TEST(test_busy_covers_pump_and_members_during_cycle);
+    RUN_TEST(test_forget_drops_deferred_wish);
+    RUN_TEST(test_keepMembers_drops_zones_that_left);
+    RUN_TEST(test_missing_pump_zone_never_opens_a_valve);
+    RUN_TEST(test_missing_member_zone_does_not_block_the_others);
     exit(UNITY_END());
 }
 void loop() {}

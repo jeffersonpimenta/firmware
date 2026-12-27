@@ -11,6 +11,7 @@ class WeatherPollSchedule
 
     bool due(uint32_t nowLocalSecs, uint32_t nowMs, uint8_t hourA, uint8_t hourB);
     void onResult(bool ok, uint32_t nowMs);
+    void request(); // consulta no próximo due(), sem esperar hora marcada nem retentativa
 
   private:
     bool pending = true; // boot: ainda sem previsão

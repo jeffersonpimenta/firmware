@@ -13,6 +13,17 @@ void AlertCenter::push(const Alert &a)
     }
 }
 
+bool AlertCenter::pushUnique(const Alert &a)
+{
+    for (size_t i = 0; i < numAlerts; i++) {
+        const Alert &b = at(i);
+        if (!b.acked && b.type == a.type && b.node == a.node && b.arg == a.arg)
+            return false;
+    }
+    push(a);
+    return true;
+}
+
 size_t AlertCenter::count() const
 {
     return numAlerts;

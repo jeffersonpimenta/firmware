@@ -236,6 +236,31 @@ static void test_dropped_queue_does_not_start_another_program()
     TEST_ASSERT_EQUAL(T::OPEN, s.tick(t0 + 7 * 86400).type); // next week runs as usual
 }
 
+// Editing, disabling or deleting a running program aborts it without a CLOSE action, so the caller must know which
+// zone to close. Between two steps the current zone is already closed.
+static void test_openZoneOf_running_program()
+{
+    ProgramScheduler s;
+    s.upsert(mkProg(1, 480, 2));
+    s.upsert(mkProg(2, 700, 1));
+    TEST_ASSERT_EQUAL_UINT8(0, s.openZoneOf(1));
+    TEST_ASSERT_EQUAL_UINT8(0, s.openZoneOf(0));
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 480 * 60).type);
+    TEST_ASSERT_EQUAL_UINT8(10, s.openZoneOf(1));
+    TEST_ASSERT_EQUAL_UINT8(0, s.openZoneOf(2)); // idle program: nothing to close
+    TEST_ASSERT_EQUAL(T::CLOSE, s.tick(MONDAY + 482 * 60).type);
+    TEST_ASSERT_EQUAL_UINT8(0, s.openZoneOf(1)); // closed, next step not open yet
+    TEST_ASSERT_EQUAL(T::OPEN, s.tick(MONDAY + 482 * 60).type);
+    TEST_ASSERT_EQUAL_UINT8(11, s.openZoneOf(1));
+
+    Program off = mkProg(1, 480, 2);
+    off.enabled = false;
+    TEST_ASSERT_TRUE(s.upsert(off));
+    TEST_ASSERT_FALSE(s.running());
+    TEST_ASSERT_EQUAL_UINT8(0, s.openZoneOf(1));
+    TEST_ASSERT_EQUAL(T::NONE, s.tick(MONDAY + 484 * 60).type); // no CLOSE will come from the scheduler
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -255,6 +280,7 @@ void setup()
     RUN_TEST(test_serializeRoundTrip);
     RUN_TEST(test_remaining_time_of_the_current_step);
     RUN_TEST(test_dropped_queue_does_not_start_another_program);
+    RUN_TEST(test_openZoneOf_running_program);
     exit(UNITY_END());
 }
 

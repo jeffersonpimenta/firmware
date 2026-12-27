@@ -26,6 +26,7 @@ function num(v) {
 const arr = (v) => (Array.isArray(v) ? v.filter(Boolean) : []);
 const byId = (list, id) => arr(list).find((x) => num(x.id) === num(id));
 const p2 = (n) => String(n).padStart(2, '0');
+const dec = (v, casas) => num(v).toFixed(casas).replace('.', ',');
 
 function fmtSince(s) {
   s = Math.max(0, Math.floor(num(s)));
@@ -33,8 +34,9 @@ function fmtSince(s) {
   if (s < 3600) return 'há ' + Math.floor(s / 60) + ' min';
   return 'há ' + Math.floor(s / 3600) + ' h';
 }
-const fmtVolts = (centiV) => (num(centiV) ? (num(centiV) / 100).toFixed(1) + ' V' : '—');
-const nodeHex = (node) => '0x' + (num(node) >>> 0).toString(16);
+const fmtVolts = (centiV) => (num(centiV) ? dec(centiV / 100, 2) + ' V' : '—');
+const nodeHex = (node) => '!' + (num(node) >>> 0).toString(16).padStart(8, '0');
+const fmtCoord = (lat, lon) => dec(lat, 5) + '; ' + dec(lon, 5);
 // Contagem regressiva: "9 s", "4:05", "1 h 20 min".
 function fmtLeft(s) {
   if (s < 60) return s + ' s';
@@ -61,7 +63,7 @@ const dmy = (d) => p2(d.getUTCDate()) + '/' + p2(d.getUTCMonth() + 1) + '/' + d.
 function fmtEpoch(ts) {
   if (!num(ts)) return 'sem relógio';
   const d = new Date(num(ts) * 1000);
-  return dmy(d) + ' ' + hhmm(d);
+  return dmy(d).replace(/\d\d(\d\d)$/, '$1') + ' ' + hhmm(d);
 }
 
 function setClock(ov, time) {
@@ -178,6 +180,7 @@ function nav(name) {
     t.setAttribute('aria-current', act ? 'page' : 'false');
   });
   subbar('Mais', s.sub, () => nav('mais'));
+  $('subbar').classList.toggle('wd', !!s.wide);
   view.className = 'view' + (s.wide ? ' wide' : '');
   put('<div class="empty">Carregando…</div>');
   view.scrollTop = 0;
@@ -380,6 +383,7 @@ function openForm(o) {
   formOpen = true;
   view.className = 'view';
   subbar(o.back, o.title, () => nav(curName));
+  $('subbar').classList.remove('wd');
   const draw = () => {
     put(
       errBox(errors) +
@@ -442,6 +446,8 @@ function stationName(stations, node) {
   const s = stationByNode(stations, node);
   return s && s.name ? esc(s.name) : nodeHex(node);
 }
+// Nó 0 = alerta ou registro do próprio gateway.
+const placeName = (stations, node, self) => (!num(node) || num(node) === num(self) ? 'Gateway' : stationName(stations, node));
 function zoneName(zones, id) {
   const z = byId(zones, id);
   return z && z.name ? esc(z.name) : 'zona ' + num(id);
@@ -452,10 +458,10 @@ function stationSensors(sensors, node) {
 }
 function sensorName(sensors, node, idx) {
   const s = stationSensors(sensors, node).find((y) => num(y.idx) === num(idx));
-  return s && s.nome ? esc(s.nome) : 's' + num(idx);
+  return s && s.nome ? esc(s.nome) : 'Sensor ' + (num(idx) + 1);
 }
 const outName = (z) => TIPO_LABEL[num(z.tipo) ? 1 : 0] + ' ' + (num(z.index) + 1);
-const zoneMeta = (z, stations, self) => (num(z.node) === self ? 'Gateway' : stationName(stations, z.node)) + ' · ' + outName(z);
+const zoneMeta = (z, stations, self) => placeName(stations, z.node, self) + ' · ' + outName(z);
 const stationPills = (stations, key, sel) =>
   arr(stations).map((s) => pill(`data-set="${key}:${num(s.node)}"`, s.name ? esc(s.name) : nodeHex(s.node), num(s.node) === num(sel))).join('') ||
   none('Nenhuma estação. Pareie uma antes.');
@@ -486,6 +492,25 @@ const ALERT_INFO = {
   9: ['Configuração adotada do serviço', 'green'],
   10: ['Boia sem sinal — bomba desligada', 'red'],
 };
+// Alerta 11 (grupo hidráulico): arg = código | zona << 8 | grupo << 16 (HydraulicGroupEngine::AlertCode).
+function groupAlert(arg, zones, groups) {
+  const code = arg & 255;
+  const zid = (arg >> 8) & 255;
+  const gid = (arg >> 16) & 255;
+  const g = byId(groups, gid) || {};
+  const z = zid ? zoneName(zones, zid) : 'uma zona';
+  const pump = zid && num(g.bombaZoneId) === zid; // a própria bomba também recebe comandos e pode falhar
+  const info = {
+    3: [`Não abriu: ${z}. A zona atual continua aberta`, 'amber'],
+    4: [pump ? `A bomba não ligou: ${z}` : `Não abriu: ${z}. Bomba desligada`, 'red'],
+    5: [pump ? `A bomba não desligou: ${z}. Pode continuar ligada` : `Não fechou: ${z}. Pode continuar aberta`, 'red'],
+    6: ['Bomba desligada: as válvulas não fecharam', 'red'],
+    7: ['Rega adiada: limite de partidas da bomba por hora', 'amber'],
+    8: ['Rega adiada: menos zonas abertas que o mínimo', 'amber'],
+    9: ['Bomba desligada: poucas válvulas abertas. Uma estação pode ter reiniciado', 'red'],
+  }[code] || ['Problema no grupo hidráulico', 'amber'];
+  return [...info, groupName(groups, gid)];
+}
 
 // Minutos até o próximo disparo; `now` já na hora local do gateway (ler com getUTC*).
 // mask bit0=dom..bit6=sáb. Infinity se nunca.
@@ -508,10 +533,11 @@ async function loadOverview() {
     get('/programs', [], 30000),
     get('/time', null, 600000),
   ]);
-  return { ov: ov || {}, alerts: arr(alerts), zones: arr(zones), stations, programs, time };
+  const groups = arr(alerts).some((a) => num(a.type) === 11) ? await get('/groups', [], 60000) : [];
+  return { ov: ov || {}, alerts: arr(alerts), zones: arr(zones), stations, programs, time, groups };
 }
 
-function paintOverview({ ov, alerts, zones, stations, programs, time }) {
+function paintOverview({ ov, alerts, zones, stations, programs, time, groups }) {
   setClock(ov, time);
   setEnds(zones, ov);
   const open = zones.filter((z) => zoneLeft(z, ov) >= 0);
@@ -549,10 +575,10 @@ function paintOverview({ ov, alerts, zones, stations, programs, time }) {
   if (alerts.length) {
     html += `<section><div class="sec-hdr"><h2>Alertas</h2><span class="sub">${alerts.length} não reconhecido${alerts.length > 1 ? 's' : ''}</span></div>
       <div class="list">${alerts.map((a, i) => {
-        const info = ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
+        const info = num(a.type) === 11 ? groupAlert(num(a.arg), zones, groups) : ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
         return `<div class="list-row">
           <span class="dot ${info[1]}"></span>
-          <div class="ainfo"><div class="amsg">${info[0]}</div><div class="asub">${stationName(stations, a.node)} · ${fmtSince(a.ageS)}</div></div>
+          <div class="ainfo"><div class="amsg">${info[0]}</div><div class="asub">${info[2] || placeName(stations, a.node, ov.selfNode)} · ${fmtSince(a.ageS)}</div></div>
           <button class="btn ghost sm" data-ack="${i}">Reconhecer</button>
         </div>`;
       }).join('')}</div></section>`;
@@ -599,7 +625,7 @@ function stationSyncLabel(sync) {
   return { sincronizada: ['green', 'Sincronizada'], pendente: ['amber', 'Pendente'] }[sync] || ['red', 'Inalcançável'];
 }
 const heardTxt = (s) => (s.heard === false ? 'nunca ouvida' : fmtSince(s.secsSinceHeard));
-const snrTxt = (s) => (s.heard === false || s.snrQuarterDb == null ? '—' : (num(s.snrQuarterDb) / 4).toFixed(1) + ' dB');
+const snrTxt = (s) => (s.heard === false || s.snrQuarterDb == null ? '—' : dec(s.snrQuarterDb / 4, 1) + ' dB');
 const rssiTxt = (s) => (s.heard === false || s.rssiDbm == null ? '—' : num(s.rssiDbm) + ' dBm');
 
 function stationChips(s) {
@@ -728,7 +754,7 @@ function sheetView(s) {
       ${box('Sinal (SNR)', snrTxt(s))}${box('Potência (RSSI)', rssiTxt(s))}
     </div>
     <div class="sg-kv-list">
-      ${kv('Coordenadas', lat || lon ? `${(lat / 1e5).toFixed(5)}, ${(lon / 1e5).toFixed(5)}` : '—')}
+      ${kv('Coordenadas', lat || lon ? fmtCoord(lat / 1e5, lon / 1e5) : '—')}
       ${kv('Contato', num(s.hbMinutes) ? 'a cada ' + num(s.hbMinutes) + ' min' : '—')}
       ${kv('Limites de bateria', num(s.vbatAvisoCentiV) ? `aviso ${fmtVolts(s.vbatAvisoCentiV)} · crítica ${fmtVolts(s.vbatCriticaCentiV)}` : '—')}
       ${kv('Reinícios', num(s.rebootCount))}
@@ -748,9 +774,9 @@ function sheetEdit(s) {
     <div class="sheet-sub">${nodeHex(s.node)}</div>
     ${errBox(sheet.errors)}
     <div class="card form sheet-form">
-      ${field('Nome', 'name', d.name, 'maxlength="15" id="edNome"')}
+      ${field('Nome', 'name', d.name, 'data-maxb="15" id="edNome"')}
       ${field('Contato a cada (min)', 'hb', d.hb, numAttr(1, 1440))}
-      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.1"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.1"')}</div>
+      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.01"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.01"')}</div>
       <div class="frow">${field('Latitude', 'lat', d.lat, 'type="number" step="0.00001"')}${field('Longitude', 'lon', d.lon, 'type="number" step="0.00001"')}</div>
     </div>
     <div class="sheet-actions-grid">
@@ -781,11 +807,12 @@ function drawSheet() {
     sheet.draft = {
       name: s.name || '',
       hb: num(s.hbMinutes) || 10,
-      aviso: ((num(s.vbatAvisoCentiV) || 1220) / 100).toFixed(1),
-      critica: ((num(s.vbatCriticaCentiV) || 1180) / 100).toFixed(1),
+      aviso: ((num(s.vbatAvisoCentiV) || 1220) / 100).toFixed(2),
+      critica: ((num(s.vbatCriticaCentiV) || 1180) / 100).toFixed(2),
       lat: (num(s.lat) / 1e5).toFixed(5),
       lon: (num(s.lon) / 1e5).toFixed(5),
     };
+    sheet.orig = { ...sheet.draft };
     sheet.errors = [];
     drawSheet();
     box.scrollTop = 0;
@@ -815,19 +842,26 @@ function sheetFail(me, errors) {
 async function saveStation() {
   const me = sheet;
   const d = me.draft;
+  // Só o nome mudou: não reenvia a configuração, que uma estação recém-pareada ainda nem aceita.
+  const nameOnly = Object.keys(d).every((k) => k === 'name' || d[k] === me.orig[k]);
   // O gateway só lê inteiros: volts→centésimos, graus→×1e7.
   const r = await post('/stations/config', {
     node: num(me.s.node),
-    name: d.name.slice(0, 15),
-    hbMinutes: num(d.hb),
-    vbatAvisoCentiV: Math.round(num(d.aviso) * 100),
-    vbatCriticaCentiV: Math.round(num(d.critica) * 100),
-    latE7: Math.round(num(d.lat) * 1e7),
-    lonE7: Math.round(num(d.lon) * 1e7),
-  }, 'Configuração salva. A estação recebe no próximo contato.');
+    name: d.name.trim(),
+    ...(nameOnly ? {} : {
+      hbMinutes: num(d.hb),
+      vbatAvisoCentiV: Math.round(num(d.aviso) * 100),
+      vbatCriticaCentiV: Math.round(num(d.critica) * 100),
+      latE7: Math.round(num(d.lat) * 1e7),
+      lonE7: Math.round(num(d.lon) * 1e7),
+    }),
+  }, nameOnly ? 'Nome salvo.' : 'Configuração salva. A estação recebe no próximo contato.');
   if (!r.ok) return sheetFail(me, r.errors);
   me.draft = null;
-  if (sheet === me) refresh(true);
+  if (sheet !== me) return;
+  me.s = { ...me.s, name: d.name.trim() };
+  drawSheet();
+  refresh(true);
 }
 
 async function removeStation() {
@@ -872,10 +906,13 @@ async function loadZones() {
   return { zones, stations, weather, ov: ov || {} };
 }
 
+// As regras só agem com a meteorologia ligada e a localização definida.
+const wxPlace = (w) => !!(num(w.lat) || num(w.lon));
+const wxOn = (w) => !!w && !!w.enabled && wxPlace(w);
 // id → mensagem das regras de meteorologia que estão suspendendo a rega agora.
 function suppressed(weather, key) {
   const map = {};
-  arr(weather && weather.rules).filter((r) => r.triggered).forEach((r) => {
+  arr(wxOn(weather) && weather.rules).filter((r) => r.triggered).forEach((r) => {
     arr(r[key]).forEach((id) => (map[id] = map[id] || r.mensagem || r.nome || 'regra ativa'));
   });
   return map;
@@ -920,7 +957,7 @@ function zoneForm(z) {
       ? { ...z }
       : { id: nextId(data.zones), name: '', node: num((targets[1] || targets[0] || {}).node), tipo: 0, index: 0, maxMin: 30, padraoMin: 15 },
     html: (st) => `<div class="card form">
-        ${field('Nome', 'name', st.name, 'maxlength="15" placeholder="Ex.: Horta"')}
+        ${field('Nome', 'name', st.name, 'data-maxb="15" placeholder="Ex.: Horta"')}
         <div class="frow">${field('Tempo padrão (min)', 'padraoMin', st.padraoMin, numAttr(1, 120))}${field('Limite de segurança (min)', 'maxMin', st.maxMin, numAttr(1, 120))}</div>
       </div>
       <div class="card form">
@@ -940,7 +977,7 @@ function zoneForm(z) {
     },
     save: (st) => ['/zones', {
       id: num(st.id), name: st.name.trim(), node: num(st.node), tipo: num(st.tipo), index: num(st.index),
-      maxMin: num(st.maxMin), padraoMin: num(st.padraoMin), fonteInput: st.fonteInput == null ? -1 : num(st.fonteInput),
+      maxMin: num(st.maxMin), padraoMin: num(st.padraoMin),
     }, 'Zona salva.'],
     del: z && ['Excluir zona', 'Excluir esta zona?', '/zones/delete', 'Zona excluída.'],
   });
@@ -1044,21 +1081,21 @@ function programForm(p) {
 // AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12
 const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota'];
 // AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17
-const ACOES_LABEL = ['Abrir', 'Fechar', 'Pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização'];
+const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização'];
 // AuditResult: OK=0,NACK=1,TIMEOUT=2
 const RESULTADOS_LABEL = ['OK', 'Recusado', 'Sem resposta'];
 
 // ===== Sensores =====
 // Digital (tipo 0): 0/1; analógico: centésimos.
-const fmtSensorVal = (s) => (num(s.tipo) === 0 ? (num(s.valor) ? 'ativo' : 'inativo') : (num(s.valor) / 100).toFixed(2));
+const fmtSensorVal = (s) => (num(s.tipo) === 0 ? (num(s.valor) ? 'ativo' : 'inativo') : dec(s.valor / 100, 2));
 
 function paintSensores(rows) {
   const html = arr(rows).map((st) => `<div class="card">
       <div class="sens-hdr"><span class="name">${stationTitle(st)}</span><span class="sub">${nodeHex(st.node)}</span>${st.tamper ? '<span class="chip red">Violação</span>' : ''}</div>
       <div class="sn-row sn-hdr"><span>#</span><span>Nome</span><span>Tipo</span><span class="sn-val">Valor</span></div>
       ${arr(st.sensores).map((s) => `<div class="sn-row">
-        <span>${num(s.idx)}</span>
-        <input class="finput" data-node="${num(st.node)}" data-sensor="${num(s.idx)}" maxlength="15" aria-label="Nome do sensor ${num(s.idx)}" placeholder="(sem nome)" value="${esc(s.nome)}">
+        <span>${num(s.idx) + 1}</span>
+        <input class="finput" data-node="${num(st.node)}" data-sensor="${num(s.idx)}" data-maxb="15" aria-label="Nome do sensor ${num(s.idx) + 1}" placeholder="(sem nome)" value="${esc(s.nome)}">
         <span>${num(s.tipo) === 0 ? 'Digital' : 'Analógico'}</span>
         <b class="sn-val" data-val="${num(st.node)}:${num(s.idx)}">${fmtSensorVal(s)}</b>
       </div>`).join('') || '<div class="empty">Sem sensores</div>'}
@@ -1137,7 +1174,7 @@ function interlockDesc(r, stations, sensors) {
   if (num(r.tipo) !== 0) return `No máximo ${plural(num(r.maxAbertas), 'zona')} aberta${num(r.maxAbertas) !== 1 ? 's' : ''} ao mesmo tempo`;
   const c = num(r.condicao);
   return `${stationName(stations, r.node)} · ${sensorName(sensors, r.node, r.sensor)} · ${INTERLOCK_COND[c] || 'condição ' + c}` +
-    (c >= 2 ? ` ${(num(r.valor) / 100).toFixed(2)} (folga ${(num(r.histerese) / 100).toFixed(2)})` : '');
+    (c >= 2 ? ` ${dec(r.valor / 100, 2)} (folga ${dec(r.histerese / 100, 2)})` : '');
 }
 const zoneNames = (zones, ids) => arr(ids).map((id) => zoneName(zones, id)).join(', ') || '—';
 
@@ -1179,7 +1216,7 @@ function patchGrupos(status) {
 }
 
 function groupForm(g) {
-  const zs = data.zones.filter((z) => num(z.fonteInput == null ? -1 : z.fonteInput) < 0);
+  const zs = data.zones;
   const n = (label, key, st, min) => field(label, key, st[key], `type="number" min="${min || 0}"`);
   openForm({
     back: 'Grupos',
@@ -1189,7 +1226,7 @@ function groupForm(g) {
       overlapS: 10, startAfterOpenS: 5, stopBeforeCloseS: 8, minRunMin: 5, maxStartsHour: 6,
     },
     html: (st) => `<div class="card form">
-        ${field('Nome', 'nome', st.nome, 'maxlength="15"')}
+        ${field('Nome', 'nome', st.nome, 'data-maxb="15"')}
         ${group('Bomba ou válvula mestre', pill('data-set="bombaZoneId:0"', 'nenhuma', !num(st.bombaZoneId)) + zonePills(zs, 'data-set="bombaZoneId', (id) => id === num(st.bombaZoneId)))}
         ${group('Zonas do grupo', zonePills(zs, 'data-has="zonas', (id) => st.zonas.includes(id)))}
         ${group('Troca de zona', ['Abrir a próxima antes de fechar', 'Fechar antes de abrir a próxima'].map((l, i) => seg(`data-set="transicao:${i}"`, l, num(st.transicao) === i)).join(''), 'segrow')}
@@ -1231,7 +1268,7 @@ function interlockForm(r) {
         ${group('Condição', INTERLOCK_COND.map((l, i) => pill(`data-set="condicao:${i}"`, l, c === i)).join(''))}
         ${c >= 2 ? `<div class="frow">${field('Valor', 'valor', st.valor, 'type="number" step="0.01"')}${field('Folga para liberar', 'histerese', st.histerese, 'type="number" step="0.01" min="0"')}</div>` : ''}
         ${group('Ação', INTERLOCK_ACAO.map((l, i) => seg(`data-set="acao:${i}"`, l, num(st.acao) === i)).join(''), 'segrow')}
-        ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'maxlength="23" placeholder="Ex.: Reservatório baixo"')}`}
+        ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Reservatório baixo"')}`}
         ${togRow('data-tog="todas"', 'Todas as zonas', st.todas)}
         ${st.todas ? '' : group(num(st.tipo) ? 'Zonas (nenhuma = todas)' : 'Zonas afetadas', zonePills(zones, 'data-has="zonas', (id) => st.zonas.includes(id)))}
       </div>`;
@@ -1282,7 +1319,7 @@ function nvEditHtml(st, d) {
     <details class="card"${st.adv ? ' open' : ''}><summary data-adv>Ajustes avançados</summary><div class="form">
       <div class="frow">${field('Mínimo ligada (s)', 'minOnS', st.minOnS, 'type="number" min="0"')}${field('Mínimo desligada (s)', 'minOffS', st.minOffS, 'type="number" min="0"')}</div>
       ${field('Desligar após ficar sem sinal por (s)', 'staleTimeoutS', st.staleTimeoutS, 'type="number" min="1"')}
-      ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'maxlength="23" placeholder="Ex.: Cisterna baixa"')}
+      ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Cisterna baixa"')}
     </div></details>`;
 }
 
@@ -1317,31 +1354,40 @@ function nivelForm(r) {
 }
 
 // ===== Meteorologia (suspensão por previsão de chuva — Open-Meteo) =====
-const centi = (v, unit) => (v == null || v === '' || !Number.isFinite(Number(v)) ? '—' : (num(v) / 100).toFixed(1) + unit);
+const centi = (v, unit) => (v == null || v === '' || !Number.isFinite(Number(v)) ? '—' : dec(v / 100, 1) + unit);
 const pct = (v) => (v == null ? '—' : num(v) + '%');
 const groupName = (groups, id) => esc((byId(groups, id) || {}).nome || 'Grupo ' + num(id));
 
 async function loadMeteo() {
-  const [w, zones, groups, ov, time] = await Promise.all([
-    getJson('/weather'), get('/zones', [], 60000), get('/groups', [], 60000), get('/overview', {}, 30000), get('/time', null, 600000),
+  const [w, zones, groups, ov, time, stations] = await Promise.all([
+    getJson('/weather'), get('/zones', [], 60000), get('/groups', [], 60000), get('/overview', {}, 30000), get('/time', null, 600000), get('/stations', [], 60000),
   ]);
-  return { w: w || {}, zones, groups, ov: ov || {}, time };
+  return { w: w || {}, zones, groups, ov: ov || {}, time, stations };
 }
 
 function paintMeteo({ w, zones, groups, ov, time }) {
   setClock(ov, time);
-  const m = w.metrics || {};
+  const active = wxOn(w);
+  const m = (num(w.updatedEpoch) && w.metrics) || {}; // sem consulta os campos vêm zerados
   const rules = arr(w.rules);
   const targets = (r) => arr(r.zonaIds).map((id) => zoneName(zones, id)).concat(arr(r.grupoIds).map((id) => groupName(groups, id)));
-  const hit = [...new Set(rules.filter((r) => r.triggered).flatMap(targets))];
+  const hit = [...new Set(rules.filter((r) => active && r.triggered).flatMap(targets))];
   // updatedEpoch vem em hora local do gateway.
   const upd = num(w.updatedEpoch) && clockOff != null ? 'Atualizado ' + fmtSince(gwNow().getTime() / 1000 - num(w.updatedEpoch)) : 'Ainda sem consulta';
   const metric = (l, v) => `<div class="mt-metric"><div class="mt-mlbl">${l}</div><div class="mt-mval">${v}</div></div>`;
+  const warn = (b, t) => `<div class="card amberbox"><b>${b}</b> ${t}</div>`;
   const html = `<p class="screen-sub">Suspende programas quando a previsão de chuva passa dos limites da regra. Dados da Open-Meteo.</p>
     <div class="card full">
+      <div class="mt-cardhdr"><div><h2 class="name">Suspensão pela chuva</h2><div class="sub">${wxPlace(w) ? fmtCoord(num(w.lat), num(w.lon)) : 'Sem localização definida'}</div></div>
+        <span class="chip ${active ? 'green">Ligada' : w.enabled ? 'amber">Sem localização' : 'gray">Desligada'}</span></div>
+      <button class="btn ${active ? 'ghost sm' : 'solid big'} mt10" data-mtcfg>${active ? 'Configurar' : 'Ligar e definir o local'}</button>
+    </div>
+    ${active ? '' : warn(w.enabled ? 'Falta a localização.' : 'Meteorologia desligada.', 'As regras abaixo não agem: a rega segue mesmo com previsão de chuva.')}
+    ${w.staUp === false ? warn('Gateway sem internet.', 'Para consultar a previsão, ele precisa de uma rede Wi-Fi com internet (Mais › Rede Wi-Fi).') : ''}
+    <div class="card full">
       <div class="mt-cardhdr"><div><div class="name">${esc(w.location || '—')}</div><div class="sub">${upd}</div></div>
-        <button class="btn ghost sm" data-mtref>Atualizar</button></div>
-      ${w.isMock ? '<div class="sub err">Estimativa offline: o gateway não conseguiu falar com a Open-Meteo.</div>' : ''}
+        <button class="btn ghost sm" data-mtref${active ? '' : ' disabled'}>Atualizar</button></div>
+      ${active && w.isMock ? '<div class="sub err">Estimativa offline: o gateway não conseguiu falar com a Open-Meteo.</div>' : ''}
       <div class="mt-grid">
         ${metric('Agora', centi(m.tempAtualCenti, ' °C'))}${metric('Umidade do ar', pct(m.umidadeRel))}
         ${metric('Chuva em 12 h', centi(m.chuvaPrevista12hCenti, ' mm'))}${metric('Chance de chuva', pct(m.probChuva))}
@@ -1350,12 +1396,12 @@ function paintMeteo({ w, zones, groups, ov, time }) {
         ${metric('Rajada de vento', centi(m.ventoRajadaCenti, ' km/h'))}${metric('Evapotranspiração', centi(m.et0Centi, ' mm'))}
       </div>
     </div>
-    ${w.anySuppressed ? `<div class="callout blue full">Suspendendo agora: ${hit.join(', ') || '—'}</div>` : ''}
+    ${hit.length ? `<div class="callout blue full">Suspendendo agora: ${hit.join(', ')}</div>` : ''}
     <div class="sec-hdr"><h2>Regras</h2><span class="sub">${plural(rules.length, 'regra')}</span></div>
     <button class="btn dashed" data-mtnew>+ Nova regra</button>
     ${rules.map((r) => `<div class="card program">
       <div class="prog-info" data-mtedit="${num(r.id)}" ${BTN}>
-        <span class="prog-txt"><span class="name">${esc(r.nome)}${r.triggered ? ' <span class="chip blue">Suspendendo</span>' : ''}</span>
+        <span class="prog-txt"><span class="name">${esc(r.nome)}${active && r.triggered ? ' <span class="chip blue">Suspendendo</span>' : ''}</span>
         <span class="sub">Chuva em 12 h acima de ${centi(r.limiarMmCenti, ' mm')} e chance acima de ${pct(r.limiarPct)}</span>
         <span class="sub">${targets(r).join(', ') || 'Nenhum alvo'}</span></span>
       </div>
@@ -1367,6 +1413,7 @@ function paintMeteo({ w, zones, groups, ov, time }) {
     const r = await post('/weather/refresh', {}, 'Consulta à Open-Meteo iniciada.');
     if (r.live && r.ok) [3000, 8000, 20000].forEach(reloadIn); // corre em segundo plano no gateway
   });
+  on('[data-mtcfg]', meteoConfigForm);
   on('[data-mtnew]', () => meteoForm(null));
   on('[data-mtedit]', (c) => meteoForm(rule(c.dataset.mtedit)));
   on('[data-mttog]', (b) => {
@@ -1379,6 +1426,45 @@ function reloadIn(ms) {
   const name = curName;
   const c = gen;
   setTimeout(() => curName === name && !formOpen && !editing() && (cur.every || c === gen) && refresh(true), ms);
+}
+
+// Graus com vírgula ou ponto; vazio = 0; NaN se não for número.
+function parseDeg(v) {
+  const s = String(v).trim().replace(',', '.').replace('−', '-');
+  return !s ? 0 : /^[-+]?\d+(\.\d*)?$/.test(s) ? Number(s) : NaN;
+}
+function meteoConfigForm() {
+  const { w } = data;
+  const placed = arr(data.stations).filter((s) => num(s.lat) || num(s.lon));
+  const txt = (v) => (wxPlace(w) ? String(num(v)).replace('.', ',') : '');
+  const deg = (label, key, st, ex) => field(label, key, st[key], `inputmode="text" autocomplete="off" placeholder="Ex.: ${ex}"`);
+  openForm({
+    back: 'Meteorologia',
+    title: 'Configurar meteorologia',
+    st: { enabled: true, lat: txt(w.lat), lon: txt(w.lon) },
+    html: (st) => `<div class="card form">
+        ${togRow('data-tog="enabled"', 'Suspensão pela chuva ligada', st.enabled)}
+        <div class="frow">${deg('Latitude (graus)', 'lat', st, '-22,90680')}${deg('Longitude (graus)', 'lon', st, '-47,06160')}</div>
+        <div class="sub">Sul e oeste levam sinal de menos.</div>
+        ${placed.length ? group('Copiar a posição de uma estação', placed.map((s) => pill(`data-coord="${num(s.node)}"`, stationName(placed, s.node))).join('')) : ''}
+      </div>`,
+    wire: (draw, st) => on('[data-coord]', (el) => {
+      const s = stationByNode(placed, el.dataset.coord);
+      st.lat = dec(s.lat / 1e5, 5);
+      st.lon = dec(s.lon / 1e5, 5);
+      draw();
+    }),
+    check(st) {
+      const lat = parseDeg(st.lat);
+      const lon = parseDeg(st.lon);
+      const e = [];
+      if (!(Math.abs(lat) <= 90)) e.push('A latitude deve ser um número entre -90 e 90.');
+      if (!(Math.abs(lon) <= 180)) e.push('A longitude deve ser um número entre -180 e 180.');
+      if (!e.length && st.enabled && (!st.lat.trim() || !st.lon.trim() || (!lat && !lon))) e.push('Informe a latitude e a longitude para ligar a meteorologia.');
+      return e;
+    },
+    save: (st) => ['/weather/config', { enabled: st.enabled, lat: parseDeg(st.lat), lon: parseDeg(st.lon) }, st.enabled ? 'Meteorologia ligada.' : 'Meteorologia desligada.'],
+  });
 }
 
 function meteoBody(st, mm) {
@@ -1397,12 +1483,12 @@ function meteoForm(r) {
     st: r ? { ...r, limiarMm: num(r.limiarMmCenti) / 100, zonaIds: arr(r.zonaIds).slice(), grupoIds: arr(r.grupoIds).slice() }
       : { id: 0, nome: '', limiarMm: 5, limiarPct: 60, zonaIds: [], grupoIds: [], enabled: true, mensagem: '' },
     html: (st) => `<div class="card form">
-        ${field('Nome da regra', 'nome', st.nome, 'maxlength="31" placeholder="Ex.: Chuva forte prevista"')}
+        ${field('Nome da regra', 'nome', st.nome, 'data-maxb="31" placeholder="Ex.: Chuva forte prevista"')}
         <div class="frow">${field('Chuva em 12 h acima de (mm)', 'limiarMm', st.limiarMm, 'type="number" min="0" step="0.1"')}${field('Chance de chuva acima de (%)', 'limiarPct', st.limiarPct, numAttr(0, 100))}</div>
         <div class="sub">Suspende quando as duas condições são atendidas. A previsão é consultada duas vezes por dia.</div>
         ${group('Zonas afetadas', zonePills(zones, 'data-has="zonaIds', (id) => st.zonaIds.includes(id)))}
         ${group('Grupos afetados', arr(groups).map((g) => pill(`data-has="grupoIds:${num(g.id)}"`, groupName(groups, g.id), st.grupoIds.includes(num(g.id)))).join('') || none('Nenhum grupo configurado.'))}
-        ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'maxlength="47" placeholder="Ex.: Chuva prevista para hoje"')}
+        ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="47" placeholder="Ex.: Chuva prevista para hoje"')}
         ${togRow('data-tog="enabled"', 'Regra ativa', st.enabled)}
       </div>`,
     check(st) {
@@ -1430,7 +1516,7 @@ async function loadAcionamento() {
 const eachInput = (d, fn) => d.nodes.forEach((n) => arr(n.inputs).forEach((inp) => fn(n, inp, num(n.node) + ':' + num(inp.i))));
 
 function paintAcionamento(d) {
-  const secs = d.nodes.filter((n) => arr(n.inputs).length).map((n) => `<div class="sec-hdr"><h2>${esc(n.name || nodeHex(n.node))}</h2>${n.isSelf ? '<span class="chip green">Este gateway</span>' : ''}</div>
+  const secs = d.nodes.filter((n) => arr(n.inputs).length).map((n) => `<div class="sec-hdr"><h2>${esc(n.name || nodeHex(n.node))}${n.isSelf ? ' <span class="chip green">Este gateway</span>' : ''}</h2></div>
     ${n.inputs.map((inp) => {
       const k = num(n.node) + ':' + num(inp.i);
       const opt = (v, l, sel) => `<option value="${v}"${sel ? ' selected' : ''}>${l}</option>`;
@@ -1469,10 +1555,40 @@ function patchAcionamento(d) {
 const LOG_FILTROS = { comandos: [0, 1, 2, 3, 4, 14, 16], alertas: [8, 9, 10, 11, 14] };
 
 async function loadLog() {
-  const [rows, stations] = await Promise.all([getJson('/audit?fmt=json&n=500', 25000), get('/stations', [], 30000)]);
-  return { rows: arr(rows), stations };
+  const [rows, stations, zones, programs, ov] = await Promise.all([
+    getJson('/audit?fmt=json&n=500', 25000), get('/stations', [], 30000), get('/zones', [], 60000), get('/programs', [], 60000), get('/overview', {}, 60000),
+  ]);
+  return { rows: arr(rows), stations, zones, programs, self: num(ov && ov.selfNode) };
 }
-function paintLog({ rows, stations }) {
+// `alvo` muda de sentido conforme origem, ação e nó (auditEvent em IrrigationModule.cpp).
+// Onde o registro não diz se é zona ou saída, devolve '' em vez de arriscar.
+function auditTarget(r, d) {
+  const a = num(r.acao);
+  const o = num(r.origem);
+  const v = num(r.alvo);
+  const node = num(r.node);
+  const local = !node || node === d.self;
+  const known = !local && !!stationByNode(d.stations, node);
+  const zone = zoneName(d.zones, v);
+  const valve = 'válvula ' + (v + 1);
+  if (a === 16) return zone;
+  if (a === 14) {
+    const p = o === 1 && byId(d.programs, v);
+    if (p) return 'programa das ' + minToTime(p.startMinute);
+    return o === 6 || (o === 9 && v) || (o === 3 && node) ? zone : '';
+  }
+  if (a === 10) return o === 2 ? 'janela de manutenção ' + (v ? 'aberta' : 'fechada') : v ? '' : 'normalizada';
+  if (a === 2) return valve;
+  if (a === 3 || a === 4) return local ? 'saída ' + (v + 1) : known && o === 2 && a === 4 ? zone : '';
+  if (a > 1) return '';
+  if (o === 10 || (o === 6 && node)) return zone;
+  if (o === 9) return local ? '' : zone;
+  if (o === 3) return a === 0 ? zone : v ? '' : valve;
+  if (o === 2 && !node) return 'grupo ' + v;
+  return local ? valve : known && o === 2 && a === 1 ? zone : '';
+}
+function paintLog(d) {
+  const { rows, stations } = d;
   let tipo = '';
   const opts = (l) => '<option value="">Todas</option>' + l.map((x, i) => `<option value="${i}">${x}</option>`).join('');
   put(`<div class="pills">${pill('data-tipo=""', 'Todos', true)}${pill('data-tipo="comandos"', 'Comandos')}${pill('data-tipo="alertas"', 'Alertas')}</div>
@@ -1489,9 +1605,10 @@ function paintLog({ rows, stations }) {
     const ok = (id, v) => !$(id).value || num($(id).value) === num(v);
     $('log-list').innerHTML = rows
       .filter((r) => ok('log-orig', r.origem) && ok('log-acao', r.acao) && ok('log-node', r.node) && (!tipo || LOG_FILTROS[tipo].includes(num(r.acao))))
-      .map((r) => `<div class="log-row"><span class="log-ts">${fmtEpoch(r.ts)}</span><div class="log-row-main">
-        <span class="log-ac">${ACOES_LABEL[num(r.acao)] || 'ação ' + num(r.acao)}</span>
-        <span class="sub">${ORIGENS_LABEL[num(r.origem)] || 'origem ' + num(r.origem)} · ${num(r.node) ? stationName(stations, r.node) : 'gateway'} · ${RESULTADOS_LABEL[num(r.resultado)] || '—'}${r.alvo == null ? '' : ' · alvo ' + esc(r.alvo)}</span></div></div>`)
+      .map((r) => [r, auditTarget(r, d)])
+      .map(([r, alvo]) => `<div class="log-row"><span class="log-ts">${fmtEpoch(r.ts)}</span><div class="log-row-main">
+        <span class="log-ac">${ACOES_LABEL[num(r.acao)] || 'ação ' + num(r.acao)}${alvo && ' · ' + alvo}</span>
+        <span class="sub">${ORIGENS_LABEL[num(r.origem)] || 'origem ' + num(r.origem)} · ${placeName(stations, r.node, d.self)} · ${RESULTADOS_LABEL[num(r.resultado)] || '—'}</span></div></div>`)
       .join('') || `<div class="empty">${rows.length ? 'Nenhum registro com esses filtros.' : 'Nenhum registro.'}</div>`;
   };
   on('select', draw, 'change');
@@ -1571,7 +1688,7 @@ function paintSistema() {
     <div class="card">
       <h2 class="name">Restaurar</h2>
       <p class="sub">Substitui zonas, programas, intertravamentos e grupos pelos do arquivo. A chave da rede e as estações não mudam, e o gateway não reinicia.</p>
-      <div class="file-pick-row"><span class="file-pick-name" id="fname">Nenhum arquivo</span><button class="file-pick-btn" data-pick>Escolher .json</button></div>
+      <div class="file-pick-row"><span class="file-pick-name" role="status">Nenhum arquivo</span><button class="file-pick-btn" data-pick="restoreFile">Escolher .json</button></div>
       <input type="file" id="restoreFile" accept=".json,application/json" hidden>
       <button class="btn outline big" data-restore>Restaurar backup</button>
     </div>
@@ -1582,8 +1699,6 @@ function paintSistema() {
     </div>`);
   const file = $('restoreFile');
   on('[data-dl]', downloadBackup);
-  on('[data-pick]', () => file.click());
-  file.onchange = () => ($('fname').textContent = file.files[0] ? file.files[0].name : 'Nenhum arquivo');
   on('[data-restore]', (b) => {
     if (!file.files[0]) return toast('Escolha o arquivo .json antes de restaurar.', true);
     ask(b, 'Restaurar este backup? As zonas, os programas, os intertravamentos e os grupos atuais serão substituídos.', 'Restaurar', () => restoreBackup(file.files[0]));
@@ -1610,8 +1725,8 @@ function coberturaTableHtml(rows) {
   return `<div class="cov-hdr" data-askhere><span class="sub">${plural(list.length, 'medição').replace('çãos', 'ções')}</span>${list.length ? '<button class="btn ghost sm" id="cov-clear">Limpar</button>' : ''}</div>
     <div class="list">${list.map((r) => `<div class="cov-row">
       <div class="cov-main"><div class="cov-name">${nodeHex(r.no)} · ${COV_ROLES[num(r.role)] || 'papel ' + num(r.role)}</div>
-        ${r.coord ? `<div class="sub">${(num(r.lat) / 1e7).toFixed(5)}, ${(num(r.lon) / 1e7).toFixed(5)}</div>` : ''}</div>
-      <div class="cov-right"><div class="cov-metric">${(num(r.snr) / 4).toFixed(0)} dB · ${num(r.rssi)} dBm</div><div class="sub">${fmtSince(r.idadeS)}</div></div>
+        ${r.coord ? `<div class="sub">${fmtCoord(num(r.lat) / 1e7, num(r.lon) / 1e7)}</div>` : ''}</div>
+      <div class="cov-right"><div class="cov-metric">${dec(r.snr / 4, 1)} dB · ${num(r.rssi)} dBm</div><div class="sub">${fmtSince(r.idadeS)}</div></div>
     </div>`).join('') || '<div class="empty">Nenhuma medição de cobertura recebida.</div>'}</div>`;
 }
 const radioSegHtml = (sel) => `<div class="segrow">${seg('data-radioseg="enlace"', 'Estações', sel !== 'cobertura')}${seg('data-radioseg="cobertura"', 'Cobertura', sel === 'cobertura')}</div>`;

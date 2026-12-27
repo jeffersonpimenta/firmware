@@ -43,6 +43,35 @@ template <class Build> static void sendBuilt(HTTPResponse *res, Build build)
     sendJson(res, sb.data());
 }
 
+// Para o que pode passar do buffer partilhado: write(JsonWriter &) sai em blocos, à medida que é gerado.
+template <class Write> static void sendStreamed(HTTPResponse *res, Write write)
+{
+    char chunk[512];
+    res->setStatusCode(200);
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Cache-Control", "no-store");
+    JsonWriter w(
+        chunk, sizeof(chunk),
+        [](void *ctx, const char *data, size_t n) { return writeAll(static_cast<HTTPResponse *>(ctx), data, n); }, res);
+    write(w);
+    w.done();
+}
+
+// {"errors":["msg"]}
+static void sendError(HTTPResponse *res, const char *msg, int status = 400)
+{
+    char out[192];
+    JsonWriter w(out, sizeof(out));
+    w.beginObject();
+    w.key("errors");
+    w.beginArray();
+    w.str(msg[0] ? msg : "erro");
+    w.endArray();
+    w.endObject();
+    sendJson(res, w.done() ? out : "{\"errors\":[\"erro\"]}", status);
+}
+
 static void sendZones(HTTPResponse *res)
 {
     ZoneLive live[ZoneTable::MAX];
@@ -185,17 +214,17 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
         }
     }
 
-    sendBuilt(res, [&](char *b, size_t cap) { return buildStations(views.get(), n, b, cap); });
+    sendStreamed(res, [&](JsonWriter &w) { writeStations(w, views.get(), n); }); // 16 estações passam de 8 KB
 }
 
-// POST /api/gateway/stations/config — edita heartbeat/limiares/coords + re-push §5.4
+// POST /api/gateway/stations/config — edita nome (só no gateway) e heartbeat/limiares/coords + re-push §5.4
 static void hStationsConfig(HTTPRequest *req, HTTPResponse *res)
 {
     if (!gwReady()) {
         res->setStatusCode(404);
         return;
     }
-    char body[256];
+    char body[512];
     size_t nb = readBody(req, body, sizeof(body));
     StationConfigReq r;
     ParseResult pr = parseStationConfig(body, nb, r);
@@ -203,8 +232,9 @@ static void hStationsConfig(HTTPRequest *req, HTTPResponse *res)
         sendParseErrors(res, pr);
         return;
     }
-    if (!irrigationModule->gwApplyStationConfig(r)) {
-        sendJson(res, "{\"errors\":[\"estação sem config adotada\"]}", 400);
+    char err[96] = {0};
+    if (!irrigationModule->gwApplyStationConfig(r, err, sizeof(err))) {
+        sendError(res, err);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -299,8 +329,9 @@ static void hZonesPost(HTTPRequest *req, HTTPResponse *res)
         sendParseErrors(res, pr);
         return;
     }
-    if (!irrigationModule->gwApplyZoneUpsert(z)) {
-        sendJson(res, "{\"errors\":[\"tabela cheia\"]}", 400);
+    char err[96] = {0};
+    if (!irrigationModule->gwApplyZoneUpsert(z, err, sizeof(err))) {
+        sendError(res, err);
         return;
     }
     sendZones(res);
@@ -320,8 +351,9 @@ static void hZonesDelete(HTTPRequest *req, HTTPResponse *res)
         sendParseErrors(res, pr);
         return;
     }
-    if (!irrigationModule->gwApplyZoneDelete(id)) {
-        sendJson(res, "{\"errors\":[\"zona inexistente\"]}", 400);
+    char err[96] = {0};
+    if (!irrigationModule->gwApplyZoneDelete(id, err, sizeof(err))) {
+        sendError(res, err);
         return;
     }
     sendZones(res);
@@ -538,7 +570,7 @@ static void hSensorsName(HTTPRequest *req, HTTPResponse *res)
     size_t nb = readBody(req, body, sizeof(body));
     uint32_t node = 0;
     uint8_t idx = 0;
-    char name[17]; // max 16 chars + NUL
+    char name[sizeof(SensorName::name)];
     ParseResult pr = parseSensorName(body, nb, node, idx, name, sizeof(name));
     if (!pr.ok) {
         sendParseErrors(res, pr);
@@ -702,13 +734,9 @@ static void hGroupsPost(HTTPRequest *req, HTTPResponse *res)
     HydraulicGroup grp;
     ParseResult pr = parseGroupUpsert(body, nb, grp);
     if (!pr.ok) { sendParseErrors(res, pr); return; }
-    char err[48] = {0};
+    char err[96] = {0};
     if (!irrigationModule->gwApplyGroupUpsert(grp, err, sizeof(err))) {
-        char out[128];
-        JsonWriter w(out, sizeof(out));
-        w.beginObject(); w.key("errors"); w.beginArray(); w.str(err[0] ? err : "erro"); w.endArray(); w.endObject();
-        w.done();
-        sendJson(res, out, 400);
+        sendError(res, err);
         return;
     }
     sendGroups(res);
@@ -723,8 +751,9 @@ static void hGroupsDelete(HTTPRequest *req, HTTPResponse *res)
     uint8_t id = 0;
     ParseResult pr = parseGroupDelete(body, nb, id);
     if (!pr.ok) { sendParseErrors(res, pr); return; }
-    if (!irrigationModule->gwApplyGroupDelete(id)) {
-        sendJson(res, "{\"errors\":[\"grupo inexistente\"]}", 400);
+    char err[96] = {0};
+    if (!irrigationModule->gwApplyGroupDelete(id, err, sizeof(err))) {
+        sendError(res, err);
         return;
     }
     sendGroups(res);
@@ -769,11 +798,7 @@ static void hLevelsPost(HTTPRequest *req, HTTPResponse *res)
     if (!pr.ok) { sendParseErrors(res, pr); return; }
     char err[48] = {0};
     if (!irrigationModule->gwApplyLevelUpsert(r, err, sizeof(err))) {
-        char out[128];
-        JsonWriter w(out, sizeof(out));
-        w.beginObject(); w.key("errors"); w.beginArray(); w.str(err[0] ? err : "erro"); w.endArray(); w.endObject();
-        w.done();
-        sendJson(res, out, 400);
+        sendError(res, err);
         return;
     }
     sendLevels(res);
@@ -1032,9 +1057,15 @@ static void hWeatherConfigPost(HTTPRequest *req, HTTPResponse *res)
     char body[256];
     size_t nb = readBody(req, body, sizeof(body));
     WeatherConfigParse p = parseWeatherConfig(body, nb);
-    if (!p.ok) { sendJson(res, "{\"ok\":false,\"reason\":\"coordenadas inválidas\"}", 400); return; }
-    bool ok = irrigationModule->gwWeatherSetConfig(p.enabled, p.latE7, p.lonE7);
-    sendJson(res, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    if (!p.ok) {
+        sendError(res, p.err);
+        return;
+    }
+    if (!irrigationModule->gwWeatherSetConfig(p.enabled, p.latE7, p.lonE7)) {
+        sendError(res, "não foi possível salvar a configuração", 500);
+        return;
+    }
+    sendJson(res, "{\"ok\":true}");
 }
 
 // POST /api/gateway/weather/rule — upsert de regra de supressão
@@ -1067,8 +1098,11 @@ static void hWeatherRuleDelete(HTTPRequest *req, HTTPResponse *res)
     int id = 0;
     const char *p = strstr(body, "\"id\"");
     if (p) id = atoi(p + 4 + strspn(p + 4, "\": "));
-    bool ok = id && irrigationModule->gwWeatherDeleteRule((uint8_t)id);
-    sendJson(res, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    if (id < 1 || id > 255 || !irrigationModule->gwWeatherDeleteRule((uint8_t)id)) {
+        sendError(res, "regra inexistente");
+        return;
+    }
+    sendJson(res, "{\"ok\":true}");
 }
 
 // POST /api/gateway/weather/refresh — dispara poll imediato Open-Meteo
@@ -1076,8 +1110,11 @@ static void hWeatherRefresh(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!gwReady()) { res->setStatusCode(404); return; }
-    bool ok = irrigationModule->gwWeatherRefresh();
-    sendJson(res, ok ? "{\"ok\":true,\"staUp\":true}" : "{\"ok\":false,\"reason\":\"sem WiFi\"}");
+    if (const char *err = irrigationModule->gwWeatherRefresh()) {
+        sendError(res, err);
+        return;
+    }
+    sendJson(res, "{\"ok\":true,\"staUp\":true}");
 }
 
 // GET /api/gateway/acionamento — grid agregado por nó (UI-Task 1)
@@ -1093,9 +1130,9 @@ static void hAcionamento(HTTPRequest *req, HTTPResponse *res)
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
         liveActive[i] = irrigationModule->gwInputActive(i);
 
-    sendBuilt(res, [&](char *b, size_t cap) {
-        return buildAcionamento(b, cap, irrigationModule->gwSelfNode(), irrigationModule->gwNodeLabel(), g.zones, g.remoteButtons,
-                                irrigationModule->getSettings(), g.telemetry, liveActive);
+    sendStreamed(res, [&](JsonWriter &w) { // 16 estações com 4 entradas cada passam de 8 KB
+        writeAcionamento(w, irrigationModule->gwSelfNode(), irrigationModule->gwNodeLabel(), g.zones, g.remoteButtons,
+                         irrigationModule->getSettings(), g.telemetry, liveActive);
     });
 }
 

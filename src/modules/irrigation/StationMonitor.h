@@ -4,9 +4,18 @@
 #include <cstddef>
 
 enum class AlertType : uint8_t {
-    NONE = 0, BATT_AVISO, BATT_CRITICO, BATT_HIBERNACAO, BATT_RECUPEROU,
-    SILENT, BACK_ONLINE, REBOOT_ANOMALY, CMD_FAIL, CONFIG_ADOPTED,
-    NIVEL_BOIA_MUDA // = 10 — boia muda além do timeout (fail-safe desligou a bomba)
+    NONE = 0,
+    BATT_AVISO,
+    BATT_CRITICO,
+    BATT_HIBERNACAO,
+    BATT_RECUPEROU,
+    SILENT,
+    BACK_ONLINE,
+    REBOOT_ANOMALY,
+    CMD_FAIL,
+    CONFIG_ADOPTED,
+    NIVEL_BOIA_MUDA, // = 10 — boia muda além do timeout (fail-safe desligou a bomba)
+    GRUPO            // = 11 — problema num grupo hidráulico; node = 0, arg = HydraulicGroupEngine::alertArg
 };
 
 struct Alert {
@@ -22,6 +31,8 @@ class AlertCenter {
     static constexpr size_t MAX = 32;
 
     void push(const Alert &a);
+    // Condição que se repete: não empurra se já houver um igual (type, node, arg) por reconhecer. true = empurrou.
+    bool pushUnique(const Alert &a);
     size_t count() const;
     const Alert &at(size_t i) const;
 

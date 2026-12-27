@@ -34,13 +34,13 @@ const stations = [
 ];
 const cards = L.malhaCardsHtml(stations);
 t(cards.includes('Horta Norte') && cards.includes('Pomar'), 'malha: mostra nomes das estações');
-t(cards.includes('7.0 dB') && cards.includes('-80 dBm'), 'malha: SNR em dB e RSSI em dBm');
+t(cards.includes('7,0 dB') && cards.includes('-80 dBm'), 'malha: SNR em dB e RSSI em dBm');
 t(cards.includes('chip green') && cards.includes('chip amber') && cards.includes('chip red'), 'malha: chip de qualidade por SNR');
 t(cards.includes('>SNR<') && cards.includes('>RSSI<') && cards.includes('>Bateria<'), 'malha: rótulos das 3 stats');
 
 const cardsGray = L.malhaCardsHtml([{ node: 0x1, name: 'Sem SNR' }]);
 const nunca = L.malhaCardsHtml([{ node: 0x1, name: 'N', heard: false, snrQuarterDb: 0, rssiDbm: 0, vbatCentiV: 0 }]);
-t(nunca.includes('Sem dados') && !nunca.includes('0.0 dB'), 'malha: nunca ouvida não mostra zeros como leitura');
+t(nunca.includes('Sem dados') && !nunca.includes('0,0 dB'), 'malha: nunca ouvida não mostra zeros como leitura');
 t(cardsGray.includes('chip gray') && cardsGray.includes('—'), 'malha: sem snrQuarterDb -> chip gray e travessão');
 
 t(L.malhaCardsHtml([]).includes('Nenhuma estação conhecida.'), 'malha: lista vazia');
@@ -56,11 +56,11 @@ const rows = [
 ];
 const tbl = L.coberturaTableHtml(rows);
 t(tbl.includes('id="cov-clear"'), 'cobertura: botão Limpar presente');
-t(tbl.includes('2 medições') && tbl.includes('6 dB · -90 dBm'), 'cobertura: contagem e sinal');
+t(tbl.includes('2 medições') && tbl.includes('6,0 dB · -90 dBm'), 'cobertura: contagem e sinal');
 t(tbl.includes('Estação'), 'cobertura: papel 0 -> Estação');
 t(tbl.includes('papel 9'), 'cobertura: papel desconhecido -> fallback "papel N"');
-t(tbl.includes('23.45000, -46.78000'), 'cobertura: coordenada formatada quando coord=1');
-t(tbl.includes('23.45000, -46.78000') && !tbl.includes('e5f6a7b8, -'), 'cobertura: coord ausente omite coordenada');
+t(tbl.includes('23,45000; -46,78000'), 'cobertura: coordenada formatada quando coord=1');
+t(tbl.includes('23,45000; -46,78000') && !tbl.includes('e5f6a7b8, -'), 'cobertura: coord ausente omite coordenada');
 
 t(L.coberturaTableHtml([]).includes('Nenhuma medição de cobertura recebida.'), 'cobertura: lista vazia');
 t(L.coberturaTableHtml(null).includes('Nenhuma medição de cobertura recebida.'), 'cobertura: null tratado como vazio');

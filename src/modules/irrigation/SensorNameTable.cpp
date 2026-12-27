@@ -1,4 +1,5 @@
 #include "modules/irrigation/SensorNameTable.h"
+#include "modules/irrigation/GatewayTables.h"      // utf8Fit
 #include "modules/irrigation/IrrigationProtocol.h" // crc32
 #include <string.h>
 
@@ -18,8 +19,9 @@ bool SensorNameTable::set(uint32_t node, uint8_t sensorIdx, const char *name) {
     if (!node) return false;
     auto store = [&](SensorName &e) {
         e.node = node; e.sensorIdx = sensorIdx;
-        strncpy(e.name, name ? name : "", sizeof(e.name) - 1);
-        e.name[sizeof(e.name) - 1] = '\0';
+        memset(e.name, 0, sizeof(e.name));
+        if (name)
+            memcpy(e.name, name, utf8Fit(name, strlen(name), sizeof(e.name) - 1));
     };
     for (auto &e : names) if (e.node == node && e.sensorIdx == sensorIdx) { store(e); return true; } // update
     for (auto &e : names) if (!e.node) { store(e); return true; }                                    // insert

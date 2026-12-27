@@ -204,10 +204,10 @@ bool parseWeather(const char *body, WeatherCache &out)
         return false;
 
     // Encontrar índice i (hora corrente no array horário)
-    // currentTime é "YYYY-MM-DDTHH:MM"; hourlyTimes tem o mesmo formato
+    // Compara só até a hora ("YYYY-MM-DDTHH"): current.time anda de 15 em 15 min, hourly.time de hora em hora.
     int i = -1;
     for (int k = 0; k < hTimeCount; k++) {
-        if (strcmp(hourlyTimes[k], currentTime) == 0) {
+        if (strncmp(hourlyTimes[k], currentTime, 13) == 0) {
             i = k;
             break;
         }

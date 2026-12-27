@@ -122,8 +122,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwPairingPending() const;
     uint32_t gwPairingNode() const;
     uint16_t gwPairingSecondsLeft() const;
-    bool gwApplyZoneUpsert(const Zone &z);
-    bool gwApplyZoneDelete(uint8_t id);
+    // false = recusado, com o motivo em err (>= 96 bytes): saída presa a um ciclo de grupo, zona em uso, tabela cheia.
+    bool gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap);
+    bool gwApplyZoneDelete(uint8_t id, char *err, size_t errCap);
     bool gwApplyProgramUpsert(const Program &p);
     bool gwApplyProgramToggle(uint8_t id, bool enabled);
     bool gwApplyProgramDelete(uint8_t id);
@@ -134,7 +135,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // live[i] = estado ao vivo de zones.zoneAt(i). Devolve quantas estão abertas.
     uint8_t gwFillZonesLive(ZoneLive (&live)[ZoneTable::MAX]) const;
     // Fase 9: painel de estação. config = muta blob desejado + bump epoch + re-push §5.4.
-    bool gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r); // false se estação sem blob adotado
+    // false = motivo em err. Sem blob adotado, o nome é guardado mesmo assim e só o resto é recusado.
+    bool gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r, char *err, size_t errCap);
     int gwCountZonesForNode(uint32_t node) const;                       // zonas vinculadas ao nó
     bool gwRemoveStation(uint32_t node);                                // false se há zonas vinculadas
     bool gwStationPulse(const IrrigationWeb::StationPulseReq &r);       // false se estação/saída ausente
@@ -147,7 +149,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwApplyInterlockDelete(uint8_t id);             // removeById + saveInterlocks() + gwRebuildLocalInterlocks()
     // Fase 7b: grupos hidráulicos (painel). Espelham gwApplyInterlock*.
     bool gwApplyGroupUpsert(HydraulicGroup &g, char *err, size_t errCap); // valida + aloca id se 0 + saveGroups()
-    bool gwApplyGroupDelete(uint8_t id);                                  // removeById + saveGroups()
+    bool gwApplyGroupDelete(uint8_t id, char *err, size_t errCap);        // recusa com o ciclo em curso
     bool gwRunGroupCommand(uint8_t id, bool open, uint16_t durationS);    // controle manual do grupo
     // Controle de nível por boia (Task 5): avaliação, executor e CRUD.
     void gwLevelTick(uint32_t nowMs);
@@ -200,7 +202,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwWeatherSetConfig(uint8_t enabled, int32_t latE7, int32_t lonE7);
     uint8_t gwWeatherUpsertRule(const WeatherRule &r); // retorna id atribuído (0=falha/sem espaço)
     bool gwWeatherDeleteRule(uint8_t id);
-    bool gwWeatherRefresh(); // inicia o poll em segundo plano; false se sem WiFi ou sem memória
+    const char *gwWeatherRefresh(); // inicia o poll em segundo plano; nullptr = iniciado, senão o motivo da recusa
     const WeatherConfig    &gwWeatherConfig() const { return gateway.weatherConfig; }
     const WeatherRuleTable &gwWeatherRules()  const { return gateway.weatherRules;  }
     const WeatherCache     &gwWeatherCache()  const { return gateway.weatherCache;  }
@@ -511,6 +513,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwGroupBusy(uint8_t groupId) const;     // ciclo em curso: só o motor mexe na bomba e nas válvulas
     const HydraulicGroup *gwGroupOfPump(uint8_t zoneId) const;
     void gwCloseQueueTick();
+    bool gwStopZoneOutput(const Zone &z);   // fecha direto na saída se puder estar aberta; false = nada foi enviado
+    void gwStopProgramZone(uint8_t zoneId); // programa interrompido: fecha a zona da etapa (0 = nenhuma)
     void gwNoteCommandAcked(const CommandTracker::Retry &cmd, uint32_t sentAtMs); // atualiza zoneTimers
     void gwObserveOutputs(const StationTelemetry &tel);                           // idem, a partir do relato
     // Handlers de botoeira remota.

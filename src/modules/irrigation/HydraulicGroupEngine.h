@@ -45,6 +45,14 @@ class HydraulicGroupEngine {
     void onNack(uint32_t node, uint32_t ackedSeq);
     void onCmdFailed(uint32_t node, uint8_t zoneId, uint8_t action);
     void observeActual(uint8_t groupId, uint8_t zoneId, bool open);
+
+    // Ciclo em curso (bomba ou válvulas em movimento). DEFERRED não conta: nada aberto, só um desejo à espera.
+    bool busy(uint8_t groupId) const;
+    bool anyBusy() const;
+    // true = zoneId é membro ou bomba de um grupo com ciclo em curso.
+    bool zoneBusy(const HydraulicGroupTable &tbl, uint8_t zoneId) const;
+    void forget(uint8_t groupId);                // grupo excluído: o id pode ser reutilizado
+    void keepMembers(const HydraulicGroup &cfg); // grupo editado: esquece as zonas que saíram
     bool takeAlert(GroupAlert &out);
 
     // Observabilidade p/ testes.
@@ -52,6 +60,9 @@ class HydraulicGroupEngine {
     bool pumpOn(uint8_t groupId) const;
     uint8_t currentZone(uint8_t groupId) const;        // rt.curZone; 0 = nenhuma / groupId inválido
     uint8_t openConfirmedCount(uint8_t groupId) const; // zonas-membro confirmadas abertas
+
+    // Alerta do painel: arg = code | zoneId << 8 | groupId << 16. false = só informativo (bomba ligou/desligou).
+    static bool alertArg(const GroupAlert &ga, uint32_t &arg);
 
   private:
     struct ZoneRt {
@@ -95,6 +106,8 @@ class HydraulicGroupEngine {
     void pushAlert(uint8_t groupId, uint8_t code, uint8_t zoneId);
     // Preenche node/index/tipo a partir da ZoneTable; retorna false se zona ausente.
     bool resolve(const ZoneTable &zones, uint8_t zoneId, GroupEmit &e) const;
+    // Config aponta para zona inexistente: desiste de abri-la, em vez de esperar para sempre.
+    void dropWish(uint8_t groupId, ZoneRt &z);
     uint16_t pumpDur(uint16_t zoneDurS) const;
     size_t confirmedCount(const GroupRt &g) const;
     uint8_t pruneStarts(GroupRt &g, uint32_t nowMs) const; // remove partidas > 1h, devolve count
