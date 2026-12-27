@@ -29,6 +29,9 @@
 #include "modules/irrigation/StagedFile.h"
 #include "sleep.h"
 #include <string.h>
+#if defined(ARCH_ESP32)
+#include <esp_heap_caps.h>
+#endif
 
 // Default manual open duration when the user double-presses the station button (spec §5.2).
 static constexpr uint32_t DEFAULT_MANUAL_OPEN_S = 20 * 60; // 20 min
@@ -737,6 +740,17 @@ void IrrigationModule::handleCmdMaint(const meshtastic_MeshPacket &mp, const Hea
     auditEvent(AuditOrigin::PAINEL, AuditAction::TAMPER, cmd.durationMin > 0 ? 1 : 0, AuditResult::OK, mp.from, h.seq);
 }
 
+meshtastic_MeshPacket *IrrigationModule::newPacket(NodeNum to)
+{
+    meshtastic_MeshPacket *p = allocDataPacket();
+    if (!p) {
+        LOG_WARN("Irrigation: packet pool exhausted, message to 0x%08x not sent", to);
+        return nullptr;
+    }
+    p->to = to;
+    return p;
+}
+
 void IrrigationModule::sendAck(uint32_t to, uint32_t ackedSeq, uint8_t status, uint8_t reason)
 {
     Ack ack = {};
@@ -748,8 +762,9 @@ void IrrigationModule::sendAck(uint32_t to, uint32_t ackedSeq, uint8_t status, u
     ack.vbatCentiV = batteryCentiV();
     ack.configEpoch = settings.configEpoch;
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = to;
+    meshtastic_MeshPacket *p = newPacket(to);
+    if (!p)
+        return;
     p->decoded.payload.size = encodeAck(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, ack);
     if (!p->decoded.payload.size) {
         packetPool.release(p);
@@ -779,8 +794,9 @@ void IrrigationModule::handleResyncSeq(const meshtastic_MeshPacket &mp, const He
     reply.kind = 1;
     reply.lastSeq = seqTable.lastSeq(mp.from);
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = mp.from;
+    meshtastic_MeshPacket *p = newPacket(mp.from);
+    if (!p)
+        return;
     p->decoded.payload.size =
         (uint16_t)encodeResyncSeq(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, reply);
     if (!p->decoded.payload.size) {
@@ -840,8 +856,9 @@ void IrrigationModule::handlePingSurvey(const meshtastic_MeshPacket &mp, const H
     reply.latE7 = settings.latE7;
     reply.lonE7 = settings.lonE7;
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = mp.from;
+    meshtastic_MeshPacket *p = newPacket(mp.from);
+    if (!p)
+        return;
     p->decoded.payload.size =
         (uint16_t)encodePingSurvey(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, reply);
     if (!p->decoded.payload.size) {
@@ -893,8 +910,9 @@ void IrrigationModule::sendHeartbeat()
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN && i < IrrigationProto::HB_MAX_INPUTS; i++)
         hb.digitalInMode[i] = (uint8_t)settings.digitalInMode[i];
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST;
+    meshtastic_MeshPacket *p = newPacket(settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST);
+    if (!p)
+        return; // sem noteReported(): a mudança de sensor segue pendente p/ o próximo tick
     p->decoded.payload.size = encodeHeartbeat(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, hb);
     if (!p->decoded.payload.size) {
         packetPool.release(p);
@@ -1110,8 +1128,9 @@ void IrrigationModule::handleGetConfig(const meshtastic_MeshPacket &mp, const He
         sc.fragLen = (uint8_t)((totalLen - off > FRAG_DATA_MAX) ? FRAG_DATA_MAX : totalLen - off);
         sc.frag = blob + off;
 
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = mp.from;
+        meshtastic_MeshPacket *p = newPacket(mp.from);
+        if (!p)
+            return; // blob incompleto não serve: o requisitante pede de novo
         p->decoded.payload.size =
             (uint16_t)encodeSetConfig(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, sc);
         if (!p->decoded.payload.size) {
@@ -1167,15 +1186,16 @@ void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
 {
     _inputLastAction[i] = action;
     if (settings.boundGateway != 0) {
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = settings.boundGateway;
-        IrrigationProto::RemoteTrigger rt{i, action};
-        p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteTrigger(p->decoded.payload.bytes,
-                                                                                 sizeof(p->decoded.payload.bytes), ++txSeq, rt);
-        if (p->decoded.payload.size)
-            txPacket(p);
-        else
-            packetPool.release(p);
+        // Sem pacote: o fallback P2P armado abaixo ainda cobre o acionamento.
+        if (meshtastic_MeshPacket *p = newPacket(settings.boundGateway)) {
+            IrrigationProto::RemoteTrigger rt{i, action};
+            p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteTrigger(
+                p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, rt);
+            if (p->decoded.payload.size)
+                txPacket(p);
+            else
+                packetPool.release(p);
+        }
     }
     if (settings.btnFallbackNode[i] != 0) {
         _fallback.setWindow(settings.remoteFallbackMs ? settings.remoteFallbackMs : REMOTE_FALLBACK_DEFAULT_MS);
@@ -1183,8 +1203,23 @@ void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
     }
 }
 
+void IrrigationModule::logMemory()
+{
+#if defined(ARCH_ESP32)
+    // Primeiro registro ~1 min após o boot, já com tudo alocado; depois de hora em hora.
+    if (Throttle::isWithinTimespanMs(lastMemLogMs, memLogged ? 3600000u : 60000u))
+        return;
+    lastMemLogMs = millis();
+    memLogged = true;
+    constexpr uint32_t CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    LOG_INFO("Irrigation memory: heap free=%u min=%u, loop stack min free=%u bytes", (unsigned)heap_caps_get_free_size(CAPS),
+             (unsigned)heap_caps_get_minimum_free_size(CAPS), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+#endif
+}
+
 int32_t IrrigationModule::runOnce()
 {
+    logMemory();
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
     portalApLoop(millis());
 #endif
@@ -1255,21 +1290,20 @@ int32_t IrrigationModule::runOnce()
         // owner.short_name declared as extern meshtastic_User& in NodeDB.h; available via main.h include chain.
         pa.nameLen = (uint8_t)strnlen(owner.short_name, (sizeof(pa.name) - 1));
         memcpy(pa.name, owner.short_name, pa.nameLen);
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = NODENUM_BROADCAST;
-        p->decoded.payload.size =
-            (uint16_t)encodePairAnnounce(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, pa);
-        if (p->decoded.payload.size)
-            txPacket(p);
-        else
-            packetPool.release(p);
+        if (meshtastic_MeshPacket *p = newPacket(NODENUM_BROADCAST)) { // sem pacote: o próximo anúncio da janela cobre
+            p->decoded.payload.size =
+                (uint16_t)encodePairAnnounce(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, pa);
+            if (p->decoded.payload.size)
+                txPacket(p);
+            else
+                packetPool.release(p);
+        }
     }
 
     // §8.9: flush do mini-log com debounce de 60 s — preserva flash e sobrevive a reboot.
     // Roda antes do branch de papel para garantir flush em qualquer configuração.
     if (auditDirty && millis() - lastAuditSaveMs >= 60000) {
-        saveAuditLog();
-        auditDirty = false;
+        auditDirty = !saveAuditLog(); // falhou (ex.: sem RAM): tenta de novo em 60 s
         lastAuditSaveMs = millis();
     }
 
@@ -1381,8 +1415,12 @@ int32_t IrrigationModule::runOnce()
                                 : (rtAction == RT_ACTION_CLOSE) ? 0u
                                                                 : IrrigationProto::ACTION_TOGGLE;
             const uint16_t durS = cmdAction ? btnFallbackDurationS(settings, i) : 0;
-            meshtastic_MeshPacket *p = allocDataPacket();
-            p->to = settings.btnFallbackNode[i];
+            meshtastic_MeshPacket *p = newPacket(settings.btnFallbackNode[i]);
+            if (!p) {
+                // Não rearma: um toggle atrasado surpreenderia o operador. O LED de falha pede nova tentativa.
+                beginCmdFeedback(LedPatternController::Mode::CMD_FAIL);
+                continue;
+            }
             uint32_t seq = ++txSeq;
             if (kind == 1) {
                 IrrigationProto::CmdGpo c{settings.btnFallbackOutId[i], cmdAction, durS};
@@ -1456,18 +1494,24 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
     memcpy(g.channelName, chName, g.nameLen);
     g.gatewayId = nodeDB->getNodeNum();
 
+    const bool wasAllowed = allowlist.contains(mp.from); // re-pareamento: o rollback não pode revogar quem já entrou
     if (!allowlist.add(mp.from)) {
         LOG_ERROR("Irrigation: allowlist full, refusing grant to 0x%08x", mp.from);
         return;
     }
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = mp.from;
+    meshtastic_MeshPacket *p = newPacket(mp.from);
+    if (!p) {
+        if (!wasAllowed)
+            allowlist.remove(mp.from); // rollback: grant não foi enviado
+        return;
+    }
     p->channel = mp.channel; // responde no canal do anúncio: o nó de fábrica não tem a PSK primária
     p->decoded.payload.size =
         (uint16_t)encodePairGrant(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, g);
     if (!p->decoded.payload.size) {
         packetPool.release(p);
-        allowlist.remove(mp.from); // rollback: grant não foi enviado
+        if (!wasAllowed)
+            allowlist.remove(mp.from); // rollback: grant não foi enviado
         return;
     }
     txPacket(p);
@@ -1658,8 +1702,9 @@ void IrrigationModule::svcEmitProbe()
     svc->clearScan();
     PingSurvey probe = {};
     probe.kind = 0; // PROBE
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = NODENUM_BROADCAST;
+    meshtastic_MeshPacket *p = newPacket(NODENUM_BROADCAST);
+    if (!p)
+        return;
     uint16_t sz =
         (uint16_t)encodePingSurvey(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, probe);
     if (!sz) {
@@ -1684,8 +1729,9 @@ void IrrigationModule::emitSurveyBeacon()
     b.latE7 = surveyBeacon.hasCoord() ? surveyBeacon.latE7() : 0;
     b.lonE7 = surveyBeacon.hasCoord() ? surveyBeacon.lonE7() : 0;
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = NODENUM_BROADCAST;
+    meshtastic_MeshPacket *p = newPacket(NODENUM_BROADCAST);
+    if (!p)
+        return;
     uint16_t sz = (uint16_t)encodePingSurvey(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, b);
     if (!sz) {
         packetPool.release(p);
@@ -1722,34 +1768,37 @@ void IrrigationModule::clearSurveyLog()
     surveyLog.clear();
 }
 
-void IrrigationModule::svcSendResyncRequest(uint32_t node)
+bool IrrigationModule::svcSendResyncRequest(uint32_t node)
 {
     ResyncSeq req = {};
     req.kind = 0; // REQUEST
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = node;
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p)
+        return false;
     uint16_t sz = (uint16_t)encodeResyncSeq(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, req);
     if (!sz) {
         packetPool.release(p);
-        return;
+        return false;
     }
     p->decoded.payload.size = sz;
     setServiceFlag(p->decoded.payload.bytes, p->decoded.payload.size);
     txPacket(p);
+    return true;
 }
 
 void IrrigationModule::svcExportToConsole()
 {
     if (!svc)
         return;
-    static char buf[4096];
-    size_t n = svc->getVault().exportEnvelope(buf, sizeof buf);
-    if (!n) {
-        LOG_WARN("Irrigation SERVICO: vault export overflow");
-        return;
-    }
-    buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
-    LOG_INFO("Irrigation SERVICO VAULT EXPORT: %s", buf);
+    // Uma linha por pedaço (concatenar na ordem): nenhum buffer do tamanho do cofre fica em RAM.
+    auto toLog = [](void *, const char *data, size_t n) -> bool {
+        constexpr size_t LINE = 120;
+        for (size_t off = 0; off < n; off += LINE)
+            LOG_INFO("Irrigation SERVICO VAULT EXPORT: %.*s", (int)(n - off < LINE ? n - off : LINE), data + off);
+        return true;
+    };
+    if (!svc->getVault().exportEnvelope(nullptr, toLog))
+        LOG_WARN("Irrigation SERVICO: vault export incomplete");
 }
 
 // ── Fase 8c — portal do device SERVICO (§11.8): accessors dirigidos pelos endpoints ──
@@ -1763,11 +1812,9 @@ size_t IrrigationModule::svcPortalListClients(char *buf, size_t cap)
 {
     if (!svc)
         return 0;
-    IrrigationService::LightProfile cs[16];
-    size_t n = svc->getVault().listClients(cs, 16);
     char active[32] = {0};
     svc->getVault().activeId(active, sizeof active);
-    return IrrigationWeb::buildClientList(cs, n, active, buf, cap);
+    return IrrigationWeb::buildClientList(svc->getVault(), active, buf, cap);
 }
 
 bool IrrigationModule::svcPortalSelect(const char *id)
@@ -1804,8 +1851,9 @@ bool IrrigationModule::svcPortalReadConfig(uint32_t node)
     svcReadNode = node;
     svcReadReady = false;
     reasm.reset();
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = node;
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p)
+        return false;
     p->decoded.payload.size =
         (uint16_t)encodeGetConfig(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq);
     if (!p->decoded.payload.size) {
@@ -1879,8 +1927,9 @@ bool IrrigationModule::svcPortalWriteConfig(const IrrigationWeb::NodeConfigReq &
         uint16_t off = (uint16_t)i * FRAG_DATA_MAX;
         sc.fragLen = (uint8_t)((totalLen - off > FRAG_DATA_MAX) ? FRAG_DATA_MAX : (uint8_t)(totalLen - off));
         sc.frag = raw + off;
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = req.node;
+        meshtastic_MeshPacket *p = newPacket(req.node);
+        if (!p)
+            return false; // blob incompleto: a estação descarta e o operador reenvia
         p->decoded.payload.size =
             (uint16_t)encodeSetConfig(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, sc);
         if (!p->decoded.payload.size) {
@@ -1901,8 +1950,9 @@ bool IrrigationModule::svcPortalNodeAction(const IrrigationWeb::NodeAction &a)
     switch (a.action) {
     case IrrigationWeb::SvcAction::PULSE: {
         CmdValvula cv{a.valveOrZoneId, 1, a.durationS}; // abrir por durationS (pulso)
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = a.node;
+        meshtastic_MeshPacket *p = newPacket(a.node);
+        if (!p)
+            return false;
         p->decoded.payload.size =
             (uint16_t)encodeCmdValvula(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, cv);
         if (!p->decoded.payload.size) {
@@ -1916,8 +1966,9 @@ bool IrrigationModule::svcPortalNodeAction(const IrrigationWeb::NodeAction &a)
     }
     case IrrigationWeb::SvcAction::ZONE: {
         RemoteCmd rc{a.valveOrZoneId, (uint8_t)(a.open ? 1 : 0), a.durationS};
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = a.node;
+        meshtastic_MeshPacket *p = newPacket(a.node);
+        if (!p)
+            return false;
         p->decoded.payload.size =
             (uint16_t)encodeRemoteCmd(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, rc);
         if (!p->decoded.payload.size) {
@@ -1930,7 +1981,8 @@ bool IrrigationModule::svcPortalNodeAction(const IrrigationWeb::NodeAction &a)
         return true;
     }
     case IrrigationWeb::SvcAction::RESYNC:
-        svcSendResyncRequest(a.node); // 8b (carimba FLAG_FROM_SERVICE)
+        if (!svcSendResyncRequest(a.node)) // 8b (carimba FLAG_FROM_SERVICE)
+            return false;
         svc->logService("resync", a.node, gwTimeAdopted());
         return true;
     case IrrigationWeb::SvcAction::APPROVE_PAIR:
@@ -1949,11 +2001,11 @@ size_t IrrigationModule::svcPortalBuildLog(char *buf, size_t cap)
     return IrrigationWeb::buildServiceLog(svcStore->logReader(), 100, buf, cap);
 }
 
-size_t IrrigationModule::svcPortalExport(char *buf, size_t cap)
+bool IrrigationModule::svcPortalExport(void *ctx, ChunkSink sink)
 {
     if (!svc)
-        return 0;
-    return svc->getVault().exportEnvelope(buf, cap); // envelope multi-cliente (plaintext, §11.7)
+        return false;
+    return svc->getVault().exportEnvelope(ctx, sink); // envelope multi-cliente (plaintext, §11.7)
 }
 
 bool IrrigationModule::svcPortalImport(const char *json, size_t n, bool replace, char *err, size_t errCap)
@@ -1978,18 +2030,44 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
 {
     if (!gwIsGateway())
         return 0;
+    // Envelope multi-cliente de 1 cliente (formato de import do cofre §11.7), montado direto em `buf`.
+    static const char PREFIX[] = "{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":[";
+    static const char SUFFIX[] = "]}";
+    constexpr size_t PRE = sizeof(PREFIX) - 1;
+    if (cap <= PRE + sizeof(SUFFIX))
+        return 0;
+
+    // Bloco temporário com os sub-arrays um após o outro. Basta `cap`: a soma deles tem de caber em `buf`.
+    char *work = (char *)malloc(cap);
+    if (!work) {
+        LOG_WARN("Irrigation GW: no RAM to build backup");
+        return 0;
+    }
+    char *next = work;
+    size_t left = cap;
+    bool ok = true;
+    // Guarda o sub-array de n bytes recém-escrito em `next`; n == 0 = não coube (tabela vazia dá "[]").
+    auto keep = [&](size_t n) -> const char * {
+        if (!ok || n == 0) {
+            ok = false;
+            return "";
+        }
+        const char *s = next;
+        next += n + 1; // + NUL
+        left -= n + 1;
+        return s;
+    };
     // Sub-arrays de config via os builders existentes do painel (DRY, Fase 5a-7b).
-    static char zonasB[900], progB[800], interB[700], grupB[700], niveisB[512], remoteB[512];
-    IrrigationWeb::buildZones(gateway.zones, zonasB, sizeof zonasB);
-    IrrigationWeb::buildPrograms(gateway.scheduler, progB, sizeof progB);
-    IrrigationWeb::buildInterlocks(gateway.interlocks, interB, sizeof interB);
-    IrrigationWeb::buildGroups(gateway.groups, grupB, sizeof grupB);
-    IrrigationWeb::buildLevelControls(gateway.levels, niveisB, sizeof niveisB);
-    IrrigationWeb::buildRemote(remoteB, sizeof remoteB, gateway.remoteButtons, gateway.zones);
+    const char *zonasB = keep(IrrigationWeb::buildZones(gateway.zones, next, left));
+    const char *progB = keep(IrrigationWeb::buildPrograms(gateway.scheduler, next, left));
+    const char *interB = keep(IrrigationWeb::buildInterlocks(gateway.interlocks, next, left));
+    const char *grupB = keep(IrrigationWeb::buildGroups(gateway.groups, next, left));
+    const char *niveisB = keep(IrrigationWeb::buildLevelControls(gateway.levels, next, left));
+    const char *remoteB = keep(IrrigationWeb::buildRemote(next, left, gateway.remoteButtons, gateway.zones));
     // estacoes[] + snapshot_epoch{} a partir do registro de estações.
-    static char estB[2048], epoB[600];
+    const char *estB, *epoB;
     {
-        IrrigationWeb::JsonWriter w(estB, sizeof estB);
+        IrrigationWeb::JsonWriter w(next, left);
         w.beginArray();
         for (size_t i = 0; i < gateway.stations.count(); i++) {
             const StationEntry *s = gateway.stations.nodeAt(i);
@@ -2013,10 +2091,10 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
             w.endObject();
         }
         w.endArray();
-        w.done();
+        estB = keep(w.done());
     }
     {
-        IrrigationWeb::JsonWriter w(epoB, sizeof epoB);
+        IrrigationWeb::JsonWriter w(next, left);
         w.beginObject();
         for (size_t i = 0; i < gateway.stations.count(); i++) {
             const StationEntry *s = gateway.stations.nodeAt(i);
@@ -2027,7 +2105,12 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
             w.keyNum(no, (int64_t)s->desiredEpoch);
         }
         w.endObject();
-        w.done();
+        epoB = keep(w.done());
+    }
+    if (!ok) {
+        free(work);
+        LOG_WARN("Irrigation GW: backup does not fit in %u bytes", (unsigned)cap);
+        return 0;
     }
     // PSK do canal primário → base64.
     const meshtastic_ChannelSettings &prim = channels.getPrimary();
@@ -2051,29 +2134,22 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
     s.sensorNamesJson = "[]"; // nomes de sensor: follow-up (sem builder dedicado)
     s.niveisJson = niveisB;
     s.remoteButtonsJson = remoteB;
-    static char clientB[6144];
-    size_t cn = IrrigationService::buildClientBackup(s, clientB, sizeof clientB);
+    memcpy(buf, PREFIX, PRE);
+    // Reserva o sufixo: cn + NUL cabem em cap - PRE - 2, logo o "]}" + NUL cabe sempre.
+    size_t cn = IrrigationService::buildClientBackup(s, buf + PRE, cap - PRE - (sizeof(SUFFIX) - 1));
+    free(work);
     if (!cn)
         return 0;
-    clientB[cn < sizeof clientB ? cn : sizeof clientB - 1] = 0;
-    // Envelope multi-cliente de 1 cliente (formato de import do cofre §11.7).
-    IrrigationWeb::JsonWriter w(buf, cap);
-    w.beginObject();
-    w.keyStr("fmt", "irrig-vault");
-    w.keyNum("version", 1);
-    w.key("clients");
-    w.beginArray();
-    w.raw(clientB);
-    w.endArray();
-    w.endObject();
-    return w.done();
+    memcpy(buf + PRE + cn, SUFFIX, sizeof(SUFFIX)); // inclui o NUL
+    return PRE + cn + sizeof(SUFFIX) - 1;
 }
 
 void IrrigationModule::sendEvento(uint8_t code, uint32_t arg)
 {
     Evento ev = {code, arg};
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST;
+    meshtastic_MeshPacket *p = newPacket(settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST);
+    if (!p)
+        return;
     p->decoded.payload.size =
         (uint16_t)encodeEvento(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, ev);
     if (!p->decoded.payload.size) {
@@ -2194,7 +2270,8 @@ void IrrigationModule::onButtonEvent(ButtonGestureDetector::Event ev)
 void IrrigationModule::beginCmdFeedback(LedPatternController::Mode m)
 {
     _cmdFeedbackMode = m;
-    _cmdFeedbackUntilMs = millis() + (m == LedPatternController::Mode::CMD_INFLIGHT ? 7000u : 4000u);
+    _cmdFeedbackSinceMs = millis();
+    _cmdFeedbackActive = true;
 }
 
 void IrrigationModule::resolveZoneFeedback(uint8_t zoneId, bool ok)
@@ -2209,7 +2286,9 @@ void IrrigationModule::refreshLedMode()
     uint16_t vbat = batteryCentiV();
     // Janela transiente de feedback de comando, priorizada acima da cadeia normal —
     // mas segurança (PAIRING / BATTERY_SOS) ainda tem precedência.
-    if ((int32_t)(millis() - _cmdFeedbackUntilMs) < 0) {
+    if (_cmdFeedbackActive && Throttle::hasElapsed(_cmdFeedbackSinceMs, _cmdFeedbackMode == Mode::CMD_INFLIGHT ? 7000u : 4000u))
+        _cmdFeedbackActive = false; // desarma de vez: um prazo antigo não volta a valer com o millis() alto
+    if (_cmdFeedbackActive) {
         bool pairing = (stationPairing.state() == StationPairing::State::WINDOW || gatewayPairing.windowOpen());
         bool battSos = (vbat != 0 && vbat < settings.vbatMinAbrirCentiV);
         if (!pairing && !battSos) {
@@ -2275,16 +2354,26 @@ void IrrigationModule::auditEvent(AuditOrigin o, AuditAction a, uint8_t target, 
 
 bool IrrigationModule::loadAuditLog()
 {
-    uint8_t raw[8 + AUDIT_CAP * 16 + 4];
-    size_t n = stagedFileLoad(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, sizeof(raw));
-    return n > 0 && audit.deserialize(raw, n);
+    constexpr size_t CAP = 8 + AUDIT_CAP * 16 + 4; // heap: 1,6 KB pesa na pilha de 8 KB do loopTask
+    uint8_t *raw = (uint8_t *)malloc(CAP);
+    if (!raw)
+        return false;
+    size_t n = stagedFileLoad(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, CAP);
+    bool ok = n > 0 && audit.deserialize(raw, n);
+    free(raw);
+    return ok;
 }
 
 bool IrrigationModule::saveAuditLog()
 {
-    uint8_t raw[8 + AUDIT_CAP * 16 + 4];
-    size_t n = audit.serialize(raw, sizeof(raw));
-    return flashWriter.save(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, n);
+    constexpr size_t CAP = 8 + AUDIT_CAP * 16 + 4;
+    uint8_t *raw = (uint8_t *)malloc(CAP);
+    if (!raw)
+        return false;
+    size_t n = audit.serialize(raw, CAP);
+    bool ok = flashWriter.save(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, n);
+    free(raw);
+    return ok;
 }
 
 void IrrigationModule::reserveTxSeq()
@@ -2806,8 +2895,18 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
         return usedSeq;
     }
 
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = node;
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p) {
+        // Nem todo chamador trata o 0: avisa aqui, sem repetir enquanto houver alerta igual pendente.
+        bool known = false;
+        for (size_t i = 0; i < gateway.alerts.count() && !known; i++) {
+            const Alert &al = gateway.alerts.at(i);
+            known = !al.acked && al.type == AlertType::CMD_FAIL && al.node == node && al.arg == zoneId;
+        }
+        if (!known)
+            gateway.alerts.push({AlertType::CMD_FAIL, node, zoneId, millis()});
+        return 0;
+    }
     uint32_t usedSeq = ++txSeq; // mesmo seq p/ CmdGpo/CmdValvula e o tracker.track abaixo
     if (tipo == 1) {
         CmdGpo cmd = {};
@@ -2848,8 +2947,9 @@ void IrrigationModule::gwSendMaintWindow(uint32_t node, uint16_t minutes)
 {
     CmdMaint cmd = {};
     cmd.durationMin = minutes;
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = node;
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p)
+        return;
     p->decoded.payload.size =
         (uint16_t)encodeCmdMaint(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, cmd);
     if (!p->decoded.payload.size) {
@@ -3190,7 +3290,7 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         if (c.atMs != 0)
             gateway.alerts.ackMatch(c.node, (AlertType)c.alertType, c.arg, c.atMs); // ack por-alerta (botão)
         else
-            lastAckAllMs = millis(); // sem identidade ⇒ reconhecer todos (legado)
+            gateway.alerts.ackAll(); // sem identidade ⇒ reconhecer todos (legado)
         return true;
     }
     const Zone *z = gateway.zones.byId(c.zoneId);
@@ -3212,15 +3312,13 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         // Fase 7b: zona de grupo vai pelo motor (bomba + coreografia), não válvula direta.
         if (routeZoneToGroup(z->id, true, dur))
             return true;
-        gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts);
-        return true;
+        return gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
     }
     if (c.kind == K::CLOSE) {
         if (routeZoneToGroup(z->id, false, 0))
             return true;
         gateway.openGate.release(z->id); // balanceia a contagem de simultaneidade (no-op se não estava aberta)
-        gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1);
-        return true;
+        return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1) != 0;
     }
     return false;
 }
@@ -3273,6 +3371,7 @@ bool IrrigationModule::gwRemoveStation(uint32_t node)
             epochCooldowns[i].node = 0;
             epochCooldowns[i].lastMs = 0;
         }
+    gateway.monitor.remove(node); // libera o slot de silêncio/bateria para outra estação
     saveGatewayState();
     return true;
 }
@@ -3294,8 +3393,7 @@ bool IrrigationModule::gwStationPulse(const IrrigationWeb::StationPulseReq &r)
         }
     }
     uint8_t attempts = e->retries > 0 ? e->retries : 3;
-    gwSendValveCmd(r.node, r.index, r.tipo, 1 /*abrir*/, r.durationS, 0 /*sem zona*/, attempts);
-    return true;
+    return gwSendValveCmd(r.node, r.index, r.tipo, 1 /*abrir*/, r.durationS, 0 /*sem zona*/, attempts) != 0;
 }
 
 // --- Serviço do portal de campo (Fase 5b). Role-agnóstico. ---
@@ -3498,7 +3596,7 @@ void IrrigationModule::portalFactoryReset()
 
 size_t IrrigationModule::gwBuildAlerts(char *buf, size_t cap)
 {
-    return IrrigationWeb::buildAlerts(gateway.alerts, millis(), lastAckAllMs, buf, cap);
+    return IrrigationWeb::buildAlerts(gateway.alerts, millis(), buf, cap);
 }
 
 // ---------------------------------------------------------------------------
@@ -3566,6 +3664,7 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
         }
         const StationEntry *st = gateway.stations.byNode(z->node);
         uint8_t attempts = (st && st->retries > 0) ? st->retries : 3;
+        bool sent;
         if (c.action == 1) {
             // Fase 6b: bloqueia abertura via portal se intertravamento está ativo para esta zona.
             if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada) {
@@ -3579,19 +3678,19 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::ABRIR, c.zoneId, AuditResult::OK);
                 return true;
             }
-            gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts);
+            sent = gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
         } else {
             if (routeZoneToGroup(z->id, false, 0)) {
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::FECHAR, c.zoneId, AuditResult::OK);
                 return true;
             }
             gateway.openGate.release(z->id); // balanceia a contagem de simultaneidade (no-op se não estava aberta)
-            gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1);
+            sent = gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1) != 0;
         }
         // §8.9: audita comando de rede via portal (gateway aplica localmente).
-        auditEvent(AuditOrigin::PORTAL_CAMPO, c.action == 1 ? AuditAction::ABRIR : AuditAction::FECHAR,
-                   c.zoneId, AuditResult::OK);
-        return true;
+        auditEvent(AuditOrigin::PORTAL_CAMPO, c.action == 1 ? AuditAction::ABRIR : AuditAction::FECHAR, c.zoneId,
+                   sent ? AuditResult::OK : AuditResult::NACK);
+        return sent;
     }
     // Nó de campo: encaminha ao gateway vinculado por rádio.
     if (settings.boundGateway == 0) {
@@ -3603,13 +3702,14 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
     m.zoneId = c.zoneId;
     m.action = c.action;
     m.durationS = c.durationS;
-    meshtastic_MeshPacket *p = allocDataPacket();
-    p->to = settings.boundGateway;
-    p->decoded.payload.size =
-        (uint16_t)IrrigationProto::encodeRemoteCmd(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, m);
-    if (!p->decoded.payload.size) {
-        packetPool.release(p);
-        // §8.9: falha de encode = rejeição local.
+    meshtastic_MeshPacket *p = newPacket(settings.boundGateway);
+    if (p)
+        p->decoded.payload.size =
+            (uint16_t)IrrigationProto::encodeRemoteCmd(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, m);
+    if (!p || !p->decoded.payload.size) {
+        if (p)
+            packetPool.release(p);
+        // §8.9: falha de encode ou pool esgotado = rejeição local.
         auditEvent(AuditOrigin::PORTAL_CAMPO, c.action == 1 ? AuditAction::ABRIR : AuditAction::FECHAR,
                    c.zoneId, AuditResult::NACK);
         return false;
@@ -3771,7 +3871,8 @@ void IrrigationModule::gwTick()
                         gateway.groupEngine.setDesired(hg->id, z->id, false, 0);
                     } else {
                         // Borda de subida: envia FECHAR direto (zona não agrupada).
-                        gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, INTERLOCK_CLOSE_ATTEMPTS);
+                        if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, INTERLOCK_CLOSE_ATTEMPTS))
+                            continue; // nada foi enviado: a borda segue aberta e o próximo tick tenta de novo
                     }
                     auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::FECHAR, z->id, AuditResult::OK, z->node);
                     interlockClosedMask[byteIdx] |= bitMask;
@@ -3923,8 +4024,12 @@ void IrrigationModule::gwTick()
             break;
         if (r.what == CommandTracker::Retry::What::RESEND) {
             LOG_DEBUG("Irrigation GW: RESEND node=0x%08x zone=%u attempts_left=%u", r.node, r.zoneId, r.attemptsLeft);
-            meshtastic_MeshPacket *p = allocDataPacket();
-            p->to = r.node;
+            meshtastic_MeshPacket *p = newPacket(r.node);
+            if (!p) {
+                // Conta como tentativa perdida no ar: tenta em 8 s e, esgotando, cai no FAILED abaixo.
+                gateway.tracker.retrack(++txSeq, r, millis());
+                continue;
+            }
             if (r.tipo == 1) {
                 CmdGpo cmd = {};
                 cmd.gpoId = r.index;
@@ -3944,6 +4049,8 @@ void IrrigationModule::gwTick()
             } else {
                 txPacket(p);
                 gateway.tracker.retrack(txSeq, r, millis());
+                // O ACK do reenvio traz o seq novo: sem isto o motor não o reconhece e o grupo trava.
+                gateway.groupEngine.noteSent(r.node, r.zoneId, r.action, txSeq);
             }
         } else { // FAILED
             LOG_WARN("Irrigation GW: CMD_FAIL node=0x%08x zone=%u — alerting", r.node, r.zoneId);
@@ -4080,8 +4187,9 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
             uint16_t off = (uint16_t)i * FRAG_DATA_MAX;
             sc.fragLen = (uint8_t)((totalLen - off > FRAG_DATA_MAX) ? FRAG_DATA_MAX : (uint8_t)(totalLen - off));
             sc.frag = blob + off;
-            meshtastic_MeshPacket *p = allocDataPacket();
-            p->to = node;
+            meshtastic_MeshPacket *p = newPacket(node);
+            if (!p)
+                return; // epoch continua atrasado: o próximo HB/ACK após o cooldown reenvia tudo
             p->decoded.payload.size =
                 (uint16_t)encodeSetConfig(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, sc);
             if (!p->decoded.payload.size) {
@@ -4094,8 +4202,9 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
     } else if (remoteEpoch > entry->desiredEpoch) {
         // Estação está à frente do desejado: solicita GET_CONFIG para adotar.
         epochCooldowns[slot].lastMs = now;
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = node;
+        meshtastic_MeshPacket *p = newPacket(node);
+        if (!p)
+            return;
         p->decoded.payload.size = (uint16_t)encodeGetConfig(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq);
         if (!p->decoded.payload.size) {
             packetPool.release(p);
@@ -4213,7 +4322,8 @@ void IrrigationModule::handleGwHeartbeat(const meshtastic_MeshPacket &mp, const 
 
     // Alertas de bateria e reboot via StationMonitor.
     Alert monAlerts[3];
-    int cnt = gateway.monitor.onHeartbeat(mp.from, hb.vbatCentiV, hb.rebootCount, millis(), monAlerts);
+    int cnt = gateway.monitor.onHeartbeat(mp.from, hb.vbatCentiV, hb.rebootCount, millis(), monAlerts,
+                                          gateway.stations.byNode(mp.from) != nullptr);
     for (int i = 0; i < cnt; i++)
         gateway.alerts.push(monAlerts[i]);
 
@@ -4586,7 +4696,12 @@ void IrrigationModule::_ledCacheSet(uint32_t node, uint8_t states)
         _ledCache[_ledCacheCount].node = node;
         _ledCache[_ledCacheCount].states = states;
         _ledCacheCount++;
+        return;
     }
+    // Cheio de nós antigos: recicla em rodízio; sem slot, o nó novo receberia REMOTE_LED a cada tick.
+    _ledCache[_ledCacheNext].node = node;
+    _ledCache[_ledCacheNext].states = states;
+    _ledCacheNext = (_ledCacheNext + 1) % LED_CACHE_MAX;
 }
 
 void IrrigationModule::applyLocalRemoteLeds(uint8_t states)
@@ -4638,13 +4753,14 @@ void IrrigationModule::gwPushRemoteLed()
         uint8_t prev = _ledCacheLookup(acc[j].node);
         if (prev != 0xFF && prev == acc[j].states)
             continue; // sem mudança
-        _ledCacheSet(acc[j].node, acc[j].states);
         if (acc[j].node == nodeDB->getNodeNum()) {
+            _ledCacheSet(acc[j].node, acc[j].states);
             applyLocalRemoteLeds(acc[j].states);
             continue;
         }
-        meshtastic_MeshPacket *p = allocDataPacket();
-        p->to = acc[j].node;
+        meshtastic_MeshPacket *p = newPacket(acc[j].node);
+        if (!p)
+            continue; // fora do cache: o próximo tick reenvia
         IrrigationProto::RemoteLed rl;
         rl.ledStates = acc[j].states;
         p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteLed(
@@ -4653,7 +4769,8 @@ void IrrigationModule::gwPushRemoteLed()
             packetPool.release(p);
             continue;
         }
-        txPacket(p);
+        if (txPacket(p))
+            _ledCacheSet(acc[j].node, acc[j].states);
     }
 }
 

@@ -12,26 +12,28 @@ class SurveyBeacon
     {
         on = true;
         intervalMs = (uint32_t)intervalS * 1000;
-        expireAtMs = nowMs + (uint32_t)timeoutS * 1000;
-        nextEmitMs = nowMs; // primeiro beacon imediato
+        startMs = nowMs;
+        timeoutMs = (uint32_t)timeoutS * 1000;
+        nextEmitAfterMs = 0; // primeiro beacon imediato
         lat = latE7v;
         lon = lonE7v;
         coord = hasCoordV;
     }
     void stop() { on = false; }
-    bool active(uint32_t nowMs) const { return on && nowMs < expireAtMs; }
+    bool active(uint32_t nowMs) const { return on && (uint32_t)(nowMs - startMs) < timeoutMs; }
     // true no máximo 1×/intervalo enquanto ativo; avança o cronograma; auto-para no timeout.
     bool tick(uint32_t nowMs)
     {
         if (!on)
             return false;
-        if (nowMs >= expireAtMs) {
+        const uint32_t elapsed = nowMs - startMs; // sem sinal: vale também na virada do millis()
+        if (elapsed >= timeoutMs) {
             on = false;
             return false;
         }
-        if (nowMs < nextEmitMs)
+        if (elapsed < nextEmitAfterMs)
             return false;
-        nextEmitMs += intervalMs ? intervalMs : 1000;
+        nextEmitAfterMs += intervalMs ? intervalMs : 1000;
         return true;
     }
     int32_t latE7() const { return lat; }
@@ -40,7 +42,7 @@ class SurveyBeacon
 
   private:
     bool on = false;
-    uint32_t nextEmitMs = 0, expireAtMs = 0, intervalMs = 0;
+    uint32_t startMs = 0, timeoutMs = 0, nextEmitAfterMs = 0, intervalMs = 0; // prazos relativos a startMs
     int32_t lat = 0, lon = 0;
     bool coord = false;
 };

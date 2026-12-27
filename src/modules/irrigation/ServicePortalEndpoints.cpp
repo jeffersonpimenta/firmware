@@ -87,19 +87,14 @@ static void hSvcScanGet(HTTPRequest *req, HTTPResponse *res)
     (void)req;
     if (!svcGuard(res))
         return;
-    char *buf = (char *)malloc(4096);
-    if (!buf) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    if (!irrigationModule->svcPortalScanResults(sb.data(), sb.size())) {
         res->setStatusCode(500);
         return;
     }
-    size_t n = irrigationModule->svcPortalScanResults(buf, 4096);
-    if (!n) {
-        free(buf);
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
-    free(buf);
+    sendJson(res, sb.data());
 }
 
 // ── Aba Rede — leitura/escrita de config ─────────────────────────────────────
@@ -127,53 +122,44 @@ static void hSvcConfigRead(HTTPRequest *req, HTTPResponse *res) // POST {node}
         sendJson(res, "{\"pending\":true}", 202);
         return;
     }
-    char *buf = (char *)malloc(3072);
-    if (!buf) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    if (!irrigationModule->svcPortalGetReadConfig(sb.data(), sb.size())) {
         res->setStatusCode(500);
         return;
     }
-    size_t n = irrigationModule->svcPortalGetReadConfig(buf, 3072);
-    if (!n) {
-        free(buf);
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
-    free(buf);
+    sendJson(res, sb.data());
 }
 
 static void hSvcConfigWrite(HTTPRequest *req, HTTPResponse *res) // POST {node,route,config}
 {
     if (!svcGuard(res))
         return;
-    char *body = (char *)malloc(3072);
-    if (!body) {
-        res->setStatusCode(500);
-        return;
-    }
-    size_t nb = readBody(req, body, 3072);
-    // node p/ semear os campos geridos do último blob lido (magic/role/boundGateway/epoch),
-    // que o editor NÃO edita — sem semente, a escrita zeraria boundGateway/epoch.
-    char nodeStr[16] = {0};
-    {
-        JsonReader rd(body, nb);
-        rd.getStr("node", nodeStr, sizeof nodeStr);
-    }
-    uint32_t node = IrrigationService::parseNodeHex(nodeStr);
     NodeConfigReq cr;
-    if (!irrigationModule->svcPortalSeedConfig(node, cr.config)) {
-        free(body);
-        sendJson(res, "{\"errors\":[\"leia a config do no primeiro\"]}", 409);
-        return;
-    }
-    ParseResult pr = parseNodeConfigReq(body, nb, cr);
-    if (!pr.ok) {
-        free(body);
-        sendParseErrors(res, pr);
-        return;
+    {
+        ScratchBuffer sb; // liberado antes de svcPortalWriteConfig, que grava no log de serviço
+        if (!scratchOk(sb, res))
+            return;
+        size_t nb = readBody(req, sb.data(), sb.size());
+        if (!bodyOk(req, res, sb.size()))
+            return;
+        // node p/ semear os campos geridos do último blob lido (magic/role/boundGateway/epoch),
+        // que o editor NÃO edita - sem semente, a escrita zeraria boundGateway/epoch.
+        char nodeStr[16] = {0};
+        JsonReader(sb.data(), nb).getStr("node", nodeStr, sizeof nodeStr);
+        uint32_t node = IrrigationService::parseNodeHex(nodeStr);
+        if (!irrigationModule->svcPortalSeedConfig(node, cr.config)) {
+            sendJson(res, "{\"errors\":[\"leia a config do no primeiro\"]}", 409);
+            return;
+        }
+        ParseResult pr = parseNodeConfigReq(sb.data(), nb, cr);
+        if (!pr.ok) {
+            sendParseErrors(res, pr);
+            return;
+        }
     }
     bool ok = irrigationModule->svcPortalWriteConfig(cr);
-    free(body);
     sendJson(res,
              ok ? "{\"ok\":true}" : "{\"errors\":[\"escrita rejeitada (rota via-gateway nao suportada; use direta)\"]}",
              ok ? 200 : 400);
@@ -225,24 +211,20 @@ static void hSvcExport(HTTPRequest *req, HTTPResponse *res)
     (void)req;
     if (!svcGuard(res))
         return;
-    const size_t cap = 32768; // teto do envelope multi-cliente (plaintext); overflow → 500
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        res->setStatusCode(500);
-        return;
-    }
-    size_t n = irrigationModule->svcPortalExport(buf, cap);
-    if (!n) {
-        free(buf);
-        sendJson(res, "{\"errors\":[\"export overflow (>32KB)\"]}", 500);
-        return;
-    }
+    // Cabeçalhos antes do 1º pedaço: depois dele já podem ter seguido.
     res->setStatusCode(200);
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Content-Disposition", "attachment; filename=\"irrig-vault.json\"");
     res->setHeader("Access-Control-Allow-Origin", "*");
-    res->print(buf); // JsonWriter mantém NUL-terminação em [n]
-    free(buf);
+    bool ok = irrigationModule->svcPortalExport(
+        res, [](void *ctx, const char *data, size_t n) { return writeAll(static_cast<HTTPResponse *>(ctx), data, n); });
+    if (ok)
+        return;
+    LOG_WARN("Irrigation SERVICO: vault export failed");
+    // Nunca terminar como download válido: a conexão fecha e, se nada seguiu ainda, o cliente recebe erro.
+    res->setHeader("Connection", "close");
+    if (!res->isHeaderWritten())
+        res->error();
 }
 
 static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
@@ -252,6 +234,15 @@ static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
 #ifdef FSCom
     // Stream do corpo POST → arquivo de staging (não segura o envelope inteiro na pilha); valida antes de aplicar.
     const char *staging = "/clientes/import.tmp";
+    const size_t total = req->getContentLength();
+    if (total == 0) {
+        sendJson(res, "{\"errors\":[\"corpo vazio\"]}", 400);
+        return;
+    }
+    if (total > 65536) {
+        sendJson(res, "{\"errors\":[\"import >64KB\"]}", 413);
+        return;
+    }
     spiLock->lock();
     auto f = FSCom.open(staging, FILE_O_WRITE);
     spiLock->unlock();
@@ -260,27 +251,31 @@ static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
         return;
     }
     uint8_t chunk[512];
-    size_t total = 0;
-    for (;;) {
-        size_t r = req->readBytes(reinterpret_cast<byte *>(chunk), sizeof chunk);
+    const uint32_t startMs = Time::getMillis();
+    size_t received = 0;
+    bool written = true;
+    while (written && received < total) {
+        size_t r = readSome(req, chunk, sizeof chunk, startMs, 10000); // 64 KB com gravação em flash
         if (r == 0)
             break;
         spiLock->lock();
-        f.write(chunk, r);
+        written = f.write(chunk, r) == r;
         spiLock->unlock();
-        total += r;
-        if (total > 65536) {
-            spiLock->lock();
-            f.close();
-            FSCom.remove(staging);
-            spiLock->unlock();
-            sendJson(res, "{\"errors\":[\"import >64KB\"]}", 413);
-            return;
-        }
+        received += r;
     }
     spiLock->lock();
     f.close();
+    if (!written || received < total)
+        FSCom.remove(staging);
     spiLock->unlock();
+    if (!written) {
+        sendJson(res, "{\"errors\":[\"falha ao gravar em flash\"]}", 500);
+        return;
+    }
+    if (received < total) {
+        sendJson(res, "{\"errors\":[\"envio incompleto\"]}", 400);
+        return;
+    }
     char *buf = (char *)malloc(total + 1);
     if (!buf) {
         concurrency::LockGuard g(spiLock);
@@ -296,6 +291,11 @@ static void doImport(HTTPRequest *req, HTTPResponse *res, bool replace)
     buf[got] = 0;
     FSCom.remove(staging);
     spiLock->unlock();
+    if (got != total) {
+        free(buf);
+        res->setStatusCode(500);
+        return;
+    }
     char err[64] = {0};
     bool ok = irrigationModule->svcPortalImport(buf, got, replace, err, sizeof err);
     free(buf);
@@ -324,6 +324,8 @@ static void hSvcSurveyStart(HTTPRequest *req, HTTPResponse *res)
         return;
     char body[192];
     size_t nb = readBody(req, body, sizeof body);
+    if (!bodyOk(req, res, sizeof body)) // corpo vazio é válido (defaults); incompleto não
+        return;
     SurveyStartReq r;
     ParseResult pr = parseSurveyStart(body, nb, r);
     if (!pr.ok) {

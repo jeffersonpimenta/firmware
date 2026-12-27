@@ -316,6 +316,42 @@ static void test_max_partidas_defer()
     TEST_ASSERT_TRUE(got);
 }
 
+// pruneStarts(): a idade da partida é sem sinal. Com sinal, uma partida de 25 a 50 dias atrás parecia
+// recente e a bomba ficava bloqueada por max_partidas_hora depois de um período longo sem irrigar.
+static void test_max_partidas_libera_apos_30_dias_ocioso()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroup g = grp();
+    g.maxStartsHour = 1;
+    HydraulicGroupTable t;
+    t.upsert(g);
+    HydraulicGroupEngine e;
+    e.reset();
+    e.setDesired(1, 1, true, 60);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1);
+    tick1(e, t, z, 6000);
+    e.noteSent(NODE, 9, 1, 2);
+    e.onAck(NODE, 2);
+    e.setDesired(1, 1, false, 0);
+    tick1(e, t, z, 70000);
+    e.noteSent(NODE, 9, 0, 3);
+    e.onAck(NODE, 3); // bomba off
+    tick1(e, t, z, 80000);
+    e.noteSent(NODE, 1, 0, 4);
+    e.onAck(NODE, 4); // fecha V1
+    TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+
+    const uint32_t dias30 = 30u * 24u * 3600u * 1000u; // > 2^31 ms
+    e.setDesired(1, 2, true, 60);
+    GroupEmit em = tick1(e, t, z, dias30);
+    TEST_ASSERT_EQUAL_UINT8(2, em.zoneId);
+    TEST_ASSERT_EQUAL_UINT8(1, em.action);
+    TEST_ASSERT_EQUAL(State::OPENING, e.stateOf(1));
+}
+
 static void test_grupo_sem_bomba()
 {
     ZoneTable z; seedZones(z);
@@ -470,6 +506,7 @@ void setup()
     RUN_TEST(test_close_prev_falha_alerta);
     RUN_TEST(test_bridging_sem_nova_partida);
     RUN_TEST(test_max_partidas_defer);
+    RUN_TEST(test_max_partidas_libera_apos_30_dias_ocioso);
     RUN_TEST(test_grupo_sem_bomba);
     RUN_TEST(test_reboot_reconcilia_desliga_bomba);
     RUN_TEST(test_nack_bomba_nao_liga);

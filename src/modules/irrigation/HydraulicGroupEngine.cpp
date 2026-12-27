@@ -242,7 +242,7 @@ uint8_t HydraulicGroupEngine::pruneStarts(GroupRt &g, uint32_t nowMs) const
 {
     uint8_t w = 0;
     for (uint8_t i = 0; i < g.startCount; i++)
-        if ((int32_t)(nowMs - g.startRing[i]) <= (int32_t)START_WINDOW_MS)
+        if ((uint32_t)(nowMs - g.startRing[i]) <= START_WINDOW_MS) // com sinal, > 24,8 dias parecia recente
             g.startRing[w++] = g.startRing[i];
     g.startCount = w;
     return w;
@@ -266,6 +266,7 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
         const HydraulicGroup *cfg = tbl.byId(groupId);
         if (!cfg)
             continue;
+        pruneStarts(g, nowMs); // a cada tick: partida esquecida no ring voltaria a parecer recente após 49,7 dias
         if (g.pend.inUse)
             continue; // aguardando ACK: 1 comando em voo por grupo
 

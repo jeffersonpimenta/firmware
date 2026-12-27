@@ -29,9 +29,13 @@ class AlertCenter {
     // Identidade = os 4 campos serializados por buildAlerts, ecoados pelo botão "Reconhecer".
     bool ackMatch(uint32_t node, AlertType type, uint32_t arg, uint32_t atMs);
 
-    // Alertas pendentes = mesmo filtro de buildAlerts (exclui NONE, acked e atMs<=ackMs).
+    // Reconhece tudo que está no anel agora. Marca por alerta, e não por horário, para não
+    // esconder alertas novos quando o millis() dá a volta.
+    void ackAll();
+
+    // Alertas pendentes = mesmo filtro de buildAlerts (exclui NONE e acked).
     // Alimenta o badge "Alertas" do overview para bater com o tamanho da lista.
-    size_t unackedCount(uint32_t ackMs) const;
+    size_t unackedCount() const;
 
   private:
     Alert ring[MAX] = {};
@@ -50,7 +54,12 @@ class StationMonitor {
 
     // Returns number of alerts written to out (0-3)
     // até 3 alertas: volta de silêncio + nível de bateria + reboot
-    int onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3]);
+    // registered = nó no StationRegistry; com a tabela cheia, um nó avulso nunca desaloja um registrado.
+    int onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3],
+                    bool registered = true);
+
+    // Libera o slot de uma estação removida.
+    void remove(uint32_t node);
 
     // Checks for silence; returns true if SILENT alert was generated
     bool checkSilence(uint32_t node, uint32_t silencioMs, uint32_t nowMs, Alert &out);
@@ -69,11 +78,12 @@ class StationMonitor {
         bool rebootInitialized = false;
         bool anomalyFired = false;
         bool everHeard = false;
+        bool registered = false;
     };
 
     StationState stations[MAX] = {};
 
-    StationState *findOrCreate(uint32_t node, uint32_t nowMs);
+    StationState *findOrCreate(uint32_t node, uint32_t nowMs, bool registered);
     const StationState *find(uint32_t node) const;
     StationState *findMutable(uint32_t node);
     uint8_t calculateLevel(uint16_t vbatCentiV) const;

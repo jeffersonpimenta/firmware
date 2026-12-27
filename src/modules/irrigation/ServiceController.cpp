@@ -39,16 +39,26 @@ void ScanResults::add(const ScanEntry &x)
         e[n++] = x;
 }
 
+struct RetuneFind {
+    const char *id;
+    RetunePlan *out;
+    bool found;
+};
+static bool retuneFindCb(void *ctx, const LightProfile &p)
+{
+    auto *f = (RetuneFind *)ctx;
+    if (strcmp(p.id, f->id) != 0)
+        return true;
+    *f->out = channelFromProfile(p);
+    f->found = true;
+    return false;
+}
+
 bool ServiceController::planRetune(const char *id, RetunePlan &out)
 {
-    LightProfile lp[16];
-    size_t k = vault.listClients(lp, 16);
-    for (size_t i = 0; i < k; i++)
-        if (strcmp(lp[i].id, id) == 0) {
-            out = channelFromProfile(lp[i]);
-            return out.ok;
-        }
-    return false;
+    RetuneFind f{id, &out, false};
+    vault.forEachClient(&f, retuneFindCb);
+    return f.found && out.ok;
 }
 
 uint32_t ServiceController::nextSeq(const char *id, uint32_t node, bool &needResync)

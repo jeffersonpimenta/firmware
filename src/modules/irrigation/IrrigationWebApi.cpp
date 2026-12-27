@@ -164,7 +164,7 @@ ParseResult parseTimezone(const char *json, size_t len, char *out, size_t outCap
     return r;
 }
 
-size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, uint32_t ackMs, char *buf, size_t cap)
+size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, char *buf, size_t cap)
 {
     JsonWriter w(buf, cap);
     w.beginArray();
@@ -173,10 +173,8 @@ size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, uint32_t ackMs, char *
         if (a.type == AlertType::NONE)
             continue;
         if (a.acked)
-            continue; // reconhecido individualmente pelo painel (ackMatch)
-        if (a.atMs <= ackMs)
-            continue; // reconhecido em massa (ACK_ALERT sem identidade registrou lastAckAllMs)
-        uint32_t ageS = nowMs >= a.atMs ? (nowMs - a.atMs) / 1000 : 0;
+            continue;                                      // reconhecido pelo painel, um a um (ackMatch) ou em massa (ackAll)
+        uint32_t ageS = (uint32_t)(nowMs - a.atMs) / 1000; // sem sinal: certo também após a volta do millis()
         w.beginObject();
         w.keyNum("type", (int64_t)(int)a.type);
         w.keyNum("node", (int64_t)a.node);

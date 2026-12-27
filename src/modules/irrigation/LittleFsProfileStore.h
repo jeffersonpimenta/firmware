@@ -10,6 +10,9 @@
 // returning false/0 - native builds compile it away exactly like LittleFsSegmentStore.
 class LittleFsProfileStore : public IProfileStore {
   public:
+    static constexpr size_t MAX_IDS = 16;
+    static constexpr size_t LOG_MAX = 32768; // servico.jsonl vira .old aqui: no máximo ~64 KB de log na flash
+
     explicit LittleFsProfileStore(const char *base = "/clientes") : base_(base) {}
     void ensureDir(); // best-effort mkdir(base); call once at init
 
@@ -26,7 +29,7 @@ class LittleFsProfileStore : public IProfileStore {
 
   private:
     const char *base_;
-    void indexAdd(const char *id);
+    bool indexAdd(const char *id); // false = índice cheio ou não gravou
     void indexRemove(const char *id);
     struct LogReader : IrrigationWeb::IServiceLogReader {
         LittleFsProfileStore *s;

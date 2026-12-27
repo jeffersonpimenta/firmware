@@ -132,6 +132,20 @@ void logLineCb(void *ctx, const char *line)
 
 // ── Aba Clientes ─────────────────────────────────────────────────────────────
 
+static void writeClient(JsonWriter &w, const IrrigationService::LightProfile &c, const char *activeId)
+{
+    w.beginObject();
+    w.keyStr("id", c.id);
+    w.keyStr("nome", c.nome);
+    w.keyStr("canal", c.canalNome);
+    w.keyStr("preset", IrrigationService::presetToString(c.preset));
+    w.keyNum("gateway", (int64_t)c.gateway);
+    w.keyNum("estacoes", c.estacaoCount);
+    bool active = activeId && activeId[0] && strcmp(activeId, c.id) == 0;
+    w.keyBool("active", active);
+    w.endObject();
+}
+
 size_t buildClientList(const IrrigationService::LightProfile *clients, size_t n, const char *activeId, char *buf,
                        size_t cap)
 {
@@ -139,22 +153,36 @@ size_t buildClientList(const IrrigationService::LightProfile *clients, size_t n,
     w.beginObject();
     w.key("clients");
     w.beginArray();
-    for (size_t i = 0; i < n; i++) {
-        const IrrigationService::LightProfile &c = clients[i];
-        w.beginObject();
-        w.keyStr("id", c.id);
-        w.keyStr("nome", c.nome);
-        w.keyStr("canal", c.canalNome);
-        w.keyStr("preset", IrrigationService::presetToString(c.preset));
-        w.keyNum("gateway", (int64_t)c.gateway);
-        w.keyNum("estacoes", c.estacaoCount);
-        bool active = activeId && activeId[0] && strcmp(activeId, c.id) == 0;
-        w.keyBool("active", active);
-        w.endObject();
-    }
+    for (size_t i = 0; i < n; i++)
+        writeClient(w, clients[i], activeId);
     w.endArray();
     w.endObject();
     return w.done();
+}
+
+struct ClientListCtx {
+    JsonWriter *w;
+    const char *activeId;
+};
+static bool clientListCb(void *ctx, const IrrigationService::LightProfile &c)
+{
+    ClientListCtx *l = static_cast<ClientListCtx *>(ctx);
+    writeClient(*l->w, c, l->activeId);
+    return !l->w->overflow();
+}
+
+size_t buildClientList(ServiceVault &vault, const char *activeId, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    w.beginObject();
+    w.key("clients");
+    w.beginArray();
+    ClientListCtx c{&w, activeId};
+    bool ok = false;
+    vault.forEachClient(&c, clientListCb, &ok);
+    w.endArray();
+    w.endObject();
+    return ok ? w.done() : 0; // sem RAM não é o mesmo que cofre vazio
 }
 
 ParseResult parseSelect(const char *json, size_t len, char *idOut, size_t idCap)

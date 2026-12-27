@@ -16,6 +16,8 @@ namespace IrrigationWeb
 // [{id,nome,canal,preset,gateway,estacoes,active}] sob {"clients":[…]}.
 size_t buildClientList(const IrrigationService::LightProfile *clients, size_t n, const char *activeId, char *buf,
                        size_t cap);
+// Mesmo JSON direto do cofre, com um só LightProfile em memória. 0 = não coube ou faltou RAM.
+size_t buildClientList(ServiceVault &vault, const char *activeId, char *buf, size_t cap);
 // {"id":"<clientId>"} → idOut. Falha se ausente/vazio.
 ParseResult parseSelect(const char *json, size_t len, char *idOut, size_t idCap);
 

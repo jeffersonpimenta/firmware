@@ -9,6 +9,7 @@
 
 #include <Arduino.h>
 #include <cstdlib> // malloc/free explícitos (hLog aloca ~10 KB no heap)
+#include <functional>
 
 #undef str
 #include <HTTPServer.hpp> // tipo completo p/ server->registerNode() (ResourceNode.hpp só faz fwd-decl)
@@ -16,6 +17,24 @@
 
 using namespace httpsserver;
 using namespace IrrigationWeb;
+
+// Depois do handler a lib espera SEM prazo pelo resto do corpo (discardRequestBody): um cliente que
+// some no meio do envio prenderia o loop até o watchdog. Aqui a espera tem teto e a conexão é fechada.
+static void boundedBodyMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
+{
+    next();
+    char sink[128];
+    const uint32_t startMs = Time::getMillis();
+    while (readSome(req, sink, sizeof(sink), startMs, 2000, 300) > 0) {
+    }
+    if (req->getContentLength() == 0)
+        return;
+    res->setHeader("Connection", "close"); // o resto do corpo não pode ser lido como novo pedido
+    // A lib não permite abandonar o corpo: troca o pedido por um igual com Content-Length 0.
+    req->setHeader("Content-Length", "0");
+    *req = HTTPRequest(nullptr, req->getHTTPHeaders(), req->getResolvedNode(), req->getMethod(), req->getParams(),
+                       req->getRequestString());
+}
 
 static void hNode(HTTPRequest *req, HTTPResponse *res)
 {
@@ -63,12 +82,14 @@ static void hNetRoster(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     const ZoneTable *zones = irrigationModule->gwIsGateway() ? &irrigationModule->gwState().zones : nullptr;
-    char buf[2048];
-    if (!buildRoster(zones, buf, sizeof(buf))) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    if (!buildRoster(zones, sb.data(), sb.size())) {
         res->setStatusCode(500);
         return;
     }
-    sendJson(res, buf);
+    sendJson(res, sb.data());
 }
 
 static void hNetCommand(HTTPRequest *req, HTTPResponse *res)
@@ -220,6 +241,8 @@ static void hSurveyStart(HTTPRequest *req, HTTPResponse *res)
 {
     char body[192];
     size_t nb = readBody(req, body, sizeof body);
+    if (!bodyOk(req, res, sizeof body)) // corpo vazio é válido (defaults); incompleto não
+        return;
     SurveyStartReq r;
     ParseResult pr = parseSurveyStart(body, nb, r);
     if (!pr.ok) {
@@ -283,6 +306,8 @@ static void hOtaArm(HTTPRequest *req, HTTPResponse *res)
     }
     char body[128];
     size_t nb = readBody(req, body, sizeof(body));
+    if (!bodyOk(req, res, sizeof(body))) // hash é opcional: corpo incompleto armaria a OTA sem ele
+        return;
     OtaArmReq r;
     ParseResult pr = parseOtaArm(body, nb, r);
     if (!pr.ok) {
@@ -304,27 +329,31 @@ static void hNodeBackup(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    const size_t cap = 4096;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    size_t n = buildStationConfig(irrigationModule->getSettings(), sb.data(), sb.size());
+    if (!n) { // não baixar um backup vazio como se fosse válido
         res->setStatusCode(500);
         return;
     }
-    size_t n = buildStationConfig(irrigationModule->getSettings(), buf, cap);
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Content-Disposition", "attachment; filename=\"no-backup.json\"");
-    res->write((uint8_t *)buf, n);
-    free(buf);
+    writeAll(res, sb.data(), n);
 }
 
 // POST /api/node/node/restore — reaplica um backup neste nó; mantém vínculo, sobe epoch, avisa gw.
 static void hNodeRestore(HTTPRequest *req, HTTPResponse *res)
 {
     if (!irrigationModule) { res->setStatusCode(404); return; }
-    char body[4096];
-    size_t nb = readBody(req, body, sizeof(body));
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    size_t nb = readBody(req, sb.data(), sb.size());
+    if (!bodyOk(req, res, sb.size()))
+        return;
     uint32_t epoch = 0;
-    if (!irrigationModule->portalRestoreConfig(body, nb, epoch)) {
+    if (!irrigationModule->portalRestoreConfig(sb.data(), nb, epoch)) {
         sendJson(res, "{\"ok\":false,\"errors\":[\"backup invalido\"]}", 400);
         return;
     }
@@ -394,12 +423,14 @@ static void hWifiScanResult(HTTPRequest *req, HTTPResponse *res)
     }
     WifiScanCtx c = {};
     irrigationModule->portalWifiScanResult(c);
-    char buf[1024]; // 16 redes * ~56 B
-    if (!buildWifiScan(c, buf, sizeof(buf))) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    if (!buildWifiScan(c, sb.data(), sb.size())) {
         res->setStatusCode(500);
         return;
     }
-    sendJson(res, buf);
+    sendJson(res, sb.data());
 }
 
 // Escrita de rede (connect/forget/toggle) exige a janela do portal aberta (botão do gateway
@@ -510,6 +541,7 @@ static void hPortalBle(HTTPRequest *req, HTTPResponse *res)
 
 void registerIrrigationPortalHandlers(HTTPServer *server)
 {
+    server->addMiddleware(&boundedBodyMiddleware); // vale para todas as rotas deste servidor
     server->registerNode(new ResourceNode("/api/node/provision", "POST", &hProvision));
     server->registerNode(new ResourceNode("/api/node/node", "GET", &hNode));
     server->registerNode(new ResourceNode("/api/node/node/backup", "GET", &hNodeBackup));

@@ -23,6 +23,7 @@
 #include "modules/irrigation/SeqTable.h"
 #include "modules/irrigation/ServiceController.h"
 #include "modules/irrigation/ServicePortalApi.h" // Fase 8c: tipos/builders do portal SERVICO
+#include "modules/irrigation/ServiceVault.h"     // ChunkSink
 #include "modules/irrigation/SurveyBeacon.h"
 #include "modules/irrigation/SurveyLog.h"
 #include "modules/irrigation/TxSequence.h"
@@ -110,7 +111,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwIsGateway() const;
     const IrrigationGateway &gwState() const { return gateway; }
     // Badge "Alertas" do overview: conta pendentes (aplica a mesma régua de reconhecimento de gwBuildAlerts).
-    uint16_t gwUnackedAlertCount() const { return (uint16_t)gateway.alerts.unackedCount(lastAckAllMs); }
+    uint16_t gwUnackedAlertCount() const { return (uint16_t)gateway.alerts.unackedCount(); }
     bool gwHasRtc() const;
     uint32_t gwLocalSecs() const;
     // Supressão meteorológica — wrappers finos para os endpoints /weather.
@@ -234,7 +235,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool svcPortalWriteConfig(const IrrigationWeb::NodeConfigReq &req); // rota DIRECT (§11.6); VIA_GATEWAY=follow-on
     bool svcPortalNodeAction(const IrrigationWeb::NodeAction &a);       // pulso/zona/resync; approve_pair=follow-on
     size_t svcPortalBuildLog(char *buf, size_t cap);
-    size_t svcPortalExport(char *buf, size_t cap); // §11.7 despeja o envelope multi-cliente do cofre
+    bool svcPortalExport(void *ctx, ChunkSink sink); // §11.7 despeja o envelope multi-cliente do cofre, em pedaços
     bool svcPortalImport(const char *json, size_t n, bool replace, char *err, size_t errCap); // §11.7 valida+merge
     bool svcPortalSeedConfig(uint32_t node, IrrigationSettings &out); // out = último blob lido do nó (campos geridos)
     uint32_t gwTimeAdopted() const { return 0; } // TODO banca: ts adotado do gateway (HB/ACK); 0=sem RTC
@@ -299,7 +300,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void applyRetune(const char *clientId);   // §11.3 re-tune do canal + reboot
     void svcEmitProbe();                       // §11.4 emissor da sonda PING_SURVEY (broadcast, FROM_SERVICE)
     void emitSurveyBeacon();                   // §8.5 beacon de cobertura PING_SURVEY kind=2 (broadcast)
-    void svcSendResyncRequest(uint32_t node);  // §11.5 RESYNC_SEQ REQUEST (FROM_SERVICE)
+    bool svcSendResyncRequest(uint32_t node);  // §11.5 RESYNC_SEQ REQUEST (FROM_SERVICE); false = não enviado
     void svcExportToConsole();                 // §11.7 despeja o envelope do cofre no serial (bancada)
     void handleGwAck(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     // OTA local por contato (BLE) — §3.3/§9. ESP32/webserver-only. Helper privado: decompõe o estado de ciclo.
@@ -360,6 +361,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void activateSettings(const IrrigationSettings &merged);
     void sendAck(uint32_t to, uint32_t ackedSeq, uint8_t status, uint8_t reason);
     void sendHeartbeat();
+    // Pacote de dados já endereçado; nullptr (com LOG_WARN) se o pool esgotou: quem chama desiste do envio.
+    meshtastic_MeshPacket *newPacket(NodeNum to);
+    void logMemory(); // 1×/h: no longo prazo, um mínimo que só cai denuncia vazamento
     // Choke point de envio: aplica prioridade por tipo e o gate de airtime
     // (HB/survey cedem sob congestionamento; comando/ACK/alarme sempre passam).
     // Devolve true se enviado, false se barrado (pacote é liberado).
@@ -431,9 +435,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool bootHeartbeatPending = true;
     // Controle de LOG_WARN de RTC (1×/h para não spam)
     uint32_t lastRtcWarnMs = 0;
-    // Marcador de "reconhecimento" de alertas (Fase 5a): alertas com atMs <= este valor são
-    // considerados reconhecidos pelo overview. ACK_ALERT seta = millis().
-    uint32_t lastAckAllMs = 0;
+    uint32_t lastMemLogMs = 0;
+    bool memLogged = false;
     SensorSampler sampler;
     // Fase 8d — site survey (§8.5): beacon (qualquer papel que beacona) + log (gateway).
     SurveyBeacon surveyBeacon;
@@ -473,7 +476,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Última `action` resolvida por entrada (p/ o fallback P2P despachar com a mesma intenção).
     uint8_t _inputLastAction[IrrigationSettings::MAX_DIGITAL_IN] = {0};
     // Feedback transiente de comando no LED de status (CMD_INFLIGHT/CMD_OK/CMD_FAIL).
-    uint32_t _cmdFeedbackUntilMs = 0;
+    bool _cmdFeedbackActive = false;
+    uint32_t _cmdFeedbackSinceMs = 0;
     LedPatternController::Mode _cmdFeedbackMode = LedPatternController::Mode::CMD_OK;
     void beginCmdFeedback(LedPatternController::Mode m);
     ZoneFeedback _zoneFeedback; // zona acionada por entrada local do gateway, à espera do ACK
@@ -487,6 +491,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     struct LedCacheEntry { uint32_t node = 0; uint8_t states = 0; };
     LedCacheEntry _ledCache[LED_CACHE_MAX];
     uint8_t _ledCacheCount = 0;
+    uint8_t _ledCacheNext = 0; // próximo slot a reciclar quando cheio
     // Lê/atualiza o cache node→states; retorna 0xFF se node não está no cache.
     uint8_t _ledCacheLookup(uint32_t node) const;
     void _ledCacheSet(uint32_t node, uint8_t states);

@@ -40,12 +40,18 @@ bool AlertCenter::ackMatch(uint32_t node, AlertType type, uint32_t arg, uint32_t
     return matched;
 }
 
-size_t AlertCenter::unackedCount(uint32_t ackMs) const
+void AlertCenter::ackAll()
+{
+    for (Alert &a : ring)
+        a.acked = true; // push() sobrescreve o slot inteiro: alerta novo volta a nascer pendente
+}
+
+size_t AlertCenter::unackedCount() const
 {
     size_t n = 0;
     for (size_t i = 0; i < numAlerts; i++) {
         const Alert &a = at(i);
-        if (a.type == AlertType::NONE || a.acked || a.atMs <= ackMs)
+        if (a.type == AlertType::NONE || a.acked)
             continue;
         n++;
     }
@@ -56,7 +62,7 @@ size_t AlertCenter::unackedCount(uint32_t ackMs) const
 // StationMonitor implementation
 // ============================================================================
 
-StationMonitor::StationState *StationMonitor::findOrCreate(uint32_t node, uint32_t nowMs)
+StationMonitor::StationState *StationMonitor::findOrCreate(uint32_t node, uint32_t nowMs, bool registered)
 {
     // Try to find existing
     for (size_t i = 0; i < MAX; i++) {
@@ -65,20 +71,34 @@ StationMonitor::StationState *StationMonitor::findOrCreate(uint32_t node, uint32
         }
     }
 
-    // Try to create in first empty slot
-    for (size_t i = 0; i < MAX; i++) {
-        if (stations[i].node == 0) {
-            stations[i].node = node;
-            stations[i].lastHeardMs = nowMs;
-            stations[i].level = 0; // normal
-            stations[i].silentFired = false;
-            stations[i].everHeard = false;
-            return &stations[i];
+    // Slot livre; senão o menos ouvido, com os nós avulsos saindo antes dos registrados.
+    StationState *slot = nullptr;
+    for (auto &s : stations) {
+        if (s.node == 0) {
+            slot = &s;
+            break;
         }
+        if (s.registered && !registered)
+            continue;
+        const bool older = slot && (uint32_t)(nowMs - s.lastHeardMs) > (uint32_t)(nowMs - slot->lastHeardMs);
+        if (!slot || (slot->registered && !s.registered) || (slot->registered == s.registered && older))
+            slot = &s;
     }
+    if (!slot)
+        return nullptr; // só há registrados e o novo é avulso
 
-    // All slots full, cannot add
-    return nullptr;
+    *slot = StationState{};
+    slot->node = node;
+    slot->lastHeardMs = nowMs;
+    return slot;
+}
+
+void StationMonitor::remove(uint32_t node)
+{
+    if (node == 0)
+        return;
+    if (StationState *s = findMutable(node))
+        *s = StationState{};
 }
 
 const StationMonitor::StationState *StationMonitor::find(uint32_t node) const
@@ -114,16 +134,18 @@ uint8_t StationMonitor::calculateLevel(uint16_t vbatCentiV) const
     return 0; // normal
 }
 
-int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3])
+int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3],
+                                bool registered)
 {
     if (node == 0) return 0;
-    StationState *state = findOrCreate(node, nowMs);
+    StationState *state = findOrCreate(node, nowMs, registered);
     if (!state) {
         return 0; // Cannot create more stations
     }
 
     int alertCount = 0;
     state->lastHeardMs = nowMs;
+    state->registered = registered;
 
     if (!state->everHeard) {
         state->everHeard = true;

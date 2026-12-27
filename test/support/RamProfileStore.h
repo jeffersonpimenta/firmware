@@ -23,10 +23,10 @@ class RamProfileStore : public IProfileStore {
     bool readProfile(const char *id, char *buf, size_t cap, size_t &outN) override
     {
         auto it = profiles.find(id);
-        if (it == profiles.end() || it->second.size() > cap)
+        if (it == profiles.end())
             return false;
-        memcpy(buf, it->second.data(), it->second.size());
-        outN = it->second.size();
+        outN = it->second.size() < cap ? it->second.size() : cap; // truncates at cap, like the LittleFS store
+        memcpy(buf, it->second.data(), outN);
         return true;
     }
     bool writeProfile(const char *id, const char *buf, size_t n) override

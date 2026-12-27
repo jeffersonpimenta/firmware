@@ -7,8 +7,10 @@
 #include "modules/irrigation/IrrigationWebApi.h"
 
 #include <Arduino.h> // millis()
-#include <cstdlib>   // malloc/free (hAudit aloca ~16 KB no heap)
-#include <string>    // std::string (getQueryParameter)
+#include <cstdlib>   // atoi
+#include <memory>
+#include <new>    // std::nothrow
+#include <string> // std::string (getQueryParameter)
 
 // Mesma sequência de include do esp32_https_server usada por ContentHandler.cpp:
 // "#undef str" antes dos headers do servidor (workaround gcc bug 57824).
@@ -27,6 +29,49 @@ static bool gwReady()
     return irrigationModule && irrigationModule->gwIsGateway();
 }
 
+// Monta a resposta no buffer partilhado (não cabe na stack de 8 KB do loopTask). build(buf, cap) devolve 0 em erro.
+template <class Build> static void sendBuilt(HTTPResponse *res, Build build)
+{
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    if (!build(sb.data(), sb.size())) {
+        res->setStatusCode(500);
+        return;
+    }
+    sendJson(res, sb.data());
+}
+
+static void sendZones(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return buildZones(irrigationModule->gwState().zones, b, cap); });
+}
+
+static void sendPrograms(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return buildPrograms(irrigationModule->gwState().scheduler, b, cap); });
+}
+
+static void sendInterlocks(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return buildInterlocks(irrigationModule->gwState().interlocks, b, cap); });
+}
+
+static void sendGroups(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return buildGroups(irrigationModule->gwState().groups, b, cap); });
+}
+
+static void sendLevels(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return buildLevelControls(irrigationModule->gwState().levels, b, cap); });
+}
+
+static void sendRemote(HTTPResponse *res)
+{
+    sendBuilt(res, [](char *b, size_t cap) { return irrigationModule->remoteBuildStatus(b, cap); });
+}
+
 // ---------------------------------------------------------------------------
 // GET handlers
 // ---------------------------------------------------------------------------
@@ -38,12 +83,7 @@ static void hAlerts(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    char buf[3072];
-    if (!irrigationModule->gwBuildAlerts(buf, sizeof(buf))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendBuilt(res, [](char *b, size_t cap) { return irrigationModule->gwBuildAlerts(b, cap); });
 }
 
 static void hOverview(HTTPRequest *req, HTTPResponse *res)
@@ -83,7 +123,11 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
     const IrrigationGateway &g = irrigationModule->gwState();
     const uint32_t nowMs = millis();
 
-    StationView views[StationRegistry::MAX];
+    std::unique_ptr<StationView[]> views(new (std::nothrow) StationView[StationRegistry::MAX]); // ~1,1 KB: fora da stack
+    if (!views) {
+        res->setStatusCode(503);
+        return;
+    }
     size_t n = 0;
     for (size_t i = 0; i < g.stations.count() && n < StationRegistry::MAX; i++) {
         const StationEntry *e = g.stations.nodeAt(i);
@@ -92,7 +136,8 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
         const StationTelemetry *tel = g.telemetry.byNode(e->node);
 
         uint32_t lastHeard = g.monitor.lastHeardMs(e->node);
-        uint32_t secsSinceHeard = (lastHeard && nowMs >= lastHeard) ? (nowMs - lastHeard) / 1000 : 0;
+        // Subtração sem sinal: continua certa depois da volta do millis(). 0 = nunca ouvida (contrato da UI).
+        uint32_t secsSinceHeard = lastHeard ? (nowMs - lastHeard) / 1000 : 0;
         bool silent = (uint64_t)secsSinceHeard * 1000 > (uint64_t)e->silencioAlertaMin * 60000;
 
         StationView &v = views[n++];
@@ -132,15 +177,7 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
         }
     }
 
-    // static: 8 KB na stack do web server (loopTask, ~8 KB) estourava e crashava o
-    // handler ("load failed" na aba Estações). Handlers rodam single-thread no OSThread
-    // do web server, então buffer estático reutilizado é seguro (sem reentrância).
-    static char buf[8192]; // Fase 9: campos extras (rssi/hb/limiares/outputs) por estação
-    if (!buildStations(views, n, buf, sizeof(buf))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendBuilt(res, [&](char *b, size_t cap) { return buildStations(views.get(), n, b, cap); });
 }
 
 // POST /api/gateway/stations/config — edita heartbeat/limiares/coords + re-push §5.4
@@ -223,12 +260,7 @@ static void hZonesGet(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    char buf[3072];
-    if (!buildZones(irrigationModule->gwState().zones, buf, sizeof(buf))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendZones(res);
 }
 
 static void hProgramsGet(HTTPRequest *req, HTTPResponse *res)
@@ -238,12 +270,7 @@ static void hProgramsGet(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    char buf[3072];
-    if (!buildPrograms(irrigationModule->gwState().scheduler, buf, sizeof(buf))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendPrograms(res);
 }
 
 // ---------------------------------------------------------------------------
@@ -268,12 +295,7 @@ static void hZonesPost(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"tabela cheia\"]}", 400);
         return;
     }
-    char out[3072];
-    if (!buildZones(irrigationModule->gwState().zones, out, sizeof(out))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendZones(res);
 }
 
 static void hZonesDelete(HTTPRequest *req, HTTPResponse *res)
@@ -294,12 +316,7 @@ static void hZonesDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"zona inexistente\"]}", 400);
         return;
     }
-    char out[3072];
-    if (!buildZones(irrigationModule->gwState().zones, out, sizeof(out))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendZones(res);
 }
 
 static void hProgramsPost(HTTPRequest *req, HTTPResponse *res)
@@ -320,12 +337,7 @@ static void hProgramsPost(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"tabela cheia\"]}", 400);
         return;
     }
-    char out[3072];
-    if (!buildPrograms(irrigationModule->gwState().scheduler, out, sizeof(out))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendPrograms(res);
 }
 
 static void hProgramsToggle(HTTPRequest *req, HTTPResponse *res)
@@ -347,12 +359,7 @@ static void hProgramsToggle(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"programa inexistente\"]}", 400);
         return;
     }
-    char out[3072];
-    if (!buildPrograms(irrigationModule->gwState().scheduler, out, sizeof(out))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendPrograms(res);
 }
 
 static void hProgramsDelete(HTTPRequest *req, HTTPResponse *res)
@@ -373,12 +380,7 @@ static void hProgramsDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"programa inexistente\"]}", 400);
         return;
     }
-    char out[3072];
-    if (!buildPrograms(irrigationModule->gwState().scheduler, out, sizeof(out))) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendPrograms(res);
 }
 
 static void hCommand(HTTPRequest *req, HTTPResponse *res)
@@ -418,13 +420,7 @@ static void hInterlocksGet(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    char buf[3072];
-    size_t n = buildInterlocks(irrigationModule->gwState().interlocks, buf, sizeof(buf));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendInterlocks(res);
 }
 
 // POST /api/gateway/interlocks — upsert de uma regra
@@ -446,13 +442,7 @@ static void hInterlocksPost(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"tabela cheia\"]}", 400);
         return;
     }
-    char out[3072];
-    size_t n = buildInterlocks(irrigationModule->gwState().interlocks, out, sizeof(out));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendInterlocks(res);
 }
 
 // POST /api/gateway/interlocks/delete — remove uma regra por id
@@ -474,13 +464,7 @@ static void hInterlocksDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"regra inexistente\"]}", 400);
         return;
     }
-    char out[3072];
-    size_t n = buildInterlocks(irrigationModule->gwState().interlocks, out, sizeof(out));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, out);
+    sendInterlocks(res);
 }
 
 // GET /api/gateway/sensors — leitura de sensores de todas as estações
@@ -521,13 +505,7 @@ static void hSensorsGet(HTTPRequest *req, HTTPResponse *res)
         }
     }
 
-    static char buf[4096]; // static: evita estourar a stack do web server (ver hStations)
-    size_t n = buildSensorsGateway(views, nViews, buf, sizeof(buf));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendBuilt(res, [&](char *b, size_t cap) { return buildSensorsGateway(views, nViews, b, cap); });
 }
 
 // POST /api/gateway/sensors/name — define nome de um sensor de uma estação
@@ -553,6 +531,9 @@ static void hSensorsName(HTTPRequest *req, HTTPResponse *res)
     }
     sendJson(res, "{\"ok\":true}");
 }
+
+static constexpr uint32_t AUDIT_SEND_MS = 8000;
+static constexpr size_t AUDIT_LINE_MAX = 128; // o maior registro JSON tem ~105 bytes
 
 // GET /api/gateway/audit — log de auditoria flash do gateway (JSON ou CSV)
 // Parâmetros de query: fmt=json|csv  n=<maxRecords> (padrão 500)
@@ -580,34 +561,43 @@ static void hAudit(HTTPRequest *req, HTTPResponse *res)
             maxRecords = (size_t)parsed;
     }
 
-    // Log de ~16 KB no heap para não explodir o stack da task HTTP.
-    // Espelha o idioma de hLog em IrrigationPortalEndpoints.cpp.
-    const size_t cap = 16384;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        res->setStatusCode(500);
-        return;
-    }
-
-    size_t n = 0;
-    if (wantCsv)
-        n = irrigationModule->auditFlashRef().toCsv(buf, cap, maxRecords);  // CI-only
-    else
-        n = irrigationModule->auditFlashRef().toJson(buf, cap, maxRecords); // CI-only
-
-    if (!n) {
-        free(buf);
-        res->setStatusCode(500);
-        return;
-    }
-
     res->setStatusCode(200);
     res->setHeader("Content-Type", wantCsv ? "text/csv" : "application/json");
     res->setHeader("Access-Control-Allow-Origin", "*");
-    // Escreve por tamanho: toJson/toCsv devolvem n bytes SEM null-terminar; print()
-    // usaria strlen e vazaria lixo do heap após o ']' (JSON inválido no browser).
-    res->write((uint8_t *)buf, n);
-    free(buf);
+
+    // Transmite registro a registro (mesmo formato de FlashAuditRing::toCsv/toJson) em vez de montar tudo no heap.
+    const FlashAuditRing &log = irrigationModule->auditFlashRef();
+    const size_t total = log.count();
+    if (maxRecords > total)
+        maxRecords = total;
+    char chunk[768];
+    size_t o = (size_t)snprintf(chunk, sizeof(chunk), "%s", wantCsv ? "ts,origem,acao,alvo,resultado,node,seq\n" : "[");
+    const uint32_t startMs = Time::getMillis();
+    for (size_t i = 0; i < maxRecords; i++) {
+        AuditRecord r;
+        // send() bloqueia o loop: com cliente lento, entrega só os mais recentes, em JSON ainda válido.
+        if (Throttle::hasElapsed(startMs, AUDIT_SEND_MS) || !log.at(i, r))
+            break;
+        if (sizeof(chunk) - o < AUDIT_LINE_MAX) {
+            if (!writeAll(res, chunk, o))
+                return;
+            o = 0;
+        }
+        int lw;
+        if (wantCsv)
+            lw = snprintf(chunk + o, sizeof(chunk) - o, "%u,%u,%u,%u,%u,%08x,%u\n", (unsigned)r.tsSecs, r.origin, r.action,
+                          r.target, r.result, (unsigned)r.node, (unsigned)r.seq);
+        else
+            lw = snprintf(chunk + o, sizeof(chunk) - o,
+                          "%s{\"ts\":%u,\"origem\":%u,\"acao\":%u,\"alvo\":%u,\"resultado\":%u,\"node\":%u,\"seq\":%u}",
+                          i ? "," : "", (unsigned)r.tsSecs, r.origin, r.action, r.target, r.result, (unsigned)r.node,
+                          (unsigned)r.seq);
+        if (lw > 0)
+            o += (size_t)lw;
+    }
+    if (!wantCsv)
+        chunk[o++] = ']'; // cabe: o snprintf acima sempre deixa pelo menos 1 byte (o NUL)
+    writeAll(res, chunk, o);
 }
 
 // POST /api/gateway/system/ble-window — janela BLE sob demanda (5/10/15 min): WiFi off,
@@ -658,10 +648,7 @@ static void hGroupsGet(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!gwReady()) { res->setStatusCode(404); return; }
-    char buf[2048];
-    size_t n = buildGroups(irrigationModule->gwState().groups, buf, sizeof(buf));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, buf);
+    sendGroups(res);
 }
 
 // GET /api/gateway/groups/status — status ao vivo por grupo
@@ -684,10 +671,7 @@ static void hGroupsStatus(HTTPRequest *req, HTTPResponse *res)
         v.curZone = g.groupEngine.currentZone(grp->id);
         v.openCount = g.groupEngine.openConfirmedCount(grp->id);
     }
-    char buf[2048];
-    size_t n = buildGroupsStatus(views, nv, buf, sizeof(buf));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, buf);
+    sendBuilt(res, [&](char *b, size_t cap) { return buildGroupsStatus(views, nv, b, cap); });
 }
 
 // POST /api/gateway/groups — upsert (id=0 => servidor aloca)
@@ -708,10 +692,7 @@ static void hGroupsPost(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, out, 400);
         return;
     }
-    char out[2048];
-    size_t n = buildGroups(irrigationModule->gwState().groups, out, sizeof(out));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, out);
+    sendGroups(res);
 }
 
 // POST /api/gateway/groups/delete — remove por id
@@ -727,10 +708,7 @@ static void hGroupsDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"grupo inexistente\"]}", 400);
         return;
     }
-    char out[2048];
-    size_t n = buildGroups(irrigationModule->gwState().groups, out, sizeof(out));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, out);
+    sendGroups(res);
 }
 
 // POST /api/gateway/groups/command — controle manual do grupo
@@ -758,10 +736,7 @@ static void hLevelsGet(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!gwReady()) { res->setStatusCode(404); return; }
-    char buf[1024];
-    size_t n = buildLevelControls(irrigationModule->gwState().levels, buf, sizeof(buf));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, buf);
+    sendLevels(res);
 }
 
 // POST /api/gateway/levels — upsert (id=0 => servidor aloca)
@@ -782,10 +757,7 @@ static void hLevelsPost(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, out, 400);
         return;
     }
-    char out[1024];
-    size_t n = buildLevelControls(irrigationModule->gwState().levels, out, sizeof(out));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, out);
+    sendLevels(res);
 }
 
 // POST /api/gateway/levels/delete — remove por id
@@ -801,10 +773,7 @@ static void hLevelsDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"regra inexistente\"]}", 400);
         return;
     }
-    char out[1024];
-    size_t n = buildLevelControls(irrigationModule->gwState().levels, out, sizeof(out));
-    if (!n) { res->setStatusCode(500); return; }
-    sendJson(res, out);
+    sendLevels(res);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,13 +789,7 @@ static void hRemote(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    char buf[1024];
-    size_t n = irrigationModule->remoteBuildStatus(buf, sizeof(buf));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendRemote(res);
 }
 
 // POST /api/gateway/remote — upsert de associação botoeira→saída  {id?,enabled?,targetZoneId,triggers:[...]}
@@ -842,13 +805,7 @@ static void hRemoteUpsert(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"requisição inválida ou zona inexistente\"]}", 400);
         return;
     }
-    char buf[1024];
-    size_t n = irrigationModule->remoteBuildStatus(buf, sizeof(buf));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendRemote(res);
 }
 
 // POST /api/gateway/remote/delete — remove associação por id  {id:1..255}
@@ -864,13 +821,7 @@ static void hRemoteDelete(HTTPRequest *req, HTTPResponse *res)
         sendJson(res, "{\"errors\":[\"associação inexistente\"]}", 400);
         return;
     }
-    char buf[1024];
-    size_t n = irrigationModule->remoteBuildStatus(buf, sizeof(buf));
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendRemote(res);
 }
 
 // POST /api/gateway/remote/command — toggle manual da saída  {targetZoneId:1..255}
@@ -897,16 +848,14 @@ static void hImport(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    const size_t cap = 8192; // mesma capacidade que hExport/gwBuildBackup
-    char *body = (char *)malloc(cap);
-    if (!body) {
-        res->setStatusCode(500);
+    ScratchBuffer sb; // mesma capacidade que hExport/gwBuildBackup
+    if (!scratchOk(sb, res))
         return;
-    }
-    size_t nb = readBody(req, body, cap);
+    size_t nb = readBody(req, sb.data(), sb.size());
+    if (!bodyOk(req, res, sb.size()))
+        return;
     char resp[128];
-    bool ok = irrigationModule->gwImportTables(body, nb, resp, sizeof(resp));
-    free(body);
+    bool ok = irrigationModule->gwImportTables(sb.data(), nb, resp, sizeof(resp));
     sendJson(res, resp, ok ? 200 : 400);
 }
 
@@ -919,25 +868,19 @@ static void hExport(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    const size_t cap = 8192;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
+    ScratchBuffer sb;
+    if (!scratchOk(sb, res))
+        return;
+    size_t n = irrigationModule->gwBuildBackup(sb.data(), sb.size()); // CI-only
+    if (!n || n >= sb.size()) {
         res->setStatusCode(500);
         return;
     }
-    size_t n = irrigationModule->gwBuildBackup(buf, cap); // CI-only
-    if (!n) {
-        free(buf);
-        res->setStatusCode(500);
-        return;
-    }
-    buf[n < cap ? n : cap - 1] = 0;
     res->setStatusCode(200);
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Content-Disposition", "attachment; filename=\"irrigacao-backup.json\"");
     res->setHeader("Access-Control-Allow-Origin", "*");
-    res->print(buf);
-    free(buf);
+    writeAll(res, sb.data(), n);
 }
 
 // GET /api/gateway/survey — pontos de cobertura registrados (§8.5). GATEWAY-only.
@@ -948,20 +891,7 @@ static void hSurvey(HTTPRequest *req, HTTPResponse *res)
         res->setStatusCode(404);
         return;
     }
-    const size_t cap = 8192;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        res->setStatusCode(500);
-        return;
-    }
-    size_t n = irrigationModule->buildSurveyLog(buf, cap); // CI-only
-    if (!n) {
-        free(buf);
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
-    free(buf);
+    sendBuilt(res, [](char *b, size_t cap) { return irrigationModule->buildSurveyLog(b, cap); }); // CI-only
 }
 
 // POST /api/gateway/survey/clear — zera o log de cobertura.
@@ -1073,9 +1003,7 @@ static void hWeatherGet(HTTPRequest *req, HTTPResponse *res)
     c.nowEpoch = irrigationModule->gwLocalSecs();
     c.staUp    = irrigationModule->gwStaConnected();
     c.location = irrigationModule->gwNodeLabel();
-    char buf[3072];
-    if (!buildWeatherStatus(c, buf, sizeof(buf))) { res->setStatusCode(500); return; }
-    sendJson(res, buf);
+    sendBuilt(res, [&](char *b, size_t cap) { return buildWeatherStatus(c, b, cap); });
 }
 
 // POST /api/gateway/weather/config — habilita/desabilita + coordenadas
@@ -1146,18 +1074,10 @@ static void hAcionamento(HTTPRequest *req, HTTPResponse *res)
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
         liveActive[i] = irrigationModule->gwInputActive(i);
 
-    static char buf[4096];
-    size_t n = buildAcionamento(buf, sizeof(buf),
-                                irrigationModule->gwSelfNode(),
-                                irrigationModule->gwNodeLabel(),
-                                g.zones, g.remoteButtons,
-                                irrigationModule->getSettings(), g.telemetry,
-                                liveActive);
-    if (!n) {
-        res->setStatusCode(500);
-        return;
-    }
-    sendJson(res, buf);
+    sendBuilt(res, [&](char *b, size_t cap) {
+        return buildAcionamento(b, cap, irrigationModule->gwSelfNode(), irrigationModule->gwNodeLabel(), g.zones, g.remoteButtons,
+                                irrigationModule->getSettings(), g.telemetry, liveActive);
+    });
 }
 
 // POST /api/gateway/acionamento/entrada — upsert de entrada de acionamento
@@ -1165,13 +1085,12 @@ static void hAcionamento(HTTPRequest *req, HTTPResponse *res)
 static void hAcionamentoEntradaPost(HTTPRequest *req, HTTPResponse *res)
 {
     if (!gwReady()) { res->setStatusCode(404); return; }
-    // static: evita estouro de stack da task HTTP (ver hStations, hAcionamento).
-    static char body[256];
+    char body[256];
     size_t nb = readBody(req, body, sizeof(body));
     AcionamentoEntradaReq r{};
     ParseResult pr = parseAcionamentoEntrada(body, nb, r);
     if (!pr.ok) {
-        static char e[256];
+        char e[256];
         JsonWriter w(e, sizeof(e));
         w.beginObject();
         w.key("ok");
@@ -1203,8 +1122,7 @@ static void hAcionamentoEntradaPost(HTTPRequest *req, HTTPResponse *res)
 static void hAcionamentoEntradaDelete(HTTPRequest *req, HTTPResponse *res)
 {
     if (!gwReady()) { res->setStatusCode(404); return; }
-    // static: evita estouro de stack da task HTTP (ver hStations, hAcionamento).
-    static char body[64];
+    char body[64];
     size_t nb = readBody(req, body, sizeof(body));
     uint32_t node = 0;
     uint8_t idx = 0;

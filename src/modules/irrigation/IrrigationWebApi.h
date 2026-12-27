@@ -91,9 +91,9 @@ struct TimeStatusCtx {
 };
 size_t buildTimeStatus(const TimeStatusCtx &ctx, char *buf, size_t cap);
 
-// Alertas não reconhecidos (§8.1–§8.3): serializa os alertas do AlertCenter com atMs > ackMs.
+// Alertas não reconhecidos (§8.1-§8.3): serializa os alertas do AlertCenter ainda sem acked.
 // ageS = (nowMs - atMs)/1000. JSON: [{type,node,arg,ageS}]. "[]" se nada pendente.
-size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, uint32_t ackMs, char *buf, size_t cap);
+size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, char *buf, size_t cap);
 
 // Saída física de uma estação (deriva dos pinos configurados no blob). tipo: 0=válvula, 1=gpo.
 struct StationOutput {

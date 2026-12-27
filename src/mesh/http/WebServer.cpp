@@ -159,8 +159,97 @@ class MeshHTTPSServer : public HTTPSServer
 
 static SSLCert *cert;
 static MeshHTTPSServer *secureServer;
-#endif // !MESHTASTIC_PORTAL_HTTP_ONLY
 static HTTPServer *insecureServer;
+#else
+// Cada conexão custa ~2 KB de heap mais o socket. As excedentes aguardam no backlog do listen().
+static const uint8_t MAX_PORTAL_HTTP_CONNECTIONS = 3;
+static const uint32_t PORTAL_IDLE_CONNECTION_MS = 500;
+static const time_t PORTAL_SEND_TIMEOUT_SECS = 5;
+
+class PortalHTTPConnection : public HTTPConnection
+{
+  public:
+    explicit PortalHTTPConnection(ResourceResolver *resolver) : HTTPConnection(resolver) {}
+
+    bool isBroken() const { return broken; }
+
+    // Keep-alive à espera do próximo pedido, sem nada por ler.
+    bool isIdle()
+    {
+        return _connectionState == STATE_INITIAL && Throttle::hasElapsed(_lastTransmissionTS, PORTAL_IDLE_CONNECTION_MS) &&
+               !canReadData();
+    }
+    uint32_t lastActivityMs() const { return _lastTransmissionTS; }
+
+  protected:
+    // send() bloqueia o loop: após o primeiro timeout o resto da resposta é descartado sem esperar de novo.
+    size_t writeBuffer(byte *buffer, size_t length) override
+    {
+        if (broken)
+            return 0;
+        size_t sent = HTTPConnection::writeBuffer(buffer, length);
+        broken = sent != length;
+        return sent;
+    }
+
+  private:
+    bool broken = false;
+};
+
+// O navegador abre até 6 conexões keep-alive e a lib só as fecha após 20 s: com 3 vagas, as restantes
+// ficariam presas no backlog. Fecha a ociosa mais antiga quando alguém está à espera.
+class PortalHTTPServer : public HTTPServer
+{
+  public:
+    using HTTPServer::HTTPServer;
+
+    // Chamar antes de loop(), que recolhe a conexão fechada e aceita a seguinte.
+    void makeRoom()
+    {
+        if (!_running)
+            return;
+        bool freeSlot = false;
+        PortalHTTPConnection *oldest = nullptr;
+        for (uint8_t i = 0; i < _maxConnections; i++) {
+            auto *c = static_cast<PortalHTTPConnection *>(_connections[i]); // todas vêm de createConnection()
+            if (c && !c->isClosed() && c->isBroken())
+                c->closeConnection();
+            if (!c || c->isClosed())
+                freeSlot = true;
+            else if (c->isIdle() && (!oldest || (int32_t)(c->lastActivityMs() - oldest->lastActivityMs()) < 0))
+                oldest = c;
+        }
+        if (!freeSlot && oldest && hasPendingConnection())
+            oldest->closeConnection();
+    }
+
+  protected:
+    int createConnection(int idx) override
+    {
+        _connections[idx] = new PortalHTTPConnection(this);
+        int fd = _connections[idx]->initialize(_socket, &_defaultHeaders);
+        if (fd >= 0) {
+            timeval timeout = {};
+            timeout.tv_sec = PORTAL_SEND_TIMEOUT_SECS;
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            if (webServerThread)
+                webServerThread->markActivity(); // com poucas vagas, atender a fila a cada 1 s seria lento
+        }
+        return fd;
+    }
+
+  private:
+    bool hasPendingConnection() const
+    {
+        fd_set sockfds;
+        FD_ZERO(&sockfds);
+        FD_SET(_socket, &sockfds);
+        timeval immediate = {};
+        return select(_socket + 1, &sockfds, nullptr, nullptr, &immediate) > 0;
+    }
+};
+static PortalHTTPServer *insecureServer;
+#endif // !MESHTASTIC_PORTAL_HTTP_ONLY
 
 volatile bool isWebServerReady;
 volatile bool isCertReady;
@@ -200,6 +289,8 @@ static void handleWebResponse()
                     }
                 }
             }
+#else
+            insecureServer->makeRoom();
 #endif // !MESHTASTIC_PORTAL_HTTP_ONLY
             insecureServer->loop();
         }
@@ -365,8 +456,10 @@ void initWebServer()
 #if !MESHTASTIC_PORTAL_HTTP_ONLY
     if (cert)
         secureServer = new MeshHTTPSServer(cert, 443, MAX_HTTPS_CONNECTIONS);
-#endif // !MESHTASTIC_PORTAL_HTTP_ONLY
     insecureServer = new HTTPServer();
+#else
+    insecureServer = new PortalHTTPServer(80, MAX_PORTAL_HTTP_CONNECTIONS);
+#endif // !MESHTASTIC_PORTAL_HTTP_ONLY
 
 #if !MESHTASTIC_PORTAL_HTTP_ONLY
     registerHandlers(insecureServer, secureServer);

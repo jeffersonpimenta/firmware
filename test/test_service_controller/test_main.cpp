@@ -4,6 +4,7 @@
 #include "modules/irrigation/ServiceController.h"
 #include "support/RamProfileStore.h"
 #include <cstring>
+#include <string>
 #include <unity.h>
 
 void setUp(void) {}
@@ -95,6 +96,30 @@ static void test_controller_planRetune_finds_client()
     TEST_ASSERT_FALSE(c.planRetune("nope", r2));
 }
 
+// Full vault: the lookup visits one profile at a time, so every position must still be reachable.
+static void test_controller_planRetune_finds_each_of_16_clients()
+{
+    RamProfileStore s;
+    ServiceController c(s);
+    std::string env = "{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":[";
+    for (int i = 0; i < 16; i++) {
+        std::string k = std::to_string(i);
+        env += std::string(i ? "," : "") + "{\"id\":\"c" + k + "\",\"canal\":{\"nome\":\"ch" + k +
+               "\",\"psk_b64\":\"1PG7Og==\"},\"gateway\":\"!1\"}";
+    }
+    env += "]}";
+    char err[48];
+    TEST_ASSERT_TRUE(c.getVault().importEnvelope(env.c_str(), env.size(), false, err, sizeof err));
+    for (int i = 0; i < 16; i++) {
+        RetunePlan r;
+        std::string k = std::to_string(i);
+        TEST_ASSERT_TRUE(c.planRetune(("c" + k).c_str(), r));
+        TEST_ASSERT_EQUAL_STRING(("ch" + k).c_str(), r.name);
+    }
+    RetunePlan r;
+    TEST_ASSERT_FALSE(c.planRetune("c16", r));
+}
+
 static void test_controller_nextSeq_resync_flow()
 {
     RamProfileStore s;
@@ -134,6 +159,7 @@ void setup()
     RUN_TEST(test_resync_helpers);
     RUN_TEST(test_scan_dedupes_by_node);
     RUN_TEST(test_controller_planRetune_finds_client);
+    RUN_TEST(test_controller_planRetune_finds_each_of_16_clients);
     RUN_TEST(test_controller_nextSeq_resync_flow);
     RUN_TEST(test_controller_scan_collects);
     exit(UNITY_END());

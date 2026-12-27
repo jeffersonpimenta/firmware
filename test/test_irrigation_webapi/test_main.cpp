@@ -932,9 +932,10 @@ static void test_buildAlerts_filtersAcked()
     Alert a1 = {AlertType::SILENT, 0xAA, 0, 1000};
     Alert a2 = {AlertType::BATT_CRITICO, 0xBB, 0, 5000};
     ac.push(a1);
+    ac.ackAll(); // a1 reconhecido em massa; a2 chega depois e fica
     ac.push(a2);
     char buf[512];
-    size_t n = buildAlerts(ac, 6000, 2000, buf, sizeof(buf)); // ack=2000 → a1(1000) reconhecido; a2(5000) fica
+    size_t n = buildAlerts(ac, 6000, buf, sizeof(buf));
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"node\":187"));  // 0xBB
     TEST_ASSERT_FALSE(contains(buf, "\"node\":170")); // 0xAA já reconhecido
@@ -954,7 +955,7 @@ static void test_ackMatch_singleAlert()
 
     TEST_ASSERT_TRUE(ac.ackMatch(0xBB, AlertType::BATT_CRITICO, 0, 5000)); // casa a2
     char buf[512];
-    size_t n = buildAlerts(ac, 6000, 0, buf, sizeof(buf)); // watermark 0 → nada filtrado por tempo
+    size_t n = buildAlerts(ac, 6000, buf, sizeof(buf));
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"node\":170"));   // 0xAA continua pendente
     TEST_ASSERT_FALSE(contains(buf, "\"node\":187"));  // 0xBB reconhecido → some
@@ -962,20 +963,41 @@ static void test_ackMatch_singleAlert()
     TEST_ASSERT_FALSE(ac.ackMatch(0xCC, AlertType::SILENT, 0, 9999)); // nada casa → false
 }
 
-// unackedCount espelha o filtro de buildAlerts: exclui NONE, acked e atMs<=watermark.
+// unackedCount espelha o filtro de buildAlerts: exclui NONE e acked.
 // Alimenta o badge "Alertas" do overview → tem de bater com o tamanho da lista.
 static void test_unackedCount_matchesAlertsFilter()
 {
     AlertCenter ac;
     ac.push({AlertType::SILENT, 0xAA, 0, 1000, false});
+    TEST_ASSERT_EQUAL_UINT(1, ac.unackedCount()); // nada reconhecido
+    ac.ackAll();
+    TEST_ASSERT_EQUAL_UINT(0, ac.unackedCount());
+
     ac.push({AlertType::BATT_CRITICO, 0xBB, 0, 5000, false});
     ac.push({AlertType::CMD_FAIL, 0xCC, 0, 8000, false});
+    TEST_ASSERT_EQUAL_UINT(2, ac.unackedCount()); // os posteriores ao ack em massa
 
-    TEST_ASSERT_EQUAL_UINT(3, ac.unackedCount(0));      // nada reconhecido
-    TEST_ASSERT_EQUAL_UINT(2, ac.unackedCount(2000));   // watermark oculta a1(1000)
+    ac.ackMatch(0xCC, AlertType::CMD_FAIL, 0, 8000); // ack individual do 0xCC
+    TEST_ASSERT_EQUAL_UINT(1, ac.unackedCount());    // resta só 0xBB
+}
 
-    ac.ackMatch(0xCC, AlertType::CMD_FAIL, 0, 8000);    // ack individual do 0xCC
-    TEST_ASSERT_EQUAL_UINT(1, ac.unackedCount(2000));   // resta só 0xBB
+// O ack em massa era um horário comparado com atMs: depois da volta do millis() (49,7 dias) todo alerta
+// novo tinha atMs menor e nascia escondido, no painel e no badge.
+static void test_ackAll_doesNotHideAlertsAfterMillisWrap()
+{
+    AlertCenter ac;
+    ac.push({AlertType::SILENT, 0xAA, 0, UINT32_MAX - 1999, false});
+    ac.ackAll();
+    ac.push({AlertType::CMD_FAIL, 0xCC, 0, UINT32_MAX - 999, false}); // 1 s antes da volta
+    ac.push({AlertType::BATT_CRITICO, 0xBB, 0, 500, false});          // depois da volta
+
+    TEST_ASSERT_EQUAL_UINT(2, ac.unackedCount());
+    char buf[512];
+    TEST_ASSERT_GREATER_THAN(0, buildAlerts(ac, 2000, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(contains(buf, "\"node\":187"));  // 0xBB
+    TEST_ASSERT_TRUE(contains(buf, "\"node\":204"));  // 0xCC
+    TEST_ASSERT_FALSE(contains(buf, "\"node\":170")); // 0xAA reconhecido
+    TEST_ASSERT_TRUE(contains(buf, "\"ageS\":3"));    // 0xCC: 1000 ms antes + 2000 ms depois da volta
 }
 
 // ── Fase 8b — controle de nível (boia) ───────────────────────────────────────
@@ -1495,6 +1517,7 @@ void setup()
     RUN_TEST(test_buildAlerts_filtersAcked);
     RUN_TEST(test_ackMatch_singleAlert);
     RUN_TEST(test_unackedCount_matchesAlertsFilter);
+    RUN_TEST(test_ackAll_doesNotHideAlertsAfterMillisWrap);
     RUN_TEST(test_jsonWriter_scalarArrayCommas);
     RUN_TEST(test_jsonWriter_strEscaping);
     RUN_TEST(test_buildStations_json);

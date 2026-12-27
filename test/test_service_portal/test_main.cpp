@@ -2,6 +2,7 @@
 #include "TestUtil.h"
 #include "modules/irrigation/InputActuationPolicy.h"
 #include "modules/irrigation/ServicePortalApi.h"
+#include "support/RamProfileStore.h"
 #include <cstring>
 #include <unity.h>
 
@@ -29,6 +30,35 @@ static void test_buildClientList_marks_active()
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"canal\":\"bv-irrig\""));
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"active\":true"));  // f2 ativo
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"active\":false")); // f1 inativo
+}
+
+// The portal lists clients straight from the vault (an array of profiles does not fit the loop stack).
+// Its output must match the array version byte for byte, and a buffer too small must give 0, not partial JSON.
+static void test_buildClientList_from_vault_matches_array()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    const char *env =
+        "{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":["
+        "{\"id\":\"f1\",\"nome\":\"A\",\"canal\":{\"nome\":\"c1\",\"psk_b64\":\"1PG7Og==\",\"modem_preset\":\"SHORT_FAST\"},"
+        "\"gateway\":\"!a1b2c3d4\",\"estacoes\":[{\"no\":\"!11\",\"nome\":\"E1\"}]},"
+        "{\"id\":\"f2\",\"nome\":\"B\",\"canal\":{\"nome\":\"c2\",\"psk_b64\":\"1PG7Og==\"},\"gateway\":\"!ffffffff\"},"
+        "{\"id\":\"f3\",\"nome\":\"C\",\"canal\":{\"nome\":\"c3\",\"psk_b64\":\"1PG7Og==\"},\"gateway\":\"!1\"}]}";
+    char a[1024], b[1024], err[48];
+    // Cofre vazio também: {"clients":[]}
+    TEST_ASSERT_TRUE(buildClientList(v, "", b, sizeof b) > 0);
+    TEST_ASSERT_EQUAL_STRING("{\"clients\":[]}", b);
+
+    TEST_ASSERT_TRUE(v.importEnvelope(env, strlen(env), false, err, sizeof err));
+    IrrigationService::LightProfile lp[4];
+    size_t k = v.listClients(lp, 4);
+    TEST_ASSERT_EQUAL_size_t(3, k);
+    size_t na = buildClientList(lp, k, "f2", a, sizeof a);
+    size_t nb = buildClientList(v, "f2", b, sizeof b);
+    TEST_ASSERT_TRUE(na > 0);
+    TEST_ASSERT_EQUAL_size_t(na, nb);
+    TEST_ASSERT_EQUAL_STRING(a, b);
+    TEST_ASSERT_EQUAL_size_t(0, buildClientList(v, "f2", b, na)); // falta o byte do NUL
 }
 
 static void test_parseSelect_reads_id()
@@ -300,6 +330,7 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_buildClientList_marks_active);
+    RUN_TEST(test_buildClientList_from_vault_matches_array);
     RUN_TEST(test_parseSelect_reads_id);
     RUN_TEST(test_buildScanResults_maps_fields);
     RUN_TEST(test_buildStationConfig_emits_fields);
