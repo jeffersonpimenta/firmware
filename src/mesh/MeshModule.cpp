@@ -209,6 +209,7 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
 
         pi.currentRequest = NULL;
     }
+    currentRequest = NULL; // STOP leaves the loop early, and the packet is freed after this call
 
     if (isDecoded && mp.decoded.want_response && toUs) {
         if (currentReply) {
