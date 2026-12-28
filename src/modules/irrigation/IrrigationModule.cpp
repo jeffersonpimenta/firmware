@@ -34,6 +34,59 @@
 #include <string.h>
 #if defined(ARCH_ESP32)
 #include <esp_heap_caps.h>
+
+#ifdef IRRIGATION_BENCH_TRACE
+// Bench station: reports every output change with the time of the board, and takes its inputs from the serial port.
+// The other side is test/irrigation_sim/board_station.py.
+static int8_t benchInput[49]; // 0 = real pin, 1 = held low, 2 = held high
+static void benchDigitalWrite(uint8_t pin, uint8_t level)
+{
+    static uint8_t last[49]; // 0 = unknown, else level + 1
+    digitalWrite(pin, level);
+    if (pin >= sizeof(last) || last[pin] == level + 1)
+        return;
+    last[pin] = level + 1;
+    Serial.printf("\nBENCH PIN %u %u %u\n", (unsigned)millis(), (unsigned)pin, (unsigned)level);
+}
+static int benchDigitalRead(uint8_t pin)
+{
+    if (pin < sizeof(benchInput) && benchInput[pin])
+        return benchInput[pin] - 1;
+    return digitalRead(pin);
+}
+// I <pin> <level> | P <role> | R restart without a warning, like a power cut | F factory reset
+static void benchCommands(IrrigationModule *module)
+{
+    static char line[24];
+    static uint8_t len = 0;
+    while (Serial.available()) {
+        const char c = (char)Serial.read();
+        if (c != '\n') {
+            if (len < sizeof(line) - 1)
+                line[len++] = c;
+            continue;
+        }
+        line[len] = '\0';
+        len = 0;
+        unsigned a = 0, b = 0;
+        const int n = sscanf(line + 1, "%u %u", &a, &b);
+        if (line[0] == 'I' && n == 2 && a < sizeof(benchInput)) {
+            benchInput[a] = b ? 2 : 1;
+        } else if (line[0] == 'P' && n >= 1) {
+            IrrigationWeb::ProvisionReq r = {};
+            r.role = (uint8_t)a;
+            module->portalProvision(r);
+        } else if (line[0] == 'R') {
+            esp_restart();
+        } else if (line[0] == 'F') {
+            module->portalFactoryReset();
+        }
+        Serial.printf("\nBENCH DID %s\n", line);
+    }
+}
+#define digitalWrite benchDigitalWrite
+#define digitalRead benchDigitalRead
+#endif
 #endif
 
 // Default manual open duration when the user double-presses the station button (spec §5.2).
@@ -55,6 +108,8 @@ static const char *AUDIT_LOG_PATH = "/prefs/irrigation_log.dat";
 static const char *AUDIT_LOG_TMP = "/prefs/irrigation_log.tmp";
 static const char *TXSEQ_PATH = "/prefs/irrigation-txseq.dat";
 static const char *TXSEQ_TMP = "/prefs/irrigation-txseq.tmp";
+static const char *RXSEQ_PATH = "/prefs/irrigation-rxseq.dat"; // último comando aceito de cada remetente
+static const char *RXSEQ_TMP = "/prefs/irrigation-rxseq.tmp";
 static const char *AUDIT_FLASH_OLD_PATH = "/prefs/irrigation_audit.dat";
 static constexpr const char *SVC_VAULT_DIR = "/clientes"; // cofre do device SERVICO
 
@@ -326,6 +381,9 @@ class IrrigationUiThread : public concurrency::OSThread
     IrrigationUiThread(IrrigationModule *m, int8_t btnPin, int8_t ledPin)
         : OSThread("IrrigUi"), module(m), btn(btnPin), ledPin(ledPin)
     {
+#ifdef IRRIGATION_BENCH_TRACE
+        Serial.printf("\nBENCH BOOT %u %u\n", (unsigned)millis(), (unsigned)nodeDB->getNodeNum());
+#endif
 #if IRRIGATION_GPIO
         if (btn >= 0)
             configureInput(btn, true);
@@ -337,6 +395,9 @@ class IrrigationUiThread : public concurrency::OSThread
   protected:
     int32_t runOnce() override
     {
+#ifdef IRRIGATION_BENCH_TRACE
+        benchCommands(module);
+#endif
         bool pressed = false;
 #if IRRIGATION_GPIO
         if (btn >= 0)
@@ -441,6 +502,8 @@ IrrigationModule::IrrigationModule()
     if (stagedFileLoad(TXSEQ_PATH, TXSEQ_TMP, &savedSeq, sizeof(savedSeq)) != sizeof(savedSeq))
         savedSeq = 0;
     txSeq.begin(savedSeq);
+    if (stagedFileLoad(RXSEQ_PATH, RXSEQ_TMP, seqTable.entries(), sizeof(seqTable.entries())) != sizeof(seqTable.entries()))
+        seqTable = SeqTable();
     reserveTxSeq();      // antes de start(): fica gravado antes do primeiro envio
     flashWriter.start(); // depois das cargas: até aqui só o loop toca nestes arquivos
     rebootObserver.observe(&notifyReboot);
@@ -533,6 +596,7 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         noteGatewayLink((int8_t)(mp.rx_snr * 4), (int16_t)mp.rx_rssi);
     }
 
+    const uint32_t seqBefore = seqTable.lastSeq(mp.from);
     switch (h.type) {
     case MSG_CMD_VALVULA:
         handleCmdValvula(mp, h);
@@ -633,6 +697,10 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         LOG_DEBUG("Irrigation: unhandled type %d from 0x%08x", h.type, mp.from);
         break;
     }
+    const bool drives = h.type == MSG_CMD_VALVULA || h.type == MSG_CMD_GPO || h.type == MSG_CMD_MAINT ||
+                        h.type == MSG_REMOTE_CMD || h.type == MSG_REMOTE_TRIGGER;
+    if (drives && seqTable.lastSeq(mp.from) != seqBefore)
+        saveSeqTable();
     return ProcessMessage::STOP;
 }
 
@@ -1645,7 +1713,8 @@ void IrrigationModule::handlePairGrant(const meshtastic_MeshPacket &mp, const He
     if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO)
         return;
     // Anti-replay and rate-limit at entry (spec §4).
-    if (!seqTable.checkAndUpdate(mp.from, h.seq)) {
+    // Na janela aberta pelo botão o número não conta: um gateway apagado recomeça a contagem.
+    if (!seqTable.checkAndUpdate(mp.from, h.seq) && stationPairing.state() != StationPairing::State::WINDOW) {
         LOG_WARN("Irrigation: replayed grant seq %u from 0x%08x", h.seq, mp.from);
         return;
     }
@@ -1658,6 +1727,8 @@ void IrrigationModule::handlePairGrant(const meshtastic_MeshPacket &mp, const He
         LOG_WARN("Irrigation: grant from 0x%08x outside pairing window", mp.from);
         return;
     }
+    seqTable.restart(mp.from, h.seq);
+    saveSeqTable();
     commitPairing();
 }
 
@@ -1719,11 +1790,13 @@ void IrrigationModule::eraseFarmFiles()
 {
 #ifdef FSCom
     const char *const files[] = {
-        GW_PROGRAMS_PATH,     GW_PROGRAMS_TMP,     GW_NIVEIS_PATH,      GW_NIVEIS_TMP,      GW_REMOTE_PATH,     GW_REMOTE_TMP,
-        GW_GRUPOS_PATH,       GW_GRUPOS_TMP,       GW_ZONES_PATH,       GW_ZONES_TMP,       GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,
-        GW_STATIONS_PATH,     GW_STATIONS_TMP,     GW_SENSORNAMES_PATH, GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP,
-        GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, ALLOWLIST_PATH,      ALLOWLIST_TMP,      AUDIT_LOG_PATH,     AUDIT_LOG_TMP,
-        AUDIT_FLASH_OLD_PATH, GW_LEAVES_PATH,      GW_LEAVES_TMP,       GW_FARM_PATH,       GW_FARM_TMP};
+        GW_PROGRAMS_PATH,   GW_PROGRAMS_TMP,    GW_NIVEIS_PATH,    GW_NIVEIS_TMP,        GW_REMOTE_PATH,
+        GW_REMOTE_TMP,      GW_GRUPOS_PATH,     GW_GRUPOS_TMP,     GW_ZONES_PATH,        GW_ZONES_TMP,
+        GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,  GW_STATIONS_PATH,  GW_STATIONS_TMP,      GW_SENSORNAMES_PATH,
+        GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
+        ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH,
+        GW_LEAVES_PATH,     GW_LEAVES_TMP,      GW_FARM_PATH,      GW_FARM_TMP,          RXSEQ_PATH,
+        RXSEQ_TMP};
     for (const char *path : files) {
         concurrency::LockGuard g(spiLock);
         if (FSCom.exists(path))
@@ -2633,6 +2706,12 @@ bool IrrigationModule::saveAuditLog()
     bool ok = flashWriter.save(AUDIT_LOG_PATH, AUDIT_LOG_TMP, raw, n);
     free(raw);
     return ok;
+}
+
+void IrrigationModule::saveSeqTable()
+{
+    if (!factoryResetDone && !flashWriter.save(RXSEQ_PATH, RXSEQ_TMP, seqTable.entries(), sizeof(seqTable.entries())))
+        LOG_WARN("Irrigation: last command numbers not saved");
 }
 
 void IrrigationModule::reserveTxSeq()
@@ -3793,7 +3872,7 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
     }
     if (c.kind == K::CLOSE_ALL) {
         uint8_t sent = 0;
-        return gwCloseAll(sent);
+        return gwCloseAll(sent, true);
     }
     const Zone *z = gateway.zones.byId(c.zoneId);
     if (!z)
@@ -3845,7 +3924,7 @@ const HydraulicGroup *IrrigationModule::gwGroupOfPump(uint8_t zoneId) const
     return nullptr;
 }
 
-bool IrrigationModule::gwCloseAll(uint8_t &sent)
+bool IrrigationModule::gwCloseAll(uint8_t &sent, bool everything)
 {
     sent = 0;
     // Programas: o corrente e os que esperavam a vez. Horários futuros seguem valendo.
@@ -3891,6 +3970,12 @@ bool IrrigationModule::gwCloseAll(uint8_t &sent)
             const uint16_t drainS = (waitPump && !restartSeq.hurried()) ? member->stopBeforeCloseS : 0;
             gateway.closeQueue.push(z->id, radio, waitPump ? pump->id : 0, drainS);
         }
+    }
+    // Pedido de uma pessoa: por último, também as que constam fechadas. O gateway pode não saber de uma aberta.
+    for (size_t i = 0; everything && i < gateway.zones.count(); i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        if (z && z->node != 0 && !gateway.closeQueue.has(z->id) && gwZoneKnownClosed(*z))
+            gateway.closeQueue.push(z->id, !isLocalTarget(z->node, nodeDB->getNodeNum()), 0, 0);
     }
     LOG_INFO("Irrigation GW: close all, %u zone(s)", sent);
     gwCloseQueueTick();

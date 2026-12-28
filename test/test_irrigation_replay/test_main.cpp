@@ -26,6 +26,26 @@ static void test_replayAndOldSeq_rejected()
     TEST_ASSERT_TRUE(t.checkAndUpdate(0xa1b2c3d4, 101));
 }
 
+static void test_savedTable_rejectsReplayAfterReboot()
+{
+    SeqTable before, after;
+    before.checkAndUpdate(0xa1b2c3d4, 100);
+    memcpy(after.entries(), before.entries(), sizeof(after.entries()));
+    TEST_ASSERT_FALSE(after.checkAndUpdate(0xa1b2c3d4, 100));
+    TEST_ASSERT_TRUE(after.checkAndUpdate(0xa1b2c3d4, 101));
+}
+
+static void test_newPairing_acceptsAGatewayThatCountsFromTheStart()
+{
+    SeqTable t;
+    t.checkAndUpdate(0xa1b2c3d4, 9000);
+    t.checkAndUpdate(0x22222222, 50);
+    t.restart(0xa1b2c3d4, 3);
+    TEST_ASSERT_FALSE(t.checkAndUpdate(0xa1b2c3d4, 3));
+    TEST_ASSERT_TRUE(t.checkAndUpdate(0xa1b2c3d4, 4));
+    TEST_ASSERT_EQUAL_UINT32(50, t.lastSeq(0x22222222));
+}
+
 static void test_sendersIndependent()
 {
     SeqTable t;
@@ -120,6 +140,8 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_firstSeqFromSender_accepted);
     RUN_TEST(test_replayAndOldSeq_rejected);
+    RUN_TEST(test_savedTable_rejectsReplayAfterReboot);
+    RUN_TEST(test_newPairing_acceptsAGatewayThatCountsFromTheStart);
     RUN_TEST(test_sendersIndependent);
     RUN_TEST(test_tableFull_overwritesLowestSeq);
     RUN_TEST(test_rateLimiter_blocksAboveLimit);

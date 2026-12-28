@@ -150,7 +150,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwRunCommand(const IrrigationWeb::WebCommand &c);
     // "Fechar tudo": aborta programas e para grupos e zonas; `sent` = zonas mandadas fechar (as remotas saem aos
     // poucos no gwTick). false = há zona remota a fechar e o rádio está desligado.
-    bool gwCloseAll(uint8_t &sent);
+    bool gwCloseAll(uint8_t &sent, bool everything = false);  // everything: também as que constam fechadas
     bool gwRestarting() const { return restartSeq.active(); } // a fechar para reiniciar: recusar qualquer mudança
     bool gwNeedsClosing() const;                              // há saída aberta ou de estado incerto
     // live[i] = estado ao vivo de zones.zoneAt(i). Devolve quantas estão abertas.
@@ -476,6 +476,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     EpochCooldown epochCooldowns[StationRegistry::MAX];
     uint32_t lostWritesSeen = 0; // gateway: gravações perdidas que já viraram alerta
     TxSequence txSeq;
+    void saveSeqTable();
     void reserveTxSeq(); // salva o próximo bloco quando o atual está acabando
     // ACK sintético do drive local: confirmado no próximo gwTick para não reentrar no
     // loop de emissão do motor de grupos (noteSent roda depois de gwSendValveCmd).

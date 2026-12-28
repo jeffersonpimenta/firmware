@@ -443,7 +443,7 @@ static void hCommand(HTTPRequest *req, HTTPResponse *res)
     }
     if (cmd.kind == CmdKind::CLOSE_ALL) {
         uint8_t sent = 0;
-        if (!irrigationModule->gwCloseAll(sent)) {
+        if (!irrigationModule->gwCloseAll(sent, true)) {
             sendJson(res, "{\"errors\":[\"rádio desligado: há zonas remotas que não foram fechadas\"]}", 400);
             return;
         }

@@ -287,3 +287,47 @@ def test_pump_group_on_a_busy_public_channel(make_farm):
         farm.run(60)
     assert any(n == pump.name and out == "gpo0" and on for _, n, out, on in farm.history), "the pump never ran"
     settle_closed(farm, farm.nodes, 900)
+
+
+def test_recorded_command_is_void_after_a_restart(make_farm):
+    """Frames taped off the air and played again must not open a valve, not even once the station has restarted."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.run(30)
+    taped, transmit = [], farm.transmit
+
+    def tape(t, air, khz, frame, sender):
+        if sender is gw:
+            taped.append((khz, frame))
+        transmit(t, air, khz, frame, sender)
+
+    farm.transmit = tape
+    command(farm, "open", 1, 600)
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+    farm.transmit = transmit
+    command(farm, "close", 1)
+    farm.until(lambda: not st.valve_open[0], 30, "the valve to close")
+    farm.run(5)
+    st.power_off()
+    st.power_on()
+    farm.run(30)
+    for khz, frame in taped:
+        st.post(farm.now, "F", f"{khz} 6.0 -70 {frame}")
+        farm.run(5)
+        assert not st.valve_open[0], "an old recording opened the valve"
+    assert command(farm, "open", 1, 60)[0] == 200
+    farm.until(lambda: st.valve_open[0], 30, "a new command to work")
+
+
+def test_close_all_reaches_a_valve_the_gateway_believes_closed(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.run(30)
+    farm.out_of_range = {("st1", "gw")}  # the gateway does not hear that the valve opened
+    st.ok("POST", "/api/node/node/pulse", {"valveId": 0, "durationS": 600})
+    farm.until(lambda: st.valve_open[0], 30, "the local test to open the valve")
+    farm.run(5)
+    assert command(farm, "close_all")[0] == 200
+    farm.until(lambda: not st.valve_open[0], 40, "close all")
