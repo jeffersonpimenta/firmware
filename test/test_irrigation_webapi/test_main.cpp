@@ -2047,6 +2047,16 @@ static void test_webpolicy_root_serves_panel_files()
     TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/shared/style.css"));
 }
 
+static void test_webpolicy_home_page_follows_the_role()
+{
+    using WebRequestPolicy::homePage;
+    TEST_ASSERT_EQUAL_STRING("irrigacao/gateway/index.html", homePage(true, true));
+    TEST_ASSERT_EQUAL_STRING("irrigacao/node/index.html", homePage(true, false));
+    TEST_ASSERT_EQUAL_STRING("irrigacao/node/index.html", homePage(false, true)); // first boot: the wizard
+    TEST_ASSERT_TRUE(WebRequestPolicy::rootFileAllowed(homePage(true, true)));
+    TEST_ASSERT_TRUE(WebRequestPolicy::rootFileAllowed(homePage(false, false)));
+}
+
 // Regression: any LittleFS path used to be served, Wi-Fi password and private key included.
 static void test_webpolicy_root_hides_everything_else()
 {
@@ -2582,6 +2592,7 @@ void setup()
     RUN_TEST(test_acionamento_at_maximum_is_sent_in_blocks);
     RUN_TEST(test_other_lists_at_maximum_fit_scratch_buffer);
     RUN_TEST(test_webpolicy_root_serves_panel_files);
+    RUN_TEST(test_webpolicy_home_page_follows_the_role);
     RUN_TEST(test_webpolicy_root_hides_everything_else);
     RUN_TEST(test_webpolicy_root_rejects_traversal);
     RUN_TEST(test_webpolicy_same_origin_accepted);

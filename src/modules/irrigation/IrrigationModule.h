@@ -126,6 +126,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
 
     // --- Serviço do painel web (gateway). Chamados pela cola HTTP (IrrigationWebEndpoints). ---
     bool gwIsGateway() const;
+    bool isProvisioned() const { return provisioned; }
     const IrrigationGateway &gwState() const { return gateway; }
     // Badge "Alertas" do overview: conta pendentes (aplica a mesma régua de reconhecimento de gwBuildAlerts).
     uint16_t gwUnackedAlertCount() const { return (uint16_t)gateway.alerts.unackedCount(); }
@@ -499,6 +500,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Enlace (repetidor): última métrica de rx do gateway + ring de histórico p/ o portal.
     int8_t linkSnrQ = 0;
     int16_t linkRssi = 0;
+    uint32_t linkAtS = 0; // Time::getMillisMonotonic() / 1000 da última escuta
     uint8_t linkHist[12] = {0};
     uint8_t linkHistCount = 0;
     uint8_t linkHistHead = 0;

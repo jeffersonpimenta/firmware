@@ -50,6 +50,7 @@ using namespace httpsserver;
 #include "mesh/http/ContentHandler.h"
 #if !MESHTASTIC_EXCLUDE_IRRIGATION
 #include "modules/irrigation/AccessWindowPolicy.h" // WebRequestPolicy
+#include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/IrrigationPortalEndpoints.h"
 #include "modules/irrigation/IrrigationWebEndpoints.h"
 #include "modules/irrigation/ServicePortalEndpoints.h"
@@ -482,6 +483,14 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
                 reqPath.erase(0, 1);
             parameter1 = reqPath;
         }
+
+#if !MESHTASTIC_EXCLUDE_IRRIGATION
+        // "/" entrega direto a tela do papel da placa. No portal cativo, só para quem digitou o endereço dela: as
+        // sondas do celular, que pedem "/" a outros nomes, seguem para o redirect abaixo.
+        if (parameter1.empty() && irrigationModule &&
+            (!webServerPortalMode || irrigationIsOwnHost(req->getHeader("Host").c_str())))
+            parameter1 = WebRequestPolicy::homePage(irrigationModule->isProvisioned(), irrigationModule->gwIsGateway());
+#endif
 
         // Assets de irrigacao mudam a cada reflash; forca revalidacao para nao servir
         // app.js/index.html/css velhos do cache do browser (portal cativo).

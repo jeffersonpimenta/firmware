@@ -44,6 +44,31 @@ static void boundedBodyMiddleware(HTTPRequest *req, HTTPResponse *res, std::func
                        req->getRequestString());
 }
 
+// O pedido foi feito ao endereço desta placa: um dos seus IPs ou o nome dela na rede.
+bool irrigationIsOwnHost(const char *host)
+{
+    if (WebRequestPolicy::isPanelMdnsHost(host))
+        return true;
+    bool known = false;
+#ifndef IRRIGATION_SIM // no simulador não há interface de rede
+    const IPAddress ips[] = {
+        WiFi.softAPIP(),
+        WiFi.localIP(),
+#if HAS_ETHERNET && defined(USE_WS5500)
+        ETH.localIP(),
+#elif HAS_ETHERNET && defined(USE_CH390D)
+        CH390.localIP(),
+#endif
+    };
+    for (const IPAddress &ip : ips) {
+        const String text = ip.toString();
+        const char *name = text.c_str();
+        known = known || (ip != IPAddress(0, 0, 0, 0) && WebRequestPolicy::hostAllowed(host, &name, 1));
+    }
+#endif
+    return known;
+}
+
 // Sem senha local, quem está na rede opera tudo; aqui só se barra o que outro site manda pelo navegador dele.
 static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
 {
@@ -54,29 +79,10 @@ static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::fun
         sendJson(res, "{\"ok\":false,\"errors\":[\"pedido de outro site recusado\"]}", 403);
         return;
     }
-    if (WebRequestPolicy::needsKnownHost(req->getRequestString().c_str()) && !WebRequestPolicy::isPanelMdnsHost(host.c_str())) {
-        bool known = false;
-#ifndef IRRIGATION_SIM // no simulador não há interface de rede
-        const IPAddress ips[] = {
-            WiFi.softAPIP(),
-            WiFi.localIP(),
-#if HAS_ETHERNET && defined(USE_WS5500)
-            ETH.localIP(),
-#elif HAS_ETHERNET && defined(USE_CH390D)
-            CH390.localIP(),
-#endif
-        };
-        for (const IPAddress &ip : ips) {
-            const String text = ip.toString();
-            const char *name = text.c_str();
-            known = known || (ip != IPAddress(0, 0, 0, 0) && WebRequestPolicy::hostAllowed(host.c_str(), &name, 1));
-        }
-#endif
-        if (!known) {
-            res->setStatusText("Forbidden");
-            sendJson(res, "{\"ok\":false,\"errors\":[\"abra o painel por irrigacao.local ou pelo IP do aparelho\"]}", 403);
-            return;
-        }
+    if (WebRequestPolicy::needsKnownHost(req->getRequestString().c_str()) && !irrigationIsOwnHost(host.c_str())) {
+        res->setStatusText("Forbidden");
+        sendJson(res, "{\"ok\":false,\"errors\":[\"abra o painel por irrigacao.local ou pelo IP do aparelho\"]}", 403);
+        return;
     }
     next();
 }
@@ -113,7 +119,7 @@ static void hNode(HTTPRequest *req, HTTPResponse *res)
     }
     NodeStateCtx c = {};
     irrigationModule->portalFillNodeState(c);
-    char buf[512];
+    char buf[640];
     if (!buildNodeState(c, buf, sizeof(buf))) {
         res->setStatusCode(500);
         return;
