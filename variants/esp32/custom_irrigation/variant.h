@@ -61,6 +61,9 @@
 #define USERPREFS_LORACONFIG_USE_PRESET true
 #define USERPREFS_LORACONFIG_MODEM_PRESET meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST
 #define USERPREFS_LORACONFIG_TX_POWER 30
+// Frequência do canal público LongFast na ANZ (919,875 MHz): a fazenda e a malha pública repassam os pacotes uma da outra.
+// O conteúdo segue cifrado com a chave do canal "irriga".
+#define USERPREFS_LORACONFIG_CHANNEL_NUM 20
 #define USERPREFS_CONFIG_LORA_HOP_LIMIT 4
 #define USERPREFS_CONFIG_DEVICE_ROLE meshtastic_Config_DeviceConfig_Role_CLIENT
 #define USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE meshtastic_Config_DeviceConfig_RebroadcastMode_ALL

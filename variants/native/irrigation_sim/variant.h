@@ -4,7 +4,7 @@
 #define HAS_GPS 0
 #define HAS_TRAFFIC_MANAGEMENT 0
 #define HAS_VARIABLE_HOPS 0
-#define MAX_RX_TOPHONE 32
+#define MAX_RX_TOPHONE 2 // 8 on the board: with no phone the queue stays full, and here it must fill before the soak measures
 #define MAX_NUM_NODES 120
 
 #define IRRIGATION_NUM_VALVES 2
@@ -28,6 +28,7 @@
 #define USERPREFS_LORACONFIG_USE_PRESET true
 #define USERPREFS_LORACONFIG_MODEM_PRESET meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST
 #define USERPREFS_LORACONFIG_TX_POWER 30
+#define USERPREFS_LORACONFIG_CHANNEL_NUM 20
 #define USERPREFS_CONFIG_LORA_HOP_LIMIT 4
 #define USERPREFS_CONFIG_DEVICE_ROLE meshtastic_Config_DeviceConfig_Role_CLIENT
 #define USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE meshtastic_Config_DeviceConfig_RebroadcastMode_ALL
