@@ -89,6 +89,41 @@ def test_power_cut_inside_a_file_write(make_farm, node_name):
     farm.until(lambda: st.valve_open[0], 60, "the farm to work after the cuts")
 
 
+def test_full_flash_keeps_the_farm_working(make_farm):
+    """Nothing can be saved: valves still obey, what was saved before survives a power cycle, and saving resumes later."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.run(30)
+    for node in (gw, st):
+        node.disk_full(True)
+    farm.run(1)
+    zone = {"id": 2, "name": "Nova", "node": st.num, "tipo": 0, "index": 1, "maxMin": 30, "padraoMin": 5}
+    print("zone with a full flash:", gw.http("POST", "/api/gateway/zones", zone))
+    print("station config with a full flash:", st.http("POST", "/api/node/node/restore", {"hbMinutes": 17}))
+    farm.run(3)
+    assert 12 in [a["type"] for a in gw.ok("GET", "/api/gateway/alerts")], "the panel does not say that nothing was saved"
+    for want in (True, False) * 3:
+        command(farm, "open" if want else "close", 1, 300)
+        farm.until(lambda: st.valve_open[0] == want, 60, "the valve to obey with a full flash")
+        farm.run(20)
+    for node in (gw, st):
+        node.power_off()
+        node.power_on()
+    farm.run(20)
+    assert 1 in [z["id"] for z in gw.ok("GET", "/api/gateway/zones")], "the full flash lost the zones"
+    state = st.ok("GET", "/api/node/node")
+    assert state["provisioned"] and state["boundGateway"] == gw.num, f"the full flash lost the pairing: {state}"
+    gw.ok("POST", "/api/gateway/zones", zone)  # the new processes have room again
+    farm.run(10)
+    gw.power_off()
+    gw.power_on()
+    farm.run(15)
+    assert 2 in [z["id"] for z in gw.ok("GET", "/api/gateway/zones")], "saving did not resume"
+    command(farm, "open", 1, 60)
+    farm.until(lambda: st.valve_open[0], 60, "the farm to work afterwards")
+
+
 def test_burst_of_commands_and_buttons(make_farm):
     farm = make_farm(2)
     gw, a, b = farm.nodes
@@ -138,8 +173,9 @@ def test_hostile_requests_do_not_crash(make_farm):
     farm.run(30)
 
 
-def test_full_farm_of_stations(make_farm):
-    farm = make_farm(8, seed=5)
+@pytest.mark.parametrize("count", [8, 16])
+def test_full_farm_of_stations(make_farm, count):
+    farm = make_farm(count, seed=5)
     gw, stations = farm.nodes[0], farm.nodes[1:]
     for i, st in enumerate(stations):
         farm.zone(gw, i + 1, st)

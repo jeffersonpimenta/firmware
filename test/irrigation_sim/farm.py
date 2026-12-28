@@ -166,6 +166,9 @@ class Node:
         """Power fails inside the n-th file operation from now."""
         self.post(self.farm.now, "X", n)
 
+    def disk_full(self, full):
+        self.post(self.farm.now, "D", int(full))
+
     def read_log(self):
         with open(self.dir + ".log", errors="replace") as f:
             return f.read()

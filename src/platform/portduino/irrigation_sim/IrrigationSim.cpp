@@ -32,7 +32,8 @@ size_t __sanitizer_get_heap_size(void);
 
 // Protocol: text lines, times in microseconds of farm time.
 //   bench -> node   T now | F t khz snr rssi hex | I t pin level | A t pin value | V t centivolts | H t method url body|- |
-//                   C t khz end (carrier heard until) | S t | X t writes | G horizon (runs until then)
+//                   C t khz end (carrier heard until) | S t | X t writes | D t full |
+//                   G horizon (runs until then)
 //   node -> bench   B (booted, wants T) | P t pin level | F t khz airtime_ms hex | h t status hex|- | s t json | R t (rebooting)
 //   |
 //                   K t (power cut by X) | E t (reached the horizon)
@@ -131,6 +132,7 @@ uint32_t bootMillis;           // millis() at boot, to start close to its 49.7 d
 int64_t epoch0 = 1893456000LL; // farm time 0 = 2030-01-01T00:00:00Z, later than any build
 uint16_t vbat;
 int analog[64];
+bool diskFull = false;   // every file write fails
 int32_t writesLeft = -1; // -1 = no limit; at 0 the power is cut inside the next file write
 
 struct Timer {
@@ -392,6 +394,9 @@ void dispatch(char kind, char *a)
             carrierEnd = std::max<uint64_t>(carrierEnd, strtoull(p, nullptr, 10));
         break;
     }
+    case 'D':
+        diskFull = atoi(a) != 0;
+        break;
     case 'X':
         writesLeft = atoi(a);
         break;
@@ -591,6 +596,8 @@ extern "C" size_t __wrap_fwrite(const void *p, size_t size, size_t n, FILE *f)
 {
     if (f == stdout || f == stderr)
         return __real_fwrite(p, size, n, f);
+    if (diskFull)
+        return 0;
     if (writesLeft == 1) { // half of the last block reaches the disk
         __real_fwrite(p, 1, size * n / 2, f);
         fflush(f);
