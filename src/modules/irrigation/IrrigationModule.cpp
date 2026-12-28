@@ -4033,8 +4033,9 @@ bool IrrigationModule::routeZoneToGroup(uint8_t zoneId, bool open, uint16_t dura
     if (!hg)
         return false; // zona livre — chamador segue caminho direto/OpenGate
     if (open) {
-        // Intertravamento: zona bloqueada não entra no desejado (mesma política do scheduler).
-        if (gateway.interlockEngine.zoneVerdict(zoneId).bloqueada) {
+        // Intertravamento: zona ou bomba bloqueada não entra no desejado (mesma política do scheduler).
+        if (gateway.interlockEngine.zoneVerdict(zoneId).bloqueada ||
+            (hg->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(hg->bombaZoneId).bloqueada)) {
             const Zone *z = gateway.zones.byId(zoneId);
             auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, zoneId,
                        AuditResult::NACK, z ? z->node : 0);
@@ -4059,6 +4060,15 @@ uint32_t IrrigationModule::gwSensorStaleMs(uint32_t node) const
     if (cfg.hbBackoffEnabled() && airTime)
         hbMin *= IrrigationAirtime::hbBackoffFactor(airTime->channelUtilizationPercent());
     return sensorStaleAfterMs(silencioMin, (uint16_t)(hbMin > 0x5555 ? 0x5555 : hbMin));
+}
+
+// Teto de abertura configurado na estação (ValveController::open o aplica por cima do comando); 0 = nenhum.
+static uint16_t stationMaxOpenS(const StationEntry *st)
+{
+    IrrigationSettings cfg;
+    if (!st || st->desiredEpoch == 0 || !migrateIrrigationSettings(st->blob, sizeof(st->blob), cfg))
+        return 0;
+    return cfg.maxOpenConfigS;
 }
 
 // Decisão §2: loop principal do gateway — scheduler, espelho, retries, silêncio.
@@ -4231,6 +4241,10 @@ void IrrigationModule::gwTick()
 
     // --- Fase 7a: motor de grupos hidráulicos ---
     {
+        for (size_t i = 0; i < gateway.groups.count(); i++)
+            if (const HydraulicGroup *hg = gateway.groups.groupAt(i))
+                gateway.groupEngine.setPumpBlocked(hg->id, hg->bombaZoneId != 0 &&
+                                                               gateway.interlockEngine.zoneVerdict(hg->bombaZoneId).bloqueada);
         GroupEmit emits[HydraulicGroupEngine::MAX_GROUPS * 2];
         size_t ne = gateway.groupEngine.tick(gateway.groups, gateway.zones, millis(), emits,
                                              sizeof(emits) / sizeof(emits[0]));
@@ -4238,6 +4252,9 @@ void IrrigationModule::gwTick()
             const GroupEmit &em = emits[i];
             const StationEntry *st = gateway.stations.byNode(em.node);
             uint8_t attempts = (st && st->retries > 0) ? st->retries : 3;
+            const uint16_t stationMaxS = (em.action == 1 && em.tipo == 0) ? stationMaxOpenS(st) : 0;
+            if (stationMaxS != 0)
+                gateway.groupEngine.limitOpen(em.node, em.zoneId, stationMaxS);
             uint32_t seq = gwSendValveCmd(em.node, em.index, em.tipo, em.action, em.durationS, em.zoneId, attempts,
                                           AuditOrigin::GRUPO_HIDRAULICO);
             if (seq == 0) {

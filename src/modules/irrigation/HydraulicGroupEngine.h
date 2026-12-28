@@ -20,7 +20,10 @@ class HydraulicGroupEngine {
     static constexpr uint16_t PUMP_MARGIN_S = 120;
     static constexpr uint16_t PUMP_CEILING_S = 7200; // estação clampa em 120 min
     static constexpr uint32_t START_WINDOW_MS = 3600000u; // janela de max_partidas_hora
-    static constexpr uint32_t RENEW_MARGIN_MS = 10000; // margem p/ renovar timer local antes do prazo
+    static constexpr uint32_t CMD_BUDGET_MS = 25000;      // pior caso de um comando: 3 envios a 8 s + folga de tick
+    static constexpr uint32_t WISH_GRACE_MS = 5000;       // o cronograma fecha a etapa antes de o pedido vencer
+    static constexpr uint32_t OPEN_RETRY_MS = 10000;      // entre tentativas de abrir recusadas na hora
+    static constexpr uint8_t MAX_OPEN_FAILS = 3;          // depois disso desiste da zona, com alerta
 
     enum class State : uint8_t {
         IDLE, OPENING, START_WAIT, PUMP_WAIT_ACK, RUNNING,
@@ -45,6 +48,10 @@ class HydraulicGroupEngine {
     void onNack(uint32_t node, uint32_t ackedSeq);
     void onCmdFailed(uint32_t node, uint8_t zoneId, uint8_t action);
     void observeActual(uint8_t groupId, uint8_t zoneId, bool open);
+    // Intertravamento na zona da bomba: não parte nem renova; ligada, para e drena. Informar antes de cada tick().
+    void setPumpBlocked(uint8_t groupId, bool blocked);
+    // Teto de abertura da própria estação para o ABRIR recém-emitido: a válvula fecha antes do que foi pedido.
+    void limitOpen(uint32_t node, uint8_t zoneId, uint16_t maxS);
 
     // Ciclo em curso (bomba ou válvulas em movimento). DEFERRED não conta: nada aberto, só um desejo à espera.
     bool busy(uint8_t groupId) const;
@@ -66,20 +73,34 @@ class HydraulicGroupEngine {
 
   private:
     struct ZoneRt {
-        uint8_t zoneId = 0;          // 0 = slot livre
-        bool wanted = false;
-        uint16_t wantDurS = 0;
-        bool confirmed = false;      // aberta confirmada
-        uint32_t localExpiresMs = 0; // deadline do timer local (0 = fechada)
+        uint8_t zoneId = 0; // 0 = slot livre
+        // Bitfields: são 64 slots sempre na RAM. Sem inicializador (C++17): crie sempre com {}.
+        bool wanted : 1;
+        bool sent : 1;         // ABRIR deste pedido já saiu: wishEndMs vale
+        bool restamp : 1;      // reaberta já aberta: o prazo recomeça no próximo tick
+        bool renew : 1;        // pode reenviar ABRIR para renovar o timer da estação
+        bool confirmed : 1;    // aberta confirmada
+        bool closeFailed : 1;  // FECHAR sem resposta: pode já estar fechada
+        uint8_t openFails : 2; // até MAX_OPEN_FAILS
+        uint16_t wantDurS = 0; // duração pedida; se a válvula caiu, o que faltava
+        uint32_t wishEndMs = 0;
+        uint32_t openMs = 0;         // último ABRIR do pedido
+        uint32_t localExpiresMs = 0; // o mais cedo que o timer da estação fecha (0 = fechada ou desconhecido)
     };
+    static_assert(sizeof(ZoneRt) == 16 && MAX_OPEN_FAILS <= 3, "ZoneRt: tamanho e openFails:2");
     struct PendCmd {                 // um comando emitido aguardando ACK
         bool inUse = false;
         uint32_t node = 0, seq = 0;
         uint8_t zoneId = 0, action = 0;
+        uint16_t durS = 0;
+        uint32_t expiresMs = 0; // timer local que o ACK confirma
     };
     struct GroupRt {
         State state = State::IDLE;
         bool pump = false;
+        bool pumpBlocked = false;   // intertravamento ativo na zona da bomba
+        uint32_t pumpExpiresMs = 0; // o mais cedo que o timer local da bomba a desliga (vale com pump)
+        uint32_t pumpOffByMs = 0;   // o mais tarde
         uint8_t curZone = 0;
         uint8_t nextZone = 0;
         uint32_t waitStartMs = 0;
@@ -93,10 +114,10 @@ class HydraulicGroupEngine {
         bool reachedRunning = false; // grupo já estabeleceu RUNNING com a bomba ligada (gate p/ reconcile)
         uint8_t openFailZone = 0;    // zona cuja abertura falhou (p/ alerta)
         PendCmd pend;                // 1 comando pendente por grupo (sequencial)
-        ZoneRt zones[MAX_ZONES];
+        ZoneRt zones[MAX_ZONES] = {};
     };
 
-    GroupRt rt[MAX_GROUPS];
+    GroupRt rt[MAX_GROUPS] = {};
     GroupAlert alertRing[16];
     size_t aHead = 0, aTail = 0, aCount = 0;
 
@@ -108,7 +129,16 @@ class HydraulicGroupEngine {
     bool resolve(const ZoneTable &zones, uint8_t zoneId, GroupEmit &e) const;
     // Config aponta para zona inexistente: desiste de abri-la, em vez de esperar para sempre.
     void dropWish(uint8_t groupId, ZoneRt &z);
+    static void clearWish(ZoneRt &z);
+    void dropWishes(uint8_t groupId, GroupRt &g, uint8_t code, uint8_t zoneId); // todas, com um só alerta
+    static void pauseWish(ZoneRt &z, uint32_t nowMs);                           // guarda o que falta para quando reabrir
+    static void arm(GroupRt &g, const GroupEmit &e, uint32_t nowMs);
     uint16_t pumpDur(uint16_t zoneDurS) const;
+    static uint16_t openSecs(const HydraulicGroup &cfg, uint16_t wantS); // pedido + folga para a bomba parar antes
+    static uint32_t stopLeadMs(const HydraulicGroup &cfg);               // antecedência da parada sobre o timer da válvula
+    // Válvulas que seguem abertas por tempo bastante para uma parada ordenada da bomba.
+    static size_t coveredCount(const GroupRt &g, const HydraulicGroup &cfg, uint32_t nowMs, const ZoneRt *except = nullptr);
+    uint16_t pumpSecs(const GroupRt &g, const HydraulicGroup &cfg, uint32_t nowMs) const; // 0 = sem válvulas para isso
     size_t confirmedCount(const GroupRt &g) const;
     uint8_t pruneStarts(GroupRt &g, uint32_t nowMs) const; // remove partidas > 1h, devolve count
     void registerStart(GroupRt &g, uint32_t nowMs);        // prune + append + lastStartMs

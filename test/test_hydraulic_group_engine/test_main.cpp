@@ -1,6 +1,7 @@
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "modules/irrigation/HydraulicGroupEngine.h"
+#include "modules/irrigation/ProgramScheduler.h"
 #include <unity.h>
 
 using State = HydraulicGroupEngine::State;
@@ -57,7 +58,7 @@ static void test_happy_path_min1()
     GroupEmit em = tick1(e, t, z, 1000);
     TEST_ASSERT_EQUAL_UINT8(1, em.zoneId);
     TEST_ASSERT_EQUAL_UINT8(1, em.action);
-    TEST_ASSERT_EQUAL_UINT16(600, em.durationS);
+    TEST_ASSERT_EQUAL_UINT16(768, em.durationS); // 600 + folga: o timer da estação vence depois da parada da bomba
     TEST_ASSERT_EQUAL_HEX32(NODE, em.node);
     e.noteSent(NODE, 1, 1, 501);
 
@@ -233,13 +234,15 @@ static void test_open_next_falha_sem_renovar_desliga_bomba()
     HydraulicGroupTable t; t.upsert(grp());
     HydraulicGroupEngine e; e.reset();
     e.setDesired(1, 1, true, 30); // dur curta: 30 s
-    tick1(e, t, z, 1000); e.noteSent(NODE, 1, 1, 1); e.onAck(NODE, 1); // V1 expira ~31000ms
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1); // timer da estação: 30 + 168 s -> 199000ms
     tick1(e, t, z, 6000); e.noteSent(NODE, 9, 1, 2); e.onAck(NODE, 2);
     e.setDesired(1, 1, false, 0);
     e.setDesired(1, 2, true, 600);
     tick1(e, t, z, 25000); e.noteSent(NODE, 2, 1, 3);
-    e.onCmdFailed(NODE, 2, 1); // perto do prazo de V1 (31000)
-    GroupEmit poff = tick1(e, t, z, 30000);
+    e.onCmdFailed(NODE, 2, 1);
+    GroupEmit poff = tick1(e, t, z, 141000); // faltam 58 s p/ V1 fechar: o tempo de uma parada ordenada
     TEST_ASSERT_EQUAL_UINT8(9, poff.zoneId); // desliga a bomba primeiro
     TEST_ASSERT_EQUAL_UINT8(0, poff.action);
     TEST_ASSERT_EQUAL(State::PUMP_OFF_WAIT, e.stateOf(1));
@@ -480,7 +483,13 @@ static void test_pump_start_falha_fecha_tudo()
     }
     TEST_ASSERT_FALSE(e.pumpOn(1));
     State st = e.stateOf(1);
-    TEST_ASSERT_TRUE(st == State::DRAIN || st == State::CLOSE_LAST_WAIT || st == State::IDLE);
+    // sem resposta, a bomba pode ter ligado: o desligar tem de ser confirmado antes de fechar V1.
+    TEST_ASSERT_EQUAL(State::PUMP_OFF_WAIT, st);
+    TEST_ASSERT_EQUAL_UINT32(1, n);
+    TEST_ASSERT_EQUAL_UINT8(9, out[0].zoneId);
+    TEST_ASSERT_EQUAL_UINT8(0, out[0].action);
+    e.noteSent(NODE, 9, 0, 3);
+    e.onAck(NODE, 3);
 
     HydraulicGroupEngine::GroupAlert al; bool got = false;
     while (e.takeAlert(al)) if (al.code == HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF) got = true;
@@ -707,6 +716,596 @@ static void test_missing_member_zone_does_not_block_the_others()
     TEST_ASSERT_EQUAL_UINT8(2, tick1(e, t, z, 2000).zoneId);
 }
 
+// Stations, radio and heartbeats around the engine, one step per second, zone ids as indexes. Every step checks the
+// property the whole suite exists for: a running pump always has minOpen valves physically open.
+struct Rig {
+    struct Output {
+        bool on = false;
+        uint32_t offAtMs = 0;
+    } out[10];
+    struct Command { // what CommandTracker does: 3 sends, 8 s apart
+        bool active = false;
+        GroupEmit em;
+        uint32_t seq = 0, sentMs = 0;
+        uint8_t left = 0;
+        bool acked = false;
+    } cmd[10];
+    ZoneTable z;
+    HydraulicGroupTable t;
+    HydraulicGroup g;
+    HydraulicGroupEngine e;
+    uint32_t now;
+    uint32_t seq = 0;
+    uint32_t steps = 0;
+    uint16_t stationMaxS = 0;
+    bool deaf[10] = {false};  // command never reaches the output
+    bool noAck[10] = {false}; // it does, but the answer is lost
+    bool offline = false;     // gateway gone: stations left to their own timers
+    uint32_t pumpStarts = 0, commands = 0, maxValves = 0;
+    uint32_t openS[10] = {0}; // seconds each output was on
+    uint32_t alerts[16] = {0};
+
+    explicit Rig(const HydraulicGroup &cfg, uint32_t startMs = 1000) : g(cfg), now(startMs)
+    {
+        seedZones(z);
+        for (uint8_t id = 3; id <= 4; id++) {
+            Zone v;
+            v.id = id;
+            v.node = NODE;
+            v.index = id - 1;
+            v.maxMin = 120;
+            z.upsert(v);
+        }
+        TEST_ASSERT_TRUE(t.upsert(cfg));
+    }
+    uint32_t valvesOpen() const
+    {
+        uint32_t n = 0;
+        for (uint8_t id = 1; id <= 4; id++)
+            n += out[id].on;
+        return n;
+    }
+    void deliver(Command &c)
+    {
+        const uint8_t id = c.em.zoneId;
+        if (deaf[id])
+            return;
+        uint32_t dur = c.em.durationS;
+        if (id != 9 && stationMaxS && dur > stationMaxS)
+            dur = stationMaxS;
+        if (c.em.action && id == 9 && !out[id].on)
+            pumpStarts++;
+        TEST_ASSERT_FALSE_MESSAGE(c.em.action && dur == 0, "output opened without a timer");
+        out[id].on = c.em.action != 0;
+        out[id].offAtMs = now + dur * 1000;
+        c.acked = !noAck[id];
+    }
+    void check()
+    {
+        if (out[9].on)
+            TEST_ASSERT_TRUE_MESSAGE(valvesOpen() >= g.minOpen, "pump running against closed valves");
+        if (valvesOpen() > maxValves)
+            maxValves = valvesOpen();
+    }
+    void step()
+    {
+        now += 1000;
+        steps++;
+        for (uint8_t id = 1; id < 10; id++) {
+            openS[id] += out[id].on;
+            if (out[id].on && (int32_t)(now - out[id].offAtMs) >= 0)
+                out[id].on = false;
+        }
+        check();
+        if (offline)
+            return;
+        for (auto &c : cmd) {
+            if (!c.active)
+                continue;
+            if (c.acked) {
+                c.active = false;
+                e.onAck(NODE, c.seq);
+            } else if (now - c.sentMs >= 8000 && c.left-- > 1) {
+                c.sentMs = now;
+                c.seq = ++seq;
+                e.noteSent(NODE, c.em.zoneId, c.em.action, c.seq);
+                deliver(c);
+            } else if (now - c.sentMs >= 8000) {
+                c.active = false;
+                e.onCmdFailed(NODE, c.em.zoneId, c.em.action);
+            }
+        }
+        if (steps % 60 == 0)
+            for (uint8_t id = 1; id <= 4; id++)
+                if (!cmd[id].active)
+                    e.observeActual(1, id, out[id].on);
+        GroupEmit em[4];
+        const size_t n = e.tick(t, z, now, em, 4);
+        for (size_t i = 0; i < n; i++) {
+            Command &c = cmd[em[i].zoneId];
+            c = Command{};
+            c.active = true;
+            c.em = em[i];
+            c.seq = ++seq;
+            c.sentMs = now;
+            c.left = 3;
+            commands++;
+            if (stationMaxS && em[i].action == 1 && em[i].zoneId != 9)
+                e.limitOpen(NODE, em[i].zoneId, stationMaxS);
+            e.noteSent(NODE, em[i].zoneId, em[i].action, c.seq);
+            deliver(c);
+        }
+        HydraulicGroupEngine::GroupAlert ga;
+        while (e.takeAlert(ga))
+            alerts[ga.code]++;
+        check();
+    }
+    void run(uint32_t seconds)
+    {
+        while (seconds--)
+            step();
+    }
+    void assertAllOff()
+    {
+        TEST_ASSERT_FALSE(out[9].on);
+        TEST_ASSERT_EQUAL_UINT32(0, valvesOpen());
+        TEST_ASSERT_EQUAL(State::IDLE, e.stateOf(1));
+    }
+};
+
+static HydraulicGroup grp4(uint8_t minOpen, uint8_t maxOpen)
+{
+    HydraulicGroup g = grp();
+    g.zoneIds[2] = 3;
+    g.zoneIds[3] = 4;
+    g.zoneCount = 4;
+    g.minOpen = minOpen;
+    g.maxOpen = maxOpen;
+    return g;
+}
+
+// Opens from the panel, portal, level rules and remote buttons send no close. The wish used to outlive its duration: the
+// valve closed on its own timer under the running pump, the heartbeat stopped the group, and it started again, forever.
+static void test_timed_open_ends_once_pump_first()
+{
+    HydraulicGroup g = grp();
+    g.minRunMin = 5;
+    Rig r(g);
+    r.e.setDesired(1, 1, true, 600);
+    r.run(4 * 3600);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(15, 600, r.openS[9]);
+    TEST_ASSERT_UINT32_WITHIN(25, 610, r.openS[1]); // closed by command, not by the longer station timer
+    TEST_ASSERT_EQUAL_UINT32(0, r.alerts[HydraulicGroupEngine::GA_REBOOT_RECONCILE]);
+}
+
+// Deadlines on the far side of the 32-bit wrap must neither expire at once nor never.
+static void test_timed_open_across_millis_wrap()
+{
+    for (uint32_t before = 0; before <= 900; before += 60) {
+        Rig r(grp(), 0u - before * 1000);
+        r.e.setDesired(1, 1, true, 600);
+        r.run(1200);
+        r.assertAllOff();
+        TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+        TEST_ASSERT_UINT32_WITHIN(15, 600, r.openS[9]);
+    }
+}
+
+// The minimum run time holds the pump on after the last wish, but the valve still closes by itself.
+static void test_min_run_does_not_outlive_the_valve()
+{
+    HydraulicGroup g = grp();
+    g.minRunMin = 30;
+    Rig r(g);
+    r.e.setDesired(1, 1, true, 60);
+    r.run(3600);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_GREATER_THAN_UINT32(100, r.openS[9]);
+}
+
+// If the gateway disappears nobody stops the pump: its own timer has to run out before the valve's.
+static void test_pump_timer_ends_before_valve_timer()
+{
+    const uint16_t durations[] = {10, 60, 600, 7200};
+    for (uint16_t d : durations) {
+        Rig r(grp());
+        r.e.setDesired(1, 1, true, d);
+        while (r.steps < 60 && !r.e.pumpOn(1))
+            r.step();
+        TEST_ASSERT_TRUE(r.out[9].on);
+        r.offline = true;
+        r.run(7400);
+        TEST_ASSERT_FALSE(r.out[9].on);
+        TEST_ASSERT_EQUAL_UINT32(0, r.valvesOpen());
+    }
+}
+
+// A station may cap openings below what was asked for. The gateway has to stop the pump by the capped time.
+static void test_station_limit_stops_pump_in_time()
+{
+    Rig r(grp());
+    r.stationMaxS = 300;
+    r.e.setDesired(1, 1, true, 3600);
+    r.run(7200);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_LESS_THAN_UINT32(300, r.openS[9]);
+}
+
+// Opening again used to change nothing at the station, whose first timer then closed the valve under the pump.
+static void test_reopen_extends_the_run()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 300);
+    r.run(250);
+    r.e.setDesired(1, 1, true, 900);
+    r.run(2400);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(20, 1150, r.openS[9]);
+}
+
+// Level rules ask for the 2 h ceiling every minute for as long as the tank is low. The pump must not cycle, and the
+// renewals must not become a valve and a pump command per minute on the air.
+static void test_level_rule_renewals_keep_one_run()
+{
+    Rig r(grp());
+    for (uint32_t min = 0; min < 5 * 60; min++) {
+        r.e.setDesired(1, 1, true, 7200);
+        r.run(60);
+    }
+    TEST_ASSERT_TRUE(r.out[9].on);
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_LESS_THAN_UINT32(12, r.commands);
+    r.e.setDesired(1, 1, false, 0);
+    r.run(120);
+    r.assertAllOff();
+}
+
+// At the 2 h ceiling there is no room for the valve to outlast the pump; one renewal makes it.
+static void test_full_two_hours()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 7200);
+    r.run(3 * 3600);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(15, 7200, r.openS[9]);
+}
+
+// Stations refuse a valve open without a timer, and a pump with 0 s would run to the ceiling.
+static void test_zero_duration_opens_nothing()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 0);
+    r.run(60);
+    TEST_ASSERT_EQUAL_UINT32(0, r.commands);
+    r.e.setDesired(1, 1, true, 300);
+    r.run(60);
+    r.e.setDesired(1, 1, true, 0); // leaves the running wish alone
+    r.run(600);
+    TEST_ASSERT_UINT32_WITHIN(15, 300, r.openS[9]);
+    r.assertAllOff();
+}
+
+// The real scheduler against the engine: the close and the next open come in the same second, so a wish that expired
+// any earlier would stop the pump between steps.
+static void test_program_steps_share_one_pump_start()
+{
+    HydraulicGroup g = grp4(1, 1);
+    g.minRunMin = 0;
+    Rig r(g);
+    ProgramScheduler s;
+    Program p;
+    p.id = 1;
+    p.daysMask = 0x7F;
+    p.startMinute = 1;
+    p.stepCount = 4;
+    const uint8_t order[] = {1, 2, 2, 4}; // the same zone twice in a row too
+    for (uint8_t i = 0; i < 4; i++) {
+        p.steps[i].zoneId = order[i];
+        p.steps[i].durationMin = 10;
+    }
+    TEST_ASSERT_TRUE(s.upsert(p));
+    const uint32_t day = 20000u * 86400u;
+    for (uint32_t sec = 0; sec < 4000; sec++) {
+        for (;;) {
+            const SchedAction a = s.tick(day + 60 + sec);
+            if (a.type == SchedAction::Type::NONE)
+                break;
+            r.e.setDesired(1, a.zoneId, a.type == SchedAction::Type::OPEN, a.durationS);
+        }
+        r.step();
+    }
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(20, 2400, r.openS[9]);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(2, r.maxValves);
+}
+
+// Waiting for a pump start allowance must not use up the time asked for.
+static void test_deferred_open_keeps_its_duration()
+{
+    HydraulicGroup g = grp();
+    g.maxStartsHour = 1;
+    Rig r(g);
+    r.e.setDesired(1, 1, true, 60);
+    r.run(300);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(1200);
+    TEST_ASSERT_EQUAL(State::DEFERRED, r.e.stateOf(1));
+    TEST_ASSERT_EQUAL_UINT32(0, r.openS[2]);
+    r.run(3600);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(2, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(25, 610, r.openS[2]);
+}
+
+// A station that restarts closes its valves. The group recovers, with the time left and not the whole duration again.
+static void test_valve_lost_mid_run_resumes_with_the_rest()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(298); // between two of the rig's own heartbeats
+    r.e.observeActual(1, 1, false);
+    r.run(1500);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(2, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(40, 600, r.openS[9]);
+}
+
+// One lost open at the start of a cycle used to leave the valve open and the pump off for the whole run.
+static void test_first_open_failing_once_still_starts_the_pump()
+{
+    Rig r(grp());
+    r.deaf[1] = true;
+    r.e.setDesired(1, 1, true, 600);
+    r.run(30); // 3 sends, no answer
+    TEST_ASSERT_EQUAL_UINT32(0, r.pumpStarts);
+    r.deaf[1] = false;
+    r.run(1200);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(15, 600, r.openS[9]); // counted from the open that worked
+}
+
+// A dead station must end in an alert, not in commands on the air for ever.
+static void test_failing_open_gives_up_with_an_alert()
+{
+    Rig r(grp());
+    r.deaf[1] = true;
+    r.e.setDesired(1, 1, true, 600);
+    r.run(3600);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(HydraulicGroupEngine::MAX_OPEN_FAILS, r.commands);
+    TEST_ASSERT_EQUAL_UINT32(1, r.alerts[HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF]);
+    TEST_ASSERT_EQUAL_UINT32(0, r.pumpStarts);
+}
+
+// The next step's station is dead: the previous valve is held open while there are tries left, then the pump stops first.
+static void test_failing_next_zone_stops_in_order()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(600);
+    r.deaf[2] = true;
+    r.e.setDesired(1, 1, false, 0);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(1200);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_EQUAL_UINT32(1, r.alerts[HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF]);
+}
+
+// Asked for again while draining, the valve is still open: the group went idle and never started the pump.
+static void test_request_during_drain_starts_the_pump_again()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    r.e.setDesired(1, 1, false, 0);
+    while (r.e.stateOf(1) != State::DRAIN && r.steps < 100)
+        r.step();
+    TEST_ASSERT_EQUAL(State::DRAIN, r.e.stateOf(1));
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    TEST_ASSERT_TRUE(r.out[9].on);
+    TEST_ASSERT_EQUAL_UINT32(2, r.pumpStarts);
+    r.run(1200);
+    r.assertAllOff();
+}
+
+// Same request with the pump out of starts: it waits, and the valve does not stay open without a pump.
+static void test_request_during_drain_respects_max_starts()
+{
+    HydraulicGroup g = grp();
+    g.maxStartsHour = 1;
+    Rig r(g);
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    r.e.setDesired(1, 1, false, 0);
+    while (r.e.stateOf(1) != State::DRAIN && r.steps < 100)
+        r.step();
+    r.e.setDesired(1, 1, true, 600);
+    r.run(30);
+    TEST_ASSERT_EQUAL(State::DEFERRED, r.e.stateOf(1));
+    TEST_ASSERT_EQUAL_UINT32(0, r.valvesOpen());
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    r.run(5000);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(2, r.pumpStarts);
+}
+
+// A pump renewal without answer was read as "the pump never started": the valves closed with it running.
+static void test_failed_pump_renewal_stops_the_pump_before_the_valves()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(100);
+    r.noAck[9] = true;
+    r.e.setDesired(1, 1, false, 0);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(60);
+    r.noAck[9] = false;
+    r.run(1200);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.alerts[HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF]);
+}
+
+// The start reached the pump but every answer was lost: it is told to stop before the valve closes.
+static void test_unanswered_pump_start_is_switched_off()
+{
+    Rig r(grp());
+    r.noAck[9] = true;
+    r.e.setDesired(1, 1, true, 600);
+    r.run(100);
+    TEST_ASSERT_FALSE(r.out[9].on);
+    r.run(1200); // never confirmed off: the group is free again once the pump's own timer is over
+    r.assertAllOff();
+}
+
+// Fewer zones than the minimum: the pump must not start, no valve may open, and the wait costs no time.
+static void test_waits_for_min_open_zones()
+{
+    Rig r(grp4(2, 2));
+    r.e.setDesired(1, 1, true, 600);
+    r.run(900);
+    TEST_ASSERT_EQUAL(State::DEFERRED, r.e.stateOf(1));
+    TEST_ASSERT_EQUAL_UINT32(0, r.commands);
+    TEST_ASSERT_EQUAL_UINT32(1, r.alerts[HydraulicGroupEngine::GA_DEFER_MINOPEN]);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(1200);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    TEST_ASSERT_UINT32_WITHIN(25, 600, r.openS[9]);
+}
+
+// The interlock of the pump's own zone was only checked for the member zones.
+static void test_blocked_pump_never_starts()
+{
+    Rig r(grp());
+    r.e.setPumpBlocked(1, true);
+    r.e.setDesired(1, 1, true, 600);
+    r.run(120);
+    TEST_ASSERT_EQUAL_UINT32(0, r.commands);
+    TEST_ASSERT_EQUAL_UINT32(1, r.alerts[HydraulicGroupEngine::GA_OPEN_FAIL_PUMPOFF]);
+    r.e.setPumpBlocked(1, false);
+    r.run(120);
+    TEST_ASSERT_EQUAL_UINT32(0, r.commands); // clearing the interlock does not bring an old order back
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    TEST_ASSERT_TRUE(r.out[9].on);
+}
+
+// Blocked at any point of the cycle: the pump goes off at once, minimum run or not, then the valves close.
+static void test_block_mid_cycle_stops_and_drains()
+{
+    for (uint32_t at = 1; at <= 140; at++) {
+        HydraulicGroup g = grp();
+        g.minRunMin = 60;
+        Rig r(g);
+        r.e.setDesired(1, 1, true, 100);
+        for (uint32_t s = 1; s <= at; s++) {
+            if (s == 100) { // a transition too
+                r.e.setDesired(1, 1, false, 0);
+                r.e.setDesired(1, 2, true, 600);
+            }
+            r.step();
+        }
+        r.e.setPumpBlocked(1, true);
+        r.run(5);
+        TEST_ASSERT_FALSE(r.out[9].on);
+        const uint32_t starts = r.pumpStarts;
+        r.run(60);
+        r.assertAllOff();
+        TEST_ASSERT_EQUAL_UINT32(starts, r.pumpStarts);
+    }
+}
+
+// "Open group" with the panel default of one open zone used to open them all.
+static void test_max_open_one_runs_zones_in_turn()
+{
+    Rig r(grp4(1, 1));
+    for (uint8_t id = 1; id <= 4; id++)
+        r.e.setDesired(1, id, true, 300);
+    r.run(300);
+    TEST_ASSERT_EQUAL_UINT32(1, r.maxValves);
+    r.run(1500);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(2, r.maxValves); // the overlap of a change
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    for (uint8_t id = 1; id <= 4; id++)
+        TEST_ASSERT_UINT32_WITHIN(40, 320, r.openS[id]);
+}
+
+// Close-before-open has no overlap at all; min 1 with the pump on is what that option asks for, so it is not checked.
+static void test_max_open_close_first_never_exceeds()
+{
+    HydraulicGroup g = grp4(1, 1);
+    g.transicao = 1;
+    Rig r(g);
+    r.g.minOpen = 0; // rig check only
+    for (uint8_t id = 1; id <= 4; id++)
+        r.e.setDesired(1, id, true, 300);
+    r.run(2000);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.maxValves);
+    for (uint8_t id = 1; id <= 4; id++)
+        TEST_ASSERT_UINT32_WITHIN(40, 310, r.openS[id]);
+}
+
+// Minimum equal to maximum, more zones than fit, and one left over: no deadlock, and never the pump on one valve.
+static void test_min_equals_max_open_does_not_deadlock()
+{
+    for (uint8_t wanted = 2; wanted <= 4; wanted++) {
+        Rig r(grp4(2, 2));
+        for (uint8_t id = 1; id <= wanted; id++)
+            r.e.setDesired(1, id, true, 300);
+        r.run(4000);
+        r.assertAllOff();
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(3, r.maxValves);
+        for (uint8_t id = 1; id <= wanted; id++)
+            TEST_ASSERT_GREATER_THAN_UINT32(90, r.openS[id]);
+    }
+}
+
+// A zone asked for again while its replacement is opening leaves two wanted valves open: one has to go back to the queue.
+static void test_max_open_after_reopen_during_overlap()
+{
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    r.e.setDesired(1, 1, false, 0);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(5);
+    TEST_ASSERT_EQUAL_UINT32(2, r.valvesOpen());
+    r.e.setDesired(1, 1, true, 600);
+    r.run(60);
+    TEST_ASSERT_EQUAL_UINT32(1, r.valvesOpen());
+    TEST_ASSERT_TRUE(r.out[2].on);
+    r.run(3000);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+}
+
+// Closing one of several zones left it open until the end of the cycle.
+static void test_closing_one_zone_closes_its_valve()
+{
+    Rig r(grp4(1, 0));
+    r.e.setDesired(1, 1, true, 600);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(100);
+    TEST_ASSERT_EQUAL_UINT32(2, r.valvesOpen());
+    r.e.setDesired(1, 1, false, 0);
+    r.run(20);
+    TEST_ASSERT_FALSE(r.out[1].on);
+    TEST_ASSERT_TRUE(r.out[2].on);
+    TEST_ASSERT_TRUE(r.out[9].on);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -736,6 +1335,33 @@ void setup()
     RUN_TEST(test_keepMembers_drops_zones_that_left);
     RUN_TEST(test_missing_pump_zone_never_opens_a_valve);
     RUN_TEST(test_missing_member_zone_does_not_block_the_others);
+    RUN_TEST(test_timed_open_ends_once_pump_first);
+    RUN_TEST(test_timed_open_across_millis_wrap);
+    RUN_TEST(test_min_run_does_not_outlive_the_valve);
+    RUN_TEST(test_pump_timer_ends_before_valve_timer);
+    RUN_TEST(test_station_limit_stops_pump_in_time);
+    RUN_TEST(test_reopen_extends_the_run);
+    RUN_TEST(test_level_rule_renewals_keep_one_run);
+    RUN_TEST(test_full_two_hours);
+    RUN_TEST(test_zero_duration_opens_nothing);
+    RUN_TEST(test_program_steps_share_one_pump_start);
+    RUN_TEST(test_deferred_open_keeps_its_duration);
+    RUN_TEST(test_valve_lost_mid_run_resumes_with_the_rest);
+    RUN_TEST(test_first_open_failing_once_still_starts_the_pump);
+    RUN_TEST(test_failing_open_gives_up_with_an_alert);
+    RUN_TEST(test_failing_next_zone_stops_in_order);
+    RUN_TEST(test_request_during_drain_starts_the_pump_again);
+    RUN_TEST(test_request_during_drain_respects_max_starts);
+    RUN_TEST(test_failed_pump_renewal_stops_the_pump_before_the_valves);
+    RUN_TEST(test_unanswered_pump_start_is_switched_off);
+    RUN_TEST(test_waits_for_min_open_zones);
+    RUN_TEST(test_blocked_pump_never_starts);
+    RUN_TEST(test_block_mid_cycle_stops_and_drains);
+    RUN_TEST(test_max_open_one_runs_zones_in_turn);
+    RUN_TEST(test_max_open_close_first_never_exceeds);
+    RUN_TEST(test_min_equals_max_open_does_not_deadlock);
+    RUN_TEST(test_max_open_after_reopen_during_overlap);
+    RUN_TEST(test_closing_one_zone_closes_its_valve);
     exit(UNITY_END());
 }
 void loop() {}

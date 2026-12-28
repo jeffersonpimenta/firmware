@@ -1,6 +1,32 @@
 #include "HydraulicGroupEngine.h"
+#include "mesh/Throttle.h"
 
-void HydraulicGroupEngine::reset() { *this = HydraulicGroupEngine{}; }
+namespace
+{
+// 0 é o sentinela "sem prazo": um prazo que caia nele na volta do millis() vira 1.
+uint32_t deadlineAt(uint32_t fromMs, uint32_t durS)
+{
+    const uint32_t d = fromMs + durS * 1000u;
+    return d ? d : 1u;
+}
+
+int32_t msLeft(uint32_t deadlineMs, uint32_t nowMs)
+{
+    return (int32_t)(deadlineMs - nowMs);
+}
+
+uint32_t earlier(uint32_t a, uint32_t b)
+{
+    return (a && msLeft(b, a) < 0) ? b : a;
+}
+} // namespace
+
+void HydraulicGroupEngine::reset()
+{
+    for (auto &g : rt) // um por vez: o motor inteiro não deve passar pela stack
+        g = GroupRt{};
+    aHead = aTail = aCount = 0;
+}
 
 HydraulicGroupEngine::GroupRt &HydraulicGroupEngine::rtOf(uint8_t groupId) { return rt[groupId - 1]; }
 
@@ -57,8 +83,44 @@ bool HydraulicGroupEngine::resolve(const ZoneTable &zones, uint8_t zoneId, Group
 
 void HydraulicGroupEngine::dropWish(uint8_t groupId, ZoneRt &z)
 {
-    z.wanted = false;
+    clearWish(z);
     pushAlert(groupId, GA_OPEN_FAIL_PUMPOFF, z.zoneId);
+}
+
+void HydraulicGroupEngine::clearWish(ZoneRt &z)
+{
+    z.wanted = z.sent = z.restamp = z.renew = false;
+    z.openFails = 0;
+}
+
+void HydraulicGroupEngine::dropWishes(uint8_t groupId, GroupRt &g, uint8_t code, uint8_t zoneId)
+{
+    for (auto &z : g.zones)
+        clearWish(z);
+    pushAlert(groupId, code, zoneId);
+}
+
+void HydraulicGroupEngine::pauseWish(ZoneRt &z, uint32_t nowMs)
+{
+    const int32_t left = msLeft(z.wishEndMs, nowMs);
+    if (left <= 0) {
+        clearWish(z);
+        return;
+    }
+    z.wantDurS = (uint16_t)(((uint32_t)left + 999) / 1000);
+    z.sent = z.restamp = z.renew = false;
+}
+
+void HydraulicGroupEngine::arm(GroupRt &g, const GroupEmit &e, uint32_t nowMs)
+{
+    PendCmd p;
+    p.inUse = true;
+    p.node = e.node;
+    p.zoneId = e.zoneId;
+    p.action = e.action;
+    p.durS = e.durationS;
+    p.expiresMs = deadlineAt(nowMs, e.durationS);
+    g.pend = p;
 }
 
 bool HydraulicGroupEngine::alertArg(const GroupAlert &ga, uint32_t &arg)
@@ -123,6 +185,61 @@ uint16_t HydraulicGroupEngine::pumpDur(uint16_t zoneDurS) const
     return (uint16_t)(d > PUMP_CEILING_S ? PUMP_CEILING_S : d);
 }
 
+uint16_t HydraulicGroupEngine::openSecs(const HydraulicGroup &cfg, uint16_t wantS)
+{
+    uint32_t d = (uint32_t)wantS + cfg.overlapS + CMD_BUDGET_MS / 1000;
+    // Com bomba, a válvula sobrevive também ao timer local dela: sem o gateway, a bomba para primeiro.
+    d += cfg.bombaZoneId ? (uint32_t)PUMP_MARGIN_S + cfg.startAfterOpenS + cfg.stopBeforeCloseS : WISH_GRACE_MS / 1000;
+    return (uint16_t)(d > PUMP_CEILING_S ? PUMP_CEILING_S : d);
+}
+
+uint32_t HydraulicGroupEngine::stopLeadMs(const HydraulicGroup &cfg)
+{
+    // Um comando já em voo, o desligar da bomba e a drenagem.
+    return cfg.bombaZoneId ? cfg.stopBeforeCloseS * 1000u + 2 * CMD_BUDGET_MS : 0;
+}
+
+size_t HydraulicGroupEngine::coveredCount(const GroupRt &g, const HydraulicGroup &cfg, uint32_t nowMs, const ZoneRt *except)
+{
+    size_t c = 0;
+    for (const auto &z : g.zones)
+        if (z.zoneId && z.confirmed && !z.closeFailed && z.localExpiresMs && &z != except &&
+            !Throttle::deadlinePassedAt(nowMs, z.localExpiresMs - stopLeadMs(cfg)))
+            c++;
+    return c;
+}
+
+uint16_t HydraulicGroupEngine::pumpSecs(const GroupRt &g, const HydraulicGroup &cfg, uint32_t nowMs) const
+{
+    size_t wantedOpen = 0;
+    for (const auto &z : g.zones)
+        wantedOpen += (z.zoneId && z.confirmed && z.wanted);
+    // A que está de saída só conta se faltar para o mínimo.
+    auto counts = [&](const ZoneRt &z) { return z.zoneId && z.confirmed && (z.wanted || wantedOpen < cfg.minOpen); };
+    uint16_t maxDur = 0;
+    int32_t limitS = 0; // resto do timer da válvula cuja saída deixa menos de minOpen abertas
+    for (const auto &z : g.zones) {
+        if (!counts(z))
+            continue;
+        if (z.wantDurS > maxDur)
+            maxDur = z.wantDurS;
+        if (!z.localExpiresMs)
+            continue;
+        const int32_t left = msLeft(z.localExpiresMs, nowMs);
+        uint8_t atLeast = 0;
+        for (const auto &o : g.zones)
+            if (counts(o) && o.localExpiresMs && msLeft(o.localExpiresMs, nowMs) >= left)
+                atLeast++;
+        if (atLeast >= cfg.minOpen && left / 1000 > limitS)
+            limitS = left / 1000;
+    }
+    limitS -= (int32_t)cfg.stopBeforeCloseS + (int32_t)(CMD_BUDGET_MS / 1000); // o LIGAR pode chegar num reenvio
+    if (limitS <= 0)
+        return 0;
+    const uint16_t d = pumpDur(maxDur ? maxDur : 600u);
+    return limitS < (int32_t)d ? (uint16_t)limitS : d;
+}
+
 size_t HydraulicGroupEngine::confirmedCount(const GroupRt &g) const
 {
     size_t c = 0;
@@ -136,13 +253,45 @@ void HydraulicGroupEngine::setDesired(uint8_t groupId, uint8_t zoneId, bool open
 {
     if (groupId == 0 || groupId > MAX_GROUPS)
         return;
+    if (open && durationS == 0)
+        return; // a estação recusa abrir sem timer: não há o que pedir
     GroupRt &g = rtOf(groupId);
     ZoneRt *z = ensureZone(g, zoneId);
     if (!z)
         return;
-    z->wanted = open;
-    if (open)
-        z->wantDurS = durationS;
+    if (!open) {
+        clearWish(*z);
+        return;
+    }
+    if (!z->wanted) {
+        clearWish(*z);
+        z->wanted = true;
+    } else if (z->sent) {
+        if (!z->renew)
+            z->openFails = 0;
+        z->restamp = z->renew = true;
+    }
+    z->wantDurS = durationS > PUMP_CEILING_S ? PUMP_CEILING_S : durationS;
+}
+
+void HydraulicGroupEngine::setPumpBlocked(uint8_t groupId, bool blocked)
+{
+    if (groupId >= 1 && groupId <= MAX_GROUPS)
+        rtOf(groupId).pumpBlocked = blocked;
+}
+
+void HydraulicGroupEngine::limitOpen(uint32_t node, uint8_t zoneId, uint16_t maxS)
+{
+    for (auto &g : rt) {
+        PendCmd &p = g.pend;
+        if (!p.inUse || p.node != node || p.zoneId != zoneId || p.action != 1 || p.durS <= maxS)
+            continue;
+        p.expiresMs = deadlineAt(p.expiresMs - p.durS * 1000u, maxS);
+        p.durS = maxS;
+        if (ZoneRt *z = findZone(g, zoneId))
+            z->renew = false; // o teto é da estação: só um novo pedido renova
+        return;
+    }
 }
 
 // INVARIANTE: o glue deve chamar noteSent() no mesmo ciclo do emit (antes de qualquer
@@ -164,12 +313,18 @@ void HydraulicGroupEngine::onAck(uint32_t node, uint32_t ackedSeq)
         if (!g.pend.inUse || g.pend.node != node || g.pend.seq != ackedSeq)
             continue;
         uint8_t za = g.pend.zoneId, ac = g.pend.action;
+        const uint32_t expiresMs = g.pend.expiresMs;
         g.pend.inUse = false;
         // Marca confirmação da zona (a bomba não tem ZoneRt: findZone devolve nullptr e o
         // avanço de estado vem só do switch — PUMP_WAIT_ACK/PUMP_OFF_WAIT).
         if (ZoneRt *z = findZone(g, za)) {
             z->confirmed = (ac == 1);
-            if (ac == 0) { z->wanted = false; z->localExpiresMs = 0; } // fechou: sai do confirmado
+            z->closeFailed = false;
+            z->localExpiresMs = (ac == 1) ? expiresMs : 0; // fechada segue desejada se foi pedida de novo nesse meio-tempo
+            if (ac == 1)
+                z->openFails = 0;
+        } else if (ac == 1) {
+            g.pumpExpiresMs = g.pumpOffByMs = expiresMs;
         }
         // Avança o estado que aguardava este ACK. O timer da espera seguinte (START_WAIT,
         // X_OVERLAP, DRAIN) já foi ancorado em waitStartMs no instante do emit; NÃO resetar aqui.
@@ -187,7 +342,8 @@ void HydraulicGroupEngine::onAck(uint32_t node, uint32_t ackedSeq)
             break;
         case State::X_CLOSE_WAIT:
             g.state = State::RUNNING;
-            g.curZone = g.nextZone;
+            if (g.nextZone)
+                g.curZone = g.nextZone;
             g.nextZone = 0;
             g.closeFailStreak = 0; // fechamento bem-sucedido: zera streak
             g.pumpNeedsRenew = true; // transição completou: renovar timer local da bomba (§4.2)
@@ -242,11 +398,41 @@ void HydraulicGroupEngine::onCmdFailed(uint32_t node, uint8_t zoneId, uint8_t ac
         if (!g.pend.inUse || g.pend.node != node || g.pend.zoneId != zoneId || g.pend.action != action)
             continue;
         g.pend.inUse = false;
-        if (action == 1) {
+        ZoneRt *z = findZone(g, zoneId);
+        if (action == 1 && !z) {                         // bomba
+            const uint32_t expiresMs = g.pend.expiresMs; // sem ACK, vale o antigo ou o novo
+            if (!g.pump || msLeft(expiresMs, g.pumpOffByMs) > 0)
+                g.pumpOffByMs = expiresMs;
+            g.pumpExpiresMs = g.pump ? earlier(g.pumpExpiresMs, expiresMs) : expiresMs;
             g.openFailZone = zoneId;
             g.openFailPending = true;
             g.state = State::RUNNING;
-        } else { // action == 0: fechar falhou
+        } else if (action == 1) {
+            z->localExpiresMs = earlier(z->localExpiresMs, g.pend.expiresMs); // sem ACK, a estação pode tê-lo acatado
+            if (g.state == State::RUNNING) {                                  // renovação de uma válvula já aberta
+                if (z->wanted && z->sent) {
+                    z->renew = ++z->openFails < MAX_OPEN_FAILS;
+                    pushAlert(groupId, GA_OPEN_FAIL_RENEW, zoneId);
+                }
+                return;
+            }
+            const bool opening = g.state == State::OPENING;
+            if (z->wanted) {
+                z->sent = false; // não abriu: a duração não correu
+                if (!opening) {
+                    g.openFailZone = zoneId;
+                    g.openFailPending = true;
+                }
+                if (++z->openFails >= MAX_OPEN_FAILS)
+                    dropWish(groupId, *z);
+            }
+            g.nextZone = 0;
+            g.state = opening ? State::START_WAIT : State::RUNNING; // sem bomba ligada, a partida ainda está por fazer
+        } else {                                                    // action == 0: fechar falhou
+            if (z)
+                z->closeFailed = true;
+            else
+                g.pump = true; // sem resposta, conta como ligada até o timer dela vencer
             pushAlert(groupId, GA_CLOSE_FAIL, zoneId);
             g.closeFailStreak++;
             // Válvula extra aberta = pressão menor = seguro: NÃO desligar a bomba.
@@ -267,6 +453,7 @@ void HydraulicGroupEngine::observeActual(uint8_t groupId, uint8_t zoneId, bool o
     if (!z)
         return;
     z->confirmed = open;
+    z->closeFailed = false; // o relato vale mais que a dúvida
     if (!open)
         z->localExpiresMs = 0;
     g.reconcileCheck = true; // tick decide se o actual-set caiu abaixo de minOpen
@@ -336,55 +523,181 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
         if (g.pend.inUse)
             continue; // aguardando ACK: 1 comando em voo por grupo
 
-        auto firstWantedUnconfirmed = [&]() -> ZoneRt * {
+        const uint8_t minOpen = cfg->minOpen ? cfg->minOpen : 1;
+        const size_t maxOpen = cfg->maxOpen == 0 ? MAX_ZONES : (cfg->maxOpen > minOpen ? cfg->maxOpen : minOpen);
+        const bool hasPump = cfg->bombaZoneId != 0;
+        const uint32_t leadMs = stopLeadMs(*cfg);
+
+        if (g.pump && Throttle::deadlinePassedAt(nowMs, g.pumpOffByMs + CMD_BUDGET_MS))
+            g.pump = false; // passou do timer dela
+        for (auto &z : g.zones) {
+            if (!z.zoneId)
+                continue;
+            // Passou do timer da própria estação: fechou, com ou sem heartbeat.
+            if (z.confirmed && z.localExpiresMs && Throttle::deadlinePassedAt(nowMs, z.localExpiresMs + CMD_BUDGET_MS)) {
+                z.confirmed = false;
+                z.localExpiresMs = 0;
+            }
+            if (!z.wanted || !z.sent)
+                continue; // à espera de abrir: a duração não corre
+            if (z.restamp) {
+                z.wishEndMs = nowMs + z.wantDurS * 1000u;
+                z.restamp = false;
+            }
+            const bool timeUp = Throttle::deadlinePassedAt(nowMs, z.wishEndMs + WISH_GRACE_MS);
+            if (!timeUp && (!z.confirmed || !z.localExpiresMs)) {
+                pauseWish(z, nowMs); // fechou sem o motor mandar
+                continue;
+            }
+            // A bomba para antes de a estação fechar a válvula, mesmo que falte tempo do pedido.
+            const bool valveEnding = z.localExpiresMs && Throttle::deadlinePassedAt(nowMs, z.localExpiresMs - leadMs);
+            if (!timeUp && !valveEnding)
+                continue;
+            if (!timeUp && hasPump && (z.renew || !g.pump))
+                dropWish(groupId, z);
+            else
+                clearWish(z);
+        }
+
+        auto firstToOpen = [&]() -> ZoneRt * {
             for (auto &z : g.zones)
-                if (z.zoneId && z.wanted && !z.confirmed)
+                if (z.zoneId && z.wanted && !(z.confirmed && z.sent))
                     return &z;
             return nullptr;
         };
-        auto anyWanted = [&]() -> bool {
-            for (auto &z : g.zones)
-                if (z.zoneId && z.wanted)
-                    return true;
-            return false;
+        auto wantedCount = [&]() -> size_t {
+            size_t c = 0;
+            for (const auto &z : g.zones)
+                c += (z.zoneId && z.wanted);
+            return c;
         };
+        auto anyWanted = [&]() -> bool { return wantedCount() > 0; };
         auto confirmedNotWanted = [&]() -> ZoneRt * {
             for (auto &z : g.zones)
                 if (z.zoneId && z.confirmed && !z.wanted)
                     return &z;
             return nullptr;
         };
+        auto retryWait = [&](const ZoneRt &z) -> bool { return z.openFails && (uint32_t)(nowMs - z.openMs) < OPEN_RETRY_MS; };
+        // Próxima a abrir sem passar de maxOpen; na troca, uma a mais enquanto há outra por fechar.
+        auto nextToOpen = [&]() -> ZoneRt * {
+            const size_t n = confirmedCount(g);
+            const bool swap = n == maxOpen && cfg->transicao == 0 && confirmedNotWanted();
+            for (auto &z : g.zones)
+                if (z.zoneId && z.wanted && !(z.confirmed && z.sent) && !retryWait(z) &&
+                    (z.confirmed ? n <= maxOpen : (n < maxOpen || swap)))
+                    return &z;
+            return nullptr;
+        };
+        // Aberta que sobra: sem pedido ou, acima de maxOpen, uma pedida de novo que volta a esperar a vez.
+        auto surplus = [&](bool retryFailed) -> ZoneRt * {
+            for (auto &z : g.zones)
+                if (z.zoneId && z.confirmed && !z.wanted && (retryFailed || !z.closeFailed))
+                    return &z;
+            if (confirmedCount(g) > maxOpen)
+                for (auto &z : g.zones)
+                    if (z.zoneId && z.confirmed && z.wanted && !z.sent)
+                        return &z;
+            return nullptr;
+        };
+        auto deferCode = [&]() -> uint8_t {
+            if (!hasPump)
+                return GA_NONE;
+            if (cfg->maxStartsHour != 0 && pruneStarts(g, nowMs) >= cfg->maxStartsHour)
+                return GA_DEFER_RATE;
+            return wantedCount() < minOpen ? GA_DEFER_MINOPEN : GA_NONE;
+        };
 
         GroupEmit e;
+        auto openValve = [&](const ZoneRt &z, uint16_t wantS) -> bool {
+            if (!resolve(zones, z.zoneId, e))
+                return false;
+            e.action = 1;
+            e.durationS = openSecs(*cfg, wantS);
+            arm(g, e, nowMs);
+            out[emitted++] = e;
+            return true;
+        };
+        auto startWish = [&](ZoneRt &z) -> bool {
+            if (!openValve(z, z.wantDurS)) {
+                dropWish(groupId, z);
+                return false;
+            }
+            z.sent = true;
+            z.restamp = false;
+            z.renew = e.durationS == PUMP_CEILING_S; // não coube a folga: renova perto do fim
+            z.wishEndMs = nowMs + z.wantDurS * 1000u;
+            z.openMs = nowMs;
+            g.waitStartMs = nowMs; // âncora de partida_apos_abrir_s e de sobreposicao_s
+            return true;
+        };
+        auto closeValve = [&](const ZoneRt &z) -> bool {
+            if (!resolve(zones, z.zoneId, e))
+                return false;
+            e.action = 0;
+            e.durationS = 0;
+            arm(g, e, nowMs);
+            out[emitted++] = e;
+            return true;
+        };
+        auto stopPump = [&](uint8_t code, uint8_t zoneId) {
+            if (!resolve(zones, cfg->bombaZoneId, e))
+                return;
+            e.action = 0;
+            e.durationS = 0;
+            arm(g, e, nowMs);
+            g.waitStartMs = nowMs; // âncora do DRAIN (parar_antes_de_fechar_s)
+            g.state = State::PUMP_OFF_WAIT;
+            if (code != GA_NONE)
+                pushAlert(groupId, code, zoneId);
+            out[emitted++] = e;
+        };
+
+        if (hasPump && g.pumpBlocked) {
+            if (anyWanted())
+                dropWishes(groupId, g, GA_OPEN_FAIL_PUMPOFF, g.pump && g.curZone ? g.curZone : cfg->bombaZoneId);
+            if (g.pump && (g.state == State::RUNNING || g.state == State::X_OVERLAP)) {
+                stopPump(GA_PUMP_OFF, cfg->bombaZoneId); // sem ponte de funcionamento_min
+                continue;
+            }
+        }
+
         switch (g.state) {
         case State::IDLE: {
-            ZoneRt *w = firstWantedUnconfirmed();
-            if (!w)
+            if (!anyWanted())
                 break;
-            if (cfg->bombaZoneId != 0 && !zones.byId(cfg->bombaZoneId)) { // sem bomba: nem abre as válvulas
-                dropWish(groupId, *w);
+            for (auto &z : g.zones)
+                if (z.zoneId && z.wanted && z.sent)
+                    pauseWish(z, nowMs); // ficou aberta de um ciclo interrompido: recomeça com o que falta
+            ZoneRt *first = firstToOpen();
+            if (!first)
                 break;
-            }
-            // Guarda max_partidas_hora: se o budget de partidas estiver esgotado, adia.
-            if (cfg->bombaZoneId != 0 && cfg->maxStartsHour != 0 &&
-                pruneStarts(g, nowMs) >= cfg->maxStartsHour) {
-                g.state = State::DEFERRED;
-                pushAlert(groupId, GA_DEFER_RATE, 0);
-                break; // NÃO abre válvula sem bomba
-            }
-            if (!resolve(zones, w->zoneId, e)) {
-                dropWish(groupId, *w);
+            if (hasPump && !zones.byId(cfg->bombaZoneId)) { // sem bomba: nem abre as válvulas
+                dropWish(groupId, *first);
                 break;
             }
-            e.action = 1;
-            e.durationS = w->wantDurS;
-            g.pend = {true, e.node, 0, w->zoneId, 1};
-            g.curZone = w->zoneId;
-            if (ZoneRt *zr = findZone(g, w->zoneId))
-                zr->localExpiresMs = nowMs + (uint32_t)e.durationS * 1000; // deadline local (Task 5)
-            g.waitStartMs = nowMs; // âncora do START_WAIT (partida_apos_abrir_s)
-            g.state = State::OPENING;
-            out[emitted++] = e;
+            // Partidas esgotadas ou zonas de menos: adia, sem deixar válvula aberta sem bomba.
+            if (const uint8_t code = deferCode()) {
+                for (auto &z : g.zones)
+                    if (z.zoneId && z.wanted && z.confirmed && closeValve(z)) {
+                        g.state = State::CLOSE_LAST_WAIT;
+                        break;
+                    }
+                if (g.state == State::IDLE) {
+                    g.state = State::DEFERRED;
+                    pushAlert(groupId, code, 0);
+                }
+                break;
+            }
+            if (ZoneRt *w = nextToOpen()) {
+                if (startWish(*w)) {
+                    g.curZone = w->zoneId;
+                    g.state = State::OPENING;
+                }
+            } else if (ZoneRt *x = surplus(true)) { // já no teto: fecha a que sobra antes de abrir outra
+                if (closeValve(*x))
+                    g.state = State::CLOSE_LAST_WAIT;
+            }
             break;
         }
         case State::START_WAIT: {
@@ -393,31 +706,32 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
                 g.state = State::DRAIN;
                 break;
             }
-            // minOpen>1: abre min_abertas_com_bomba válvulas ANTES da bomba. Enquanto faltarem
-            // válvulas confirmadas, emite o próximo open e re-ancora o timer (emit-anchored).
-            if (confirmedCount(g) < (size_t)cfg->minOpen) {
-                ZoneRt *w = firstWantedUnconfirmed();
-                if (w) {
-                    if (!resolve(zones, w->zoneId, e)) {
-                        dropWish(groupId, *w);
-                        break;
+            // Abre min_abertas_com_bomba válvulas ANTES da bomba, uma por vez (cada open re-ancora o timer).
+            size_t ready = 0;
+            for (const auto &z : g.zones)
+                ready += (z.zoneId && z.wanted && z.sent && z.confirmed);
+            if (ready < minOpen) {
+                if (ZoneRt *w = nextToOpen()) {
+                    if (startWish(*w)) {
+                        g.curZone = w->zoneId;
+                        g.state = State::OPENING;
                     }
-                    e.action = 1;
-                    e.durationS = w->wantDurS;
-                    g.pend = {true, e.node, 0, w->zoneId, 1};
-                    g.curZone = w->zoneId;
-                    if (ZoneRt *zr = findZone(g, w->zoneId))
-                        zr->localExpiresMs = nowMs + (uint32_t)e.durationS * 1000; // deadline local (Task 5)
-                    g.waitStartMs = nowMs; // re-ancora START_WAIT no emit do próximo open
-                    g.state = State::OPENING;
-                    out[emitted++] = e;
                     break;
                 }
-                // !w: nada mais a abrir — segue com o que tem (evita travar; cai no timer abaixo)
+                ZoneRt *p = firstToOpen();
+                if (p && retryWait(*p))
+                    break;
+                if (hasPump) {
+                    if (!p) // as outras falharam ou foram canceladas: não chega ao mínimo
+                        dropWishes(groupId, g, GA_DEFER_MINOPEN, 0);
+                    g.waitStartMs = nowMs;
+                    g.state = State::DRAIN;
+                    break;
+                }
             }
-            // §8.10 simultaneidade: grupo sem bomba vai direto a RUNNING assim que minOpen confirmadas.
+            // §8.10 simultaneidade: grupo sem bomba vai direto a RUNNING.
             // Não espera startAfterOpenS (não há bomba a proteger) e não emite GPO de bomba.
-            if (cfg->bombaZoneId == 0) {
+            if (!hasPump) {
                 g.state = State::RUNNING;
                 break;
             }
@@ -425,15 +739,12 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             // desde o envio do comando. Para ACK local rápido é equivalente; NÃO re-ancorar no onAck.
             if (nowMs - g.waitStartMs < (uint32_t)cfg->startAfterOpenS * 1000)
                 break;
-            if (!resolve(zones, cfg->bombaZoneId, e))
+            const uint16_t secs = pumpSecs(g, *cfg, nowMs);
+            if (secs == 0 || !resolve(zones, cfg->bombaZoneId, e)) // 0 na estação seria "ligada pelo teto"
                 break;
             e.action = 1;
-            uint16_t maxDur = 0;
-            for (auto &zz : g.zones)
-                if (zz.zoneId && zz.confirmed && zz.wantDurS > maxDur)
-                    maxDur = zz.wantDurS;
-            e.durationS = pumpDur(maxDur ? maxDur : 600u);
-            g.pend = {true, e.node, 0, cfg->bombaZoneId, 1};
+            e.durationS = secs;
+            arm(g, e, nowMs);
             g.state = State::PUMP_WAIT_ACK;
             registerStart(g, nowMs); // registra partida da bomba (max_partidas_hora + bridging)
             pushAlert(groupId, GA_PUMP_ON, cfg->bombaZoneId);
@@ -441,66 +752,39 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             break;
         }
         case State::RUNNING: {
+            if (g.openFailPending && hasPump && g.openFailZone == cfg->bombaZoneId) {
+                // A bomba não confirmou a partida ou a renovação: aborta o ciclo com segurança.
+                g.openFailPending = false;
+                dropWishes(groupId, g, GA_OPEN_FAIL_PUMPOFF, g.openFailZone);
+                stopPump(GA_NONE, 0); // sem ACK não quer dizer desligada: só fecha as válvulas depois deste
+                break;
+            }
+            if (hasPump && !g.pump) { // sem bomba não há o que manter: drena, e o IDLE recomeça se houver pedido
+                g.openFailPending = false;
+                g.waitStartMs = nowMs;
+                g.state = State::DRAIN;
+                break;
+            }
             if (!anyWanted())
                 g.openFailPending = false; // parada pedida: não renovar a corrente nem insistir em abrir
             if (g.openFailPending) {
-                // A partida da bomba em si falhou (PUMP_WAIT_ACK nunca completou -> g.pump==false):
-                // não há bomba a proteger e não dá p/ "renovar a corrente" (não há corrente com bomba).
-                // Aborta o ciclo com segurança: cancela o desejo e vai a DRAIN fechar as válvulas.
-                if (g.openFailZone == cfg->bombaZoneId && cfg->bombaZoneId != 0) {
-                    pushAlert(groupId, GA_OPEN_FAIL_PUMPOFF, g.openFailZone);
-                    g.openFailPending = false;
-                    for (auto &zz : g.zones)
-                        if (zz.zoneId)
-                            zz.wanted = false; // ninguém mais desejado: DRAIN fecha as confirmadas
-                    g.waitStartMs = nowMs; // âncora do DRAIN (parar_antes_de_fechar_s)
-                    g.state = State::DRAIN; // g.pump já é false: sem parada de bomba a fazer
-                    break;
-                }
-                ZoneRt *cur = findZone(g, g.curZone);
-                bool nearDeadline = cur && cur->localExpiresMs != 0 &&
-                                    (int32_t)(cur->localExpiresMs - nowMs) < (int32_t)RENEW_MARGIN_MS;
-                if (nearDeadline && g.pump && cfg->bombaZoneId != 0) {
-                    // não dá p/ renovar a tempo -> desliga a bomba primeiro; a corrente fecha pelo timer local.
-                    if (!resolve(zones, cfg->bombaZoneId, e)) { g.openFailPending = false; pushAlert(groupId, GA_OPEN_FAIL_PUMPOFF, g.openFailZone); break; }
-                    e.action = 0;
-                    g.pend = {true, e.node, 0, cfg->bombaZoneId, 0};
-                    g.state = State::PUMP_OFF_WAIT;
-                    g.openFailPending = false;
-                    pushAlert(groupId, GA_OPEN_FAIL_PUMPOFF, g.openFailZone);
-                    out[emitted++] = e;
-                    break;
-                }
-                // renova a corrente: re-abre p/ reiniciar o timer local; retenta a próxima depois.
-                // A cadência de retentativa da próxima zona é dada pelo ciclo do CommandTracker no glue
-                // (onCmdFailed só dispara após esgotar os retries ~24s) + o gate de 1 comando em voo por
-                // grupo. O engine não faz backoff próprio; não chamar tick em loop apertado sem esse ciclo.
-                if (!resolve(zones, g.curZone, e)) { g.openFailPending = false; pushAlert(groupId, GA_OPEN_FAIL_RENEW, g.openFailZone); break; }
-                e.action = 1;
-                e.durationS = cur ? cur->wantDurS : 600u;
-                g.pend = {true, e.node, 0, g.curZone, 1};
-                if (cur)
-                    cur->localExpiresMs = nowMs + (uint32_t)e.durationS * 1000;
                 g.openFailPending = false;
-                // IMPORTANTE: NÃO ir a OPENING/START_WAIT (re-dispararia a partida da bomba já ligada).
-                // Fica em RUNNING: o ACK do re-open (default case do onAck) só reconfirma a corrente;
-                // o próximo tick em RUNNING acha a próxima zona (ainda wanted+unconfirmed) e retenta.
-                g.state = State::RUNNING;
+                if (g.pump && coveredCount(g, *cfg, nowMs) < minOpen) { // não dá p/ esperar outra tentativa
+                    stopPump(GA_OPEN_FAIL_PUMPOFF, g.openFailZone);
+                    break;
+                }
                 pushAlert(groupId, GA_OPEN_FAIL_RENEW, g.openFailZone);
-                out[emitted++] = e;
-                break;
+                // Segura aberta a que ia fechar, só pela folga; o próximo tick retenta a outra.
+                ZoneRt *cur = findZone(g, g.curZone);
+                if (g.pump && cur && cur->confirmed && !cur->wanted && openValve(*cur, 0)) {
+                    g.pumpNeedsRenew = true;
+                    break;
+                }
             }
             // Ordered shutdown: falhas de fechamento persistentes com maxOpen excedido.
             if (cfg->maxOpen != 0 && g.closeFailStreak > cfg->maxOpen && g.pump) {
-                if (resolve(zones, cfg->bombaZoneId, e)) {
-                    e.action = 0;
-                    g.pend = {true, e.node, 0, cfg->bombaZoneId, 0};
-                    g.waitStartMs = nowMs;
-                    g.state = State::PUMP_OFF_WAIT;
-                    pushAlert(groupId, GA_ORDERED_SHUTDOWN, 0);
-                    g.closeFailStreak = 0;
-                    out[emitted++] = e;
-                }
+                g.closeFailStreak = 0;
+                stopPump(GA_ORDERED_SHUTDOWN, 0);
                 break;
             }
             // §8.13 reconciliação por heartbeat: observeActual sinalizou mudança de estado.
@@ -508,104 +792,103 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             // ordenada (GA_REBOOT_RECONCILE) — cobre estação reiniciando com válvula fechada.
             if (g.reconcileCheck) {
                 g.reconcileCheck = false;
-                if (g.reachedRunning && g.pump && cfg->bombaZoneId != 0 &&
-                    confirmedCount(g) < (size_t)cfg->minOpen) {
-                    if (resolve(zones, cfg->bombaZoneId, e)) {
-                        e.action = 0;
-                        g.pend = {true, e.node, 0, cfg->bombaZoneId, 0};
-                        g.state = State::PUMP_OFF_WAIT;
-                        out[emitted++] = e;
-                    }
-                    pushAlert(groupId, GA_REBOOT_RECONCILE, 0);
+                if (g.reachedRunning && g.pump && confirmedCount(g) < minOpen) {
+                    stopPump(GA_REBOOT_RECONCILE, 0);
                     break;
                 }
             }
-            ZoneRt *w = firstWantedUnconfirmed();       // nova zona a abrir (transição)
-            if (w) {
-                if (cfg->transicao == 1) { // fechar_antes_de_abrir
-                    ZoneRt *old = confirmedNotWanted();
-                    if (old) { // fecha a antiga PRIMEIRO (sem overlap)
-                        if (!resolve(zones, old->zoneId, e))
-                            break;
-                        e.action = 0;
-                        g.pend = {true, e.node, 0, old->zoneId, 0};
-                        g.nextZone = w->zoneId;
-                        g.state = State::X_CLOSE_WAIT; // onAck volta a RUNNING; próximo tick abre a nova
-                        out[emitted++] = e;
-                        break;
-                    }
-                    // sem antiga a fechar: cai no fluxo de abrir (abaixo)
-                }
-                if (!resolve(zones, w->zoneId, e)) {
-                    dropWish(groupId, *w);
+            // Pedido que passa do timer da estação (reaberta, ou perto do teto): renova antes da hora de parar.
+            ZoneRt *late = nullptr;
+            for (auto &z : g.zones)
+                if (z.zoneId && z.wanted && z.sent && z.confirmed && z.renew &&
+                    msLeft(z.wishEndMs + WISH_GRACE_MS, z.localExpiresMs - leadMs) > 0 &&
+                    Throttle::deadlinePassedAt(nowMs, z.localExpiresMs - leadMs - 4 * CMD_BUDGET_MS)) {
+                    late = &z;
                     break;
                 }
-                e.action = 1;
-                e.durationS = w->wantDurS;
-                g.pend = {true, e.node, 0, w->zoneId, 1};
-                g.nextZone = w->zoneId;
-                if (ZoneRt *zr = findZone(g, w->zoneId))
-                    zr->localExpiresMs = nowMs + (uint32_t)e.durationS * 1000; // deadline local (Task 5)
-                g.waitStartMs = nowMs;        // âncora do X_OVERLAP (sobreposicao_s)
-                g.state = State::X_OPEN_WAIT; // abrir_antes_de_fechar
-                out[emitted++] = e;
+            if (late) {
+                const int32_t left = msLeft(late->wishEndMs, nowMs);
+                if (openValve(*late, left > 0 ? (uint16_t)(((uint32_t)left + 999) / 1000) : 0)) {
+                    late->renew = e.durationS == PUMP_CEILING_S;
+                    g.pumpNeedsRenew = true;
+                    break;
+                }
+            }
+            ZoneRt *waiting = firstToOpen();
+            ZoneRt *old = confirmedNotWanted();
+            if (waiting && old && cfg->transicao == 1) { // fechar_antes_de_abrir: fecha a antiga PRIMEIRO
+                if (closeValve(*old)) {
+                    g.nextZone = waiting->zoneId;
+                    g.state = State::X_CLOSE_WAIT; // onAck volta a RUNNING; próximo tick abre a nova
+                }
                 break;
             }
-            if (!anyWanted()) {                          // fim: desliga bomba
-                if (cfg->bombaZoneId != 0 && g.pump) {
-                    // Bridging: se minRunMin não expirou, mantém bomba ligada (ponte)
-                    if (cfg->minRunMin != 0 &&
-                        (uint32_t)(nowMs - g.lastStartMs) < (uint32_t)cfg->minRunMin * 60000u)
-                        break; // ponte: mantém bomba ligada; retoma sem nova partida
-                    if (!resolve(zones, cfg->bombaZoneId, e))
-                        break;
-                    e.action = 0;
-                    g.pend = {true, e.node, 0, cfg->bombaZoneId, 0};
-                    g.waitStartMs = nowMs;   // âncora do DRAIN (parar_antes_de_fechar_s)
-                    g.state = State::PUMP_OFF_WAIT;
-                    pushAlert(groupId, GA_PUMP_OFF, cfg->bombaZoneId);
-                    out[emitted++] = e;
-                } else {
+            if (ZoneRt *w = nextToOpen()) { // nova zona a abrir (transição)
+                if (startWish(*w)) {
+                    g.nextZone = w->zoneId;
+                    g.state = State::X_OPEN_WAIT; // abrir_antes_de_fechar
+                }
+                break;
+            }
+            if (!anyWanted()) { // fim: desliga bomba
+                if (!g.pump) {
                     g.waitStartMs = nowMs;
                     g.state = State::DRAIN;
+                    break;
+                }
+                // Bridging: até minRunMin mantém a bomba (ponte), mas nunca além das válvulas ou do timer dela
+                if (cfg->minRunMin != 0 && (uint32_t)(nowMs - g.lastStartMs) < (uint32_t)cfg->minRunMin * 60000u &&
+                    coveredCount(g, *cfg, nowMs) >= minOpen && msLeft(g.pumpExpiresMs, nowMs) > (int32_t)CMD_BUDGET_MS)
+                    break;
+                stopPump(GA_PUMP_OFF, cfg->bombaZoneId);
+                break;
+            }
+            // Fecha a que sobra, se as outras bastam para a bomba.
+            ZoneRt *extra = surplus(waiting != nullptr);
+            if (extra && (!g.pump || coveredCount(g, *cfg, nowMs, extra) >= minOpen)) {
+                if (closeValve(*extra)) {
+                    for (const auto &z : g.zones)
+                        if (z.zoneId && z.wanted && z.confirmed && &z != extra)
+                            g.nextZone = z.zoneId;
+                    g.state = State::X_CLOSE_WAIT;
                 }
                 break;
             }
-            // (3) steady: renova a bomba se uma transição acabou de completar (restaura timer local, §4.2).
-            if (g.pump && g.pumpNeedsRenew && cfg->bombaZoneId != 0) {
-                uint16_t maxDur = 0;
-                for (auto &zz : g.zones)
-                    if (zz.zoneId && zz.confirmed && zz.wantDurS > maxDur)
-                        maxDur = zz.wantDurS;
-                if (!resolve(zones, cfg->bombaZoneId, e))
+            if (g.pump && coveredCount(g, *cfg, nowMs) < minOpen) { // vão restar menos de minOpen: encerra o ciclo
+                dropWishes(groupId, g, GA_DEFER_MINOPEN, 0);
+                stopPump(GA_NONE, 0);
+                break;
+            }
+            // (3) steady: renova a bomba após uma transição, ou se o timer local dela acaba antes das válvulas (§4.2).
+            if (g.pump) {
+                const uint16_t secs = pumpSecs(g, *cfg, nowMs);
+                const int32_t left = msLeft(g.pumpExpiresMs, nowMs);
+                const bool ending = left < (int32_t)(2 * CMD_BUDGET_MS) && (int32_t)(secs * 1000) > left + 30000;
+                if (secs == 0 || !(g.pumpNeedsRenew || ending) || !resolve(zones, cfg->bombaZoneId, e))
                     break;
                 e.action = 1;
-                e.durationS = pumpDur(maxDur ? maxDur : 600u);
-                g.pend = {true, e.node, 0, cfg->bombaZoneId, 1};
+                e.durationS = secs;
+                arm(g, e, nowMs);
                 g.pumpNeedsRenew = false;
                 g.state = State::PUMP_WAIT_ACK; // ao ACK: pump segue true, volta a RUNNING (sem novo GA_PUMP_ON)
                 out[emitted++] = e;
-                break;
             }
             break;
         }
         case State::X_OVERLAP: {
-            if (nowMs - g.waitStartMs < (uint32_t)cfg->overlapS * 1000)
+            if (nowMs - g.waitStartMs < (uint32_t)cfg->overlapS * 1000 && (!g.pump || coveredCount(g, *cfg, nowMs) >= minOpen))
                 break;
             ZoneRt *old = confirmedNotWanted();
-            if (!old) { // nada a fechar: volta a RUNNING
+            // Nada a fechar, ou a nova caiu e a antiga é quem segura a bomba: volta a RUNNING
+            if (!old || (g.pump && coveredCount(g, *cfg, nowMs, old) < minOpen)) {
                 g.state = State::RUNNING;
                 g.curZone = g.nextZone;
                 g.nextZone = 0;
                 g.pumpNeedsRenew = true; // transição completou: renovar timer local da bomba (§4.2)
                 break;
             }
-            if (!resolve(zones, old->zoneId, e))
-                break;
-            e.action = 0;
-            g.pend = {true, e.node, 0, old->zoneId, 0};
-            g.state = State::X_CLOSE_WAIT;
-            out[emitted++] = e;
+            if (closeValve(*old))
+                g.state = State::X_CLOSE_WAIT;
             break;
         }
         case State::DRAIN: {
@@ -618,17 +901,13 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
                 g.reachedRunning = false; // ciclo encerrado
                 break;
             }
-            if (!resolve(zones, last->zoneId, e))
-                break;
-            e.action = 0;
-            g.pend = {true, e.node, 0, last->zoneId, 0};
-            g.state = State::CLOSE_LAST_WAIT;
-            out[emitted++] = e;
+            if (closeValve(*last))
+                g.state = State::CLOSE_LAST_WAIT;
             break;
         }
         case State::DEFERRED:
-            // Aguarda o budget de partidas liberar; no próximo tick em IDLE reabre as zonas.
-            if (cfg->maxStartsHour == 0 || pruneStarts(g, nowMs) < cfg->maxStartsHour)
+            // Aguarda partidas ou zonas que faltam; no próximo tick em IDLE reabre as zonas.
+            if (!anyWanted() || deferCode() == GA_NONE)
                 g.state = State::IDLE;
             break;
         default:
