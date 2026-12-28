@@ -143,6 +143,7 @@ size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap)
     w.keyNum("pairingNodeId", (int64_t)ctx.pairingNodeId);
     w.keyNum("pairingSecondsLeft", ctx.pairingSecondsLeft);
     w.keyNum("selfNode", (int64_t)ctx.selfNode);
+    w.keyStr("farmName", ctx.farmName ? ctx.farmName : "");
     w.key("removedUnconfirmed");
     w.beginArray();
     for (uint8_t i = 0; i < ctx.removedCount && i < sizeof(ctx.removedNodes) / sizeof(ctx.removedNodes[0]); i++)

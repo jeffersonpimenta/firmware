@@ -15,6 +15,7 @@ const MOCK_DATA = {
     pairingPending: true,
     pairingNodeId: 0xc0ffee01,
     pairingSecondsLeft: 90,
+    farmName: 'Fazenda Bela Vista',
     selfNode: 0x0a0a0a0a, // "Gateway (local)" — saída na própria placa do gateway
   },
   stations: [

@@ -67,6 +67,7 @@ function fmtEpoch(ts) {
 }
 
 function setClock(ov, time) {
+  if (ov.farmName != null) $('farmName').textContent = ov.farmName || 'Gateway'; // /time não traz o nome
   if (time && time.tz != null) tzH = posixHours(time.tz);
   if (ov.nowEpoch) {
     const off = num(ov.nowEpoch) * 1000 - Date.now();

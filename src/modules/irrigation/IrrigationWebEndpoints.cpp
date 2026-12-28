@@ -140,8 +140,9 @@ static void hOverview(HTTPRequest *req, HTTPResponse *res)
     c.pairingNodeId = irrigationModule->gwPairingNode();
     c.pairingSecondsLeft = irrigationModule->gwPairingSecondsLeft();
     c.selfNode = irrigationModule->gwSelfNode();
+    c.farmName = irrigationModule->gwFarmName();
     irrigationModule->gwFillRemoved(c);
-    char buf[768];
+    char buf[832];
     if (!buildOverview(c, buf, sizeof(buf))) {
         res->setStatusCode(500);
         return;

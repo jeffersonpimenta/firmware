@@ -41,7 +41,7 @@ ParseResult parseValveClose(const char *json, size_t len, uint8_t &outValveId); 
 // --- Provisionamento de 1º boot (wizard de papel, §6) ---
 struct ProvisionReq {
     uint8_t role = 0;        // IrrigationRole 0..3
-    char farmName[13] = {0}; // opcional; vira o nome do canal quando role==GATEWAY
+    char farmName[24] = {0}; // opcional; rótulo do painel quando role==GATEWAY
     bool hasFarmName = false;
 };
 ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out);

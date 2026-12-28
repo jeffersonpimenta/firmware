@@ -133,6 +133,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Supressão meteorológica — wrappers finos para os endpoints /weather.
     bool gwStaConnected() const; // true se WiFi STA conectado (ARCH_ESP32); false caso contrário
     const char *gwNodeLabel() const; // owner.long_name ou "Gateway"
+    const char *gwFarmName() const { return farmName; } // rótulo do painel; "" = sem nome
     uint32_t gwSelfNode() const;     // nodeDB->getNodeNum() — painel oferece "Gateway (local)" no form de zona
     // Fase 9: estado de pareamento pendente (§6) para o overview/painel.
     bool gwPairingPending() const;
@@ -401,6 +402,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Saída de uma estação removida. Só entre o gateway e ela, cifrado com a chave do par: quem só tem a chave da
     // rede não consegue apagar uma estação.
     FarmLeaveTracker farmLeaves;     // gateway
+    char farmName[24] = {0};         // gateway
     FarmLeaveChallenge farmLeaveAsk; // estação
     bool farmLeaveDue = false;       // estação: apagar-se no próximo runOnce, fora da recepção do pacote
     bool gwKnowsStation(uint32_t node) const { return allowlist.contains(node) || gateway.stations.byNode(node); }
@@ -467,7 +469,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     struct EpochCooldown {
         uint32_t node = 0;
         uint32_t lastMs = 0;
-        bool due = false; // há config à espera de poder sair
+        uint32_t remoteEpoch = 0; // o último que a estação disse ter
+        bool due = false;         // há config à espera de poder sair ou ser pedida
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
     TxSequence txSeq;

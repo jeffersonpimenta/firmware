@@ -71,9 +71,9 @@ ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out)
         return r;
     }
     out.role = (uint8_t)role;
-    // farmName é opcional; ausência não é erro (só usado no papel GATEWAY p/ nomear o canal).
-    char fn[13] = {0};
-    if (rd.getText("farmName", fn, 12)) { // nome de canal: 11 bytes + NUL
+    // farmName é opcional; ausência não é erro (só o papel GATEWAY o usa).
+    char fn[sizeof(out.farmName)] = {0};
+    if (rd.getText("farmName", fn, sizeof(fn))) {
         memcpy(out.farmName, fn, sizeof(out.farmName));
         out.hasFarmName = fn[0] != '\0';
     }

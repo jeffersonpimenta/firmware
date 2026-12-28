@@ -79,6 +79,7 @@ struct OverviewCtx {
     uint32_t selfNode = 0; // node do próprio gateway (p/ opção "Gateway (local)" no form de zona)
     uint8_t removedCount = 0; // removidas que não confirmaram a saída: seguem com a chave e a config da fazenda
     uint32_t removedNodes[16] = {};
+    const char *farmName = nullptr; // rótulo digitado no assistente
 };
 size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap);
 

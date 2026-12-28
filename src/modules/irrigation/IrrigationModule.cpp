@@ -47,6 +47,8 @@ static const char *ALLOWLIST_PATH = "/prefs/irrigation-allow.dat";
 static const char *ALLOWLIST_TMP = "/prefs/irrigation-allow.tmp";
 static const char *GW_LEAVES_PATH = "/prefs/irrigation-leaves.dat"; // removidas que ainda não confirmaram a saída
 static const char *GW_LEAVES_TMP = "/prefs/irrigation-leaves.tmp";
+static const char *GW_FARM_PATH = "/prefs/irrigation-farm.dat"; // nome da fazenda, só para o painel
+static const char *GW_FARM_TMP = "/prefs/irrigation-farm.tmp";
 
 // Persistência do mini-log de auditoria (§8.9) — staged-write.
 static const char *AUDIT_LOG_PATH = "/prefs/irrigation_log.dat";
@@ -386,6 +388,9 @@ IrrigationModule::IrrigationModule()
             uint8_t buf[FarmLeaveTracker::SERIALIZED_MAX];
             farmLeaves.deserialize(buf, stagedFileLoad(GW_LEAVES_PATH, GW_LEAVES_TMP, buf, sizeof(buf)));
         }
+        if (stagedFileLoad(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)) != sizeof(farmName))
+            farmName[0] = '\0';
+        farmName[sizeof(farmName) - 1] = '\0';
         loadGatewayState();
         loadInterlocks();            // Fase 6b: carrega regras de intertravamento salvas
         loadSensorNames();           // Fase 6b Task 18: carrega nomes de sensores salvos
@@ -1709,12 +1714,11 @@ void IrrigationModule::eraseFarmFiles()
 {
 #ifdef FSCom
     const char *const files[] = {
-        GW_PROGRAMS_PATH,   GW_PROGRAMS_TMP,    GW_NIVEIS_PATH,    GW_NIVEIS_TMP,        GW_REMOTE_PATH,
-        GW_REMOTE_TMP,      GW_GRUPOS_PATH,     GW_GRUPOS_TMP,     GW_ZONES_PATH,        GW_ZONES_TMP,
-        GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,  GW_STATIONS_PATH,  GW_STATIONS_TMP,      GW_SENSORNAMES_PATH,
-        GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
-        ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH,
-        GW_LEAVES_PATH,     GW_LEAVES_TMP};
+        GW_PROGRAMS_PATH,     GW_PROGRAMS_TMP,     GW_NIVEIS_PATH,      GW_NIVEIS_TMP,      GW_REMOTE_PATH,     GW_REMOTE_TMP,
+        GW_GRUPOS_PATH,       GW_GRUPOS_TMP,       GW_ZONES_PATH,       GW_ZONES_TMP,       GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,
+        GW_STATIONS_PATH,     GW_STATIONS_TMP,     GW_SENSORNAMES_PATH, GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP,
+        GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, ALLOWLIST_PATH,      ALLOWLIST_TMP,      AUDIT_LOG_PATH,     AUDIT_LOG_TMP,
+        AUDIT_FLASH_OLD_PATH, GW_LEAVES_PATH,      GW_LEAVES_TMP,       GW_FARM_PATH,       GW_FARM_TMP};
     for (const char *path : files) {
         concurrency::LockGuard g(spiLock);
         if (FSCom.exists(path))
@@ -4179,13 +4183,19 @@ bool IrrigationModule::portalProvision(const IrrigationWeb::ProvisionReq &r)
                 ch.settings.psk.bytes[i] = (uint8_t)random(256);
             ch.settings.psk.size = 32;
             if (r.hasFarmName) {
+                size_t n = strnlen(r.farmName, sizeof(ch.settings.name) - 1);
+                while (n > 0 && ((uint8_t)r.farmName[n] & 0xC0) == 0x80)
+                    n--; // não corta um caractere acentuado ao meio
                 memset(ch.settings.name, 0, sizeof(ch.settings.name));
-                strncpy(ch.settings.name, r.farmName, sizeof(ch.settings.name) - 1);
+                memcpy(ch.settings.name, r.farmName, n);
             }
-        } else if (r.hasFarmName) {
-            // O nome do canal define o hash e a frequência, e com a chave de fábrica as estações novas esperam no
-            // canal de fábrica: mudar o nome só do gateway impediria qualquer pareamento.
-            LOG_WARN("Irrigation: farm name ignored, new stations wait on the factory channel");
+        }
+        // Com a chave de fábrica o canal mantém o nome: ele define o hash e a frequência, e as estações novas esperam no
+        // canal de fábrica. O nome da fazenda é só o rótulo do painel.
+        if (r.hasFarmName) {
+            memcpy(farmName, r.farmName, sizeof(farmName));
+            if (!flashWriter.save(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)))
+                LOG_WARN("Irrigation: farm name not saved");
         }
         channels.setChannel(ch);
         channels.onConfigChanged();
@@ -5061,8 +5071,7 @@ void IrrigationModule::gwRetryConfigPushes()
     for (const EpochCooldown &c : epochCooldowns) {
         if (!c.node || !c.due)
             continue;
-        const StationTelemetry *tel = gateway.telemetry.byNode(c.node);
-        gwReconcileEpoch(c.node, tel ? tel->configEpoch : 0);
+        gwReconcileEpoch(c.node, c.remoteEpoch);
     }
 }
 
@@ -5097,12 +5106,14 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
     epochCooldowns[slot].node = node;
 
     uint32_t now = millis();
-    // Config por entregar que não pode sair agora: gwRetryConfigPushes() insiste, sem esperar o próximo heartbeat.
-    epochCooldowns[slot].due = remoteEpoch < entry->desiredEpoch;
+    // Config por entregar ou por adotar que não pode seguir agora: gwRetryConfigPushes() insiste, sem esperar o próximo
+    // heartbeat.
+    epochCooldowns[slot].remoteEpoch = remoteEpoch;
+    epochCooldowns[slot].due = remoteEpoch != entry->desiredEpoch;
     if (now - epochCooldowns[slot].lastMs < EPOCH_COOLDOWN_MS)
         return; // cooldown ainda ativo
     // Pode fechar as válvulas da estação sem o motor saber, e a bomba ligaria contra tudo fechado.
-    if (epochCooldowns[slot].due && gwStationInBusyGroup(node))
+    if (remoteEpoch < entry->desiredEpoch && gwStationInBusyGroup(node))
         return;
     epochCooldowns[slot].due = false;
 
@@ -5365,6 +5376,10 @@ void IrrigationModule::handleGwSetConfig(const meshtastic_MeshPacket &mp, const 
         a.atMs = millis();
         gateway.alerts.push(a);
         LOG_INFO("Irrigation GW: adopted config epoch=%u from 0x%08x", reasm.epoch(), mp.from);
+        // As regras do gateway acabam de entrar na config adotada: a estação ainda não as tem.
+        const StationEntry *adopted = gateway.stations.byNode(mp.from);
+        if (adopted && reasm.epoch() < adopted->desiredEpoch)
+            gwReconcileEpoch(mp.from, reasm.epoch());
     } else {
         LOG_WARN("Irrigation GW: SET_CONFIG blob too large (%u) from 0x%08x", reasm.blobLen(), mp.from);
     }
