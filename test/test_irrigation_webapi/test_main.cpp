@@ -47,6 +47,7 @@ static void test_buildOverview_json()
     TEST_ASSERT_TRUE(contains(buf, "\"pairingPending\":true"));
     TEST_ASSERT_TRUE(contains(buf, "\"pairingNodeId\":43981")); // 0xABCD
     TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[]"));
+    TEST_ASSERT_TRUE(contains(buf, "\"farmName\":\"\""));
 
     c.removedCount = 2;
     c.removedNodes[0] = 0xFFFFFFFE; // node numbers use all 32 bits
@@ -55,7 +56,7 @@ static void test_buildOverview_json()
     TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[4294967294,7]"));
 }
 
-// hOverview() uses a 768-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
+// hOverview() uses an 832-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
 static void test_buildOverview_worstCaseFitsEndpointBuffer()
 {
     OverviewCtx c = {};
@@ -66,7 +67,8 @@ static void test_buildOverview_worstCaseFitsEndpointBuffer()
     c.removedCount = 16;
     for (uint32_t &node : c.removedNodes)
         node = 0xFFFFFFFF;
-    char buf[768];
+    c.farmName = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""; // 23 characters that need escaping
+    char buf[832];
     TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
 }
 

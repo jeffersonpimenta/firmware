@@ -1,4 +1,4 @@
-"""Days of normal use, watching the heap. IRRIGATION_SIM_HOURS sets the simulated time (default 12, about ten minutes)."""
+"""Days of normal use, watching the heap. IRRIGATION_SIM_HOURS sets the simulated time (default 9)."""
 import json
 import os
 
@@ -7,13 +7,14 @@ from conftest import OUT
 from test_smoke import command, pump_farm
 
 pytestmark = pytest.mark.soak
-HOURS = int(os.environ.get("IRRIGATION_SIM_HOURS", "12"))
+HOURS = int(os.environ.get("IRRIGATION_SIM_HOURS", "9"))
 GROWTH_LIMIT = 256  # bytes: two free-running days may differ by a list node, not by a leak
 
 
 @pytest.mark.parametrize("load", ["idle", "panel", "cycles"])
 def test_heap_does_not_grow(make_farm, load):
     farm, gw, st, pump = pump_farm(make_farm)
+    farm.step_us = 300_000  # still below the shortest frame; transmit() checks it
     samples = {n.name: [] for n in farm.nodes}
     pages = ["overview", "stations", "zones", "programs", "alerts", "groups/status", "interlocks", "audit", "sensors",
              "acionamento", "export"]

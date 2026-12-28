@@ -1,4 +1,6 @@
 """Happy path of every feature, checked at the pins of the boards."""
+import glob
+
 import pytest
 from farm import DIN, SENSOR
 
@@ -31,8 +33,14 @@ def pump_farm(make_farm, pump_on_gateway=True, settle=120):
 
 
 def test_station_pairs_with_a_named_farm(make_farm):
-    """The name typed in the wizard must not move the gateway away from the factory channel."""
-    make_farm(1, farm_name="Bela Vista")
+    """The name typed in the wizard is a label for the panel and must not move the gateway to another channel."""
+    farm = make_farm(1, farm_name="Fazenda São João")
+    gw = gw_of(farm)
+    assert gw.ok("GET", "/api/gateway/overview")["farmName"] == "Fazenda São João"
+    gw.power_off()
+    gw.power_on()
+    farm.run(10)
+    assert gw.ok("GET", "/api/gateway/overview")["farmName"] == "Fazenda São João"
 
 
 def test_open_and_close_zone(make_farm):
@@ -110,10 +118,13 @@ def sensor_interlock(farm, gw, st, zones, action):
     farm.run(90)
 
 
-def test_sensor_interlock_closes_and_blocks(make_farm):
+@pytest.mark.parametrize("since_sync_s", [0, 12, 40])
+def test_sensor_interlock_closes_and_blocks(make_farm, since_sync_s):
+    """The station's own new config must reach the gateway even right after another exchange (30 s pause between them)."""
     farm = make_farm(1)
     gw, st = farm.nodes
     farm.zone(gw, 1, st)
+    farm.run(since_sync_s)
     sensor_interlock(farm, gw, st, [1], action=1)
     assert command(farm, "open", 1, 600)[0] == 200
     farm.until(lambda: st.valve_open[0], 30, "the valve to open")
@@ -250,3 +261,36 @@ def test_configuration_survives_a_power_cycle(make_farm):
     farm.run(60)
     assert command(farm, "open", 1, 60)[0] == 200
     farm.until(lambda: st.valve_open[0], 60, "the valve to open after the power cycle")
+
+
+def test_farm_shares_the_air_with_the_public_mesh(make_farm):
+    """Frames of strangers, with a key the farm lacks, are repeated, and the pump group works among them."""
+    farm, gw, st, pump = pump_farm(make_farm)
+    farm.public_mesh(gap_s=15)
+    farm.run(120)
+    gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "abrir", "durationS": 120})
+    farm.until(lambda: pump.gpo[0], 120, "the pump to start")
+    gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "fechar"})
+    farm.until(lambda: not pump.gpo[0] and not any(st.valve_open), 180, "the group to close")
+    farm.run(60)
+    print(f"{len(farm.relayed)} of {len(farm.stranger_ids)} public frames repeated")
+    assert len(farm.relayed) > len(farm.stranger_ids) / 2
+
+
+def test_station_from_an_older_firmware_moves_to_the_public_frequency(make_farm):
+    """Older firmware saved no slot (0): after the update the station must be on the frequency of the others."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.run(10)
+    st.power_off()
+    (path,) = glob.glob(st.dir + "/**/config.proto", recursive=True)
+    with open(path, "rb") as f:
+        saved = f.read()
+    assert saved.count(b"\x58\x14") == 1  # LoRaConfig.channel_num = 20
+    with open(path, "wb") as f:
+        f.write(saved.replace(b"\x58\x14", b"\x58\x00"))
+    st.power_on()
+    farm.run(20)
+    command(farm, "open", 1, 60)
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")

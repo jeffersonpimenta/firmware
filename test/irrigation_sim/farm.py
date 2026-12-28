@@ -8,10 +8,12 @@ import random
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 
 US = 1_000_000
 STEP_US = 200_000  # below the airtime of the shortest frame, so a frame always lands after the current step
+FINE_US = 20_000  # below the 44 ms slot of the radio, so that a node hears the others before it talks
 BOOT_US = 500_000
 EPOCH0 = 1893456000  # farm time 0: 2030-01-01 00:00 UTC
 REAL_TIMEOUT_S = 60  # a node that computes for this long without waiting is hung
@@ -23,6 +25,7 @@ SENSOR = [32, 33]
 BTN = 0
 LED = 25
 MAX_PULSE_MS = 600
+PUBLIC_KHZ = 919_875  # LongFast in region ANZ
 HARD_LIMIT_S = 120 * 60 + 30  # firmware ceiling for any output
 
 ESTACAO, GATEWAY, REPETIDOR, SERVICO = range(4)
@@ -99,7 +102,7 @@ class Node:
 
     def http(self, method, url, body=None, wait=30):
         """(status, parsed JSON or raw bytes) of a request to the node's own web server."""
-        raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+        raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode())
         self.replies = [r for r in self.replies if r[0] != "h"]
         self.post(self.farm.now, "H", f"{method} {url} {raw.hex() or '-'}")
         _, status, data = self.wait_reply("h", wait)
@@ -207,6 +210,19 @@ class Node:
             raise Violation(f"{self.name} crashed with code {code}\n{tail}")
 
 
+def airtime_us(size):
+    """LONG_FAST: SF11, 250 kHz, 4/5, 16 preamble symbols."""
+    symbol = 2**11 / 250_000 * US
+    return int((16 + 4.25 + 8 + -(-(8 * size - 44 + 28 + 16) // 44) * 5) * symbol)
+
+
+class Stranger:
+    """A node of somebody else's mesh: only its frames exist."""
+
+    def __init__(self, name):
+        self.name, self.tx, self.air = name, [], []
+
+
 class Farm:
     def __init__(self, directory, seed=1, program=None):
         self.program = program or os.environ["IRRIGATION_SIM_PROGRAM"]
@@ -226,6 +242,13 @@ class Farm:
         self.longest_dry_s = 0.0
         self.limits = {}  # (node name, "gpo"/"valve", index) -> seconds
         self.frames = 0
+        self.strangers = []
+        self.stranger_gap_s = 0  # mean time between their frames, 0 = silence
+        self.next_stranger = 0
+        self.stranger_ids = set()
+        self.relayed = {}  # id of a stranger's frame -> names of the nodes that repeated it
+        self.step_us = STEP_US
+        self.fine_until = 0  # nodes contend for the channel until then
         self.history = []  # (t, node, output, on)
 
     def add(self, name, **kw):
@@ -251,7 +274,7 @@ class Farm:
     def run(self, seconds):
         end = self.now + int(seconds * US)
         while self.now < end:
-            self.step(min(end, self.now + STEP_US))
+            self.step(min(end, self.now + (FINE_US if self.now < self.fine_until else self.step_us)))
 
     def until(self, cond, timeout, what="condition", poll=0.2):
         end = self.now + int(timeout * US)
@@ -281,6 +304,7 @@ class Farm:
                     self.pin(n, t, int(pin), int(level))
                 elif kind == "F":
                     khz, air, frame = rest.split()
+                    self.note_relay(n, frame)
                     sent.append((t, int(air) * 1000, khz, frame, n))
                 elif kind == "h":
                     status, data = rest.split()
@@ -292,15 +316,46 @@ class Farm:
                     n.boot_at, n.need_boot = t, True
                     n.queue, n.air, n.tx, n.busy_until = [], [], [], 0
                     break
+        sent += self.stranger_frames(horizon)
         self.now = horizon
         for s in sorted(sent, key=lambda s: s[0]):
             self.transmit(*s)
         self.check()
 
     # --- radio ---
+    def public_mesh(self, gap_s, nodes=5):
+        """Nodes with another key talk on PUBLIC_KHZ, one frame every gap_s on average."""
+        self.strangers = self.strangers or [Stranger(f"stranger{i}") for i in range(nodes)]
+        self.stranger_gap_s = gap_s
+        self.next_stranger = self.now
+
+    def stranger_frames(self, horizon):
+        out = []
+        while self.stranger_gap_s and self.next_stranger < horizon:
+            t = self.next_stranger
+            who = self.rng.choice(self.strangers)
+            if any(b > t for a, b in who.tx):
+                self.next_stranger = t + US
+                continue
+            self.next_stranger = t + max(1, int(self.rng.expovariate(1 / (self.stranger_gap_s * US))))
+            ident = self.rng.randrange(1, 1 << 32)
+            self.stranger_ids.add(ident)
+            source = 0x5EED0000 + self.strangers.index(who)
+            # broadcast, 3 of 3 hops left, channel hash of the public LongFast channel
+            header = struct.pack("<IIIBBBB", 0xFFFFFFFF, source, ident, 3 | 3 << 5, 8, 0, source & 0xFF)
+            frame = header + self.rng.randbytes(self.rng.randint(20, 120))
+            out.append((t, airtime_us(len(frame)), str(PUBLIC_KHZ), frame.hex(), who))
+        return out
+
+    def note_relay(self, node, frame):
+        ident = struct.unpack_from("<I", bytes.fromhex(frame), 8)[0]
+        if ident in self.stranger_ids:
+            self.relayed.setdefault(ident, set()).add(node.name)
+
     def transmit(self, t, air, khz, frame, sender):
         end = t + air
         self.frames += 1
+        self.fine_until = max(self.fine_until, end + 2 * US)
         assert end >= self.now, "frame shorter than the simulation step"
         sender.tx = [x for x in sender.tx if x[1] > t - 10 * US] + [(t, end)]
         for a in sender.air:
