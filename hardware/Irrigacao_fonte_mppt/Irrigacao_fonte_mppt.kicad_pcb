@@ -9218,6 +9218,127 @@
 		)
 		(embedded_fonts no)
 	)
+	(gr_text "PAINEL"
+		(at 65.2 70.3 0)
+		(layer "F.SilkS")
+		(uuid "4930ae16-11fc-4ac0-8333-d2b5bcb8f81e")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "5V"
+		(at 80.3 70.3 0)
+		(layer "F.SilkS")
+		(uuid "eebe34ed-04d1-49a2-9450-24066b7aa911")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "12V"
+		(at 93.9 70.3 0)
+		(layer "F.SilkS")
+		(uuid "72b04d99-b0d0-491d-be54-73d4ba157e49")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "12V +"
+		(at 86.4 30.3 0)
+		(layer "F.SilkS")
+		(uuid "c7501292-9e23-4a5f-a004-64328e322446")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "12V -"
+		(at 59 39 0)
+		(layer "F.SilkS")
+		(uuid "6f182a13-1bbb-4fe7-b0d4-f97eb03a0316")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "+"
+		(at 58.5 80.7 0)
+		(layer "F.SilkS")
+		(uuid "e7f751e0-6018-4d96-8af7-080ff20e69ac")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "-"
+		(at 63.5 80.7 0)
+		(layer "F.SilkS")
+		(uuid "d2195f60-b5dc-45a2-a6bd-b715ee57003a")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "+"
+		(at 75.5 80.7 0)
+		(layer "F.SilkS")
+		(uuid "78d4fac4-1995-415b-b1dc-c7edf656cfc0")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "-"
+		(at 80.5 80.7 0)
+		(layer "F.SilkS")
+		(uuid "13850d6a-7b11-46ca-925d-cde7bcaa072b")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "+"
+		(at 88.6 80.7 0)
+		(layer "F.SilkS")
+		(uuid "1321b928-7602-49b7-b1e0-c248b9bd8172")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "-"
+		(at 93.6 80.7 0)
+		(layer "F.SilkS")
+		(uuid "ad7cbcc9-e48f-4433-8eb3-7391cb272b89")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
 	(gr_rect
 		(start 47.752 26.476)
 		(end 103.886 82.296)
