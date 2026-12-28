@@ -32341,6 +32341,248 @@
 		(layer "Edge.Cuts")
 		(uuid "395de6d7-6b70-4836-8bdb-7dbbf1ef7d2a")
 	)
+	(gr_text "VÁLVULA 1"
+		(at 136.75 125.5 0)
+		(layer "F.SilkS")
+		(uuid "929e5ca1-3207-4a3e-9f82-bf8cbf43712f")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "VÁLVULA 2"
+		(at 149.75 125.5 0)
+		(layer "F.SilkS")
+		(uuid "896a82e7-dd8d-4dc0-846e-c3e3dbe40951")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "RELÉ 1"
+		(at 86.6 125.25 0)
+		(layer "F.SilkS")
+		(uuid "9b37fd4e-fdfb-4315-9cd2-40ad6bd51d69")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "RELÉ 2"
+		(at 109.3 125.3 0)
+		(layer "F.SilkS")
+		(uuid "b7185cad-22bf-42a0-a05a-321cec5c184b")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "ENTRADA 1"
+		(at 78.4 51.7 90)
+		(layer "F.SilkS")
+		(uuid "ce766ee6-268f-4a7e-a5c1-f308efc46249")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "ENTRADA 2"
+		(at 78.4 63.2 90)
+		(layer "F.SilkS")
+		(uuid "d498382f-1974-46b3-87a1-c654227c22c0")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "ENTRADA 3"
+		(at 78.4 74.7 90)
+		(layer "F.SilkS")
+		(uuid "ef8f6710-066d-40a3-afcf-8f46663abc40")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "ENTRADA 4"
+		(at 78.4 86.2 90)
+		(layer "F.SilkS")
+		(uuid "8aee1c94-2567-4535-b2ce-e49d381fb238")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "SENSOR 1"
+		(at 129.5 93.4 0)
+		(layer "F.SilkS")
+		(uuid "a5fe1b91-c310-42db-b660-b4a90e574a41")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "SENSOR 2"
+		(at 117.6 93.4 0)
+		(layer "F.SilkS")
+		(uuid "1a0ed314-a3eb-4835-a01c-12a9a88b334e")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "12V"
+		(at 155 84.85 0)
+		(layer "F.SilkS")
+		(uuid "1c0e737f-0b1d-453d-87f5-9ff89b350641")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "+"
+		(at 149.6 88.75 0)
+		(layer "F.SilkS")
+		(uuid "ddd734c1-26a9-4f9d-b21f-99b8a4657fa1")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "-"
+		(at 149.6 93.75 0)
+		(layer "F.SilkS")
+		(uuid "6db5416c-18a1-40ee-9871-bf62112cf0a7")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "5V"
+		(at 154.9 60.75 0)
+		(layer "F.SilkS")
+		(uuid "a66cfc38-3989-4ff1-af8c-5bc3604d4f67")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "+"
+		(at 149.6 69.5 0)
+		(layer "F.SilkS")
+		(uuid "18b2146e-58ba-408f-bda0-e68005fc6b4d")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "-"
+		(at 149.6 64.5 0)
+		(layer "F.SilkS")
+		(uuid "0e8ddbc6-635d-495c-a20b-696ce68b3ba3")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "NA"
+		(at 83.22500000000001 135.75 0)
+		(layer "F.SilkS")
+		(uuid "ae6e0564-f7c5-4e3d-933c-edc9087957cb")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "COM"
+		(at 86.825 135.75 0)
+		(layer "F.SilkS")
+		(uuid "3d0cde57-2e2e-45f2-a972-9a9806791f37")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "NF"
+		(at 91.825 135.75 0)
+		(layer "F.SilkS")
+		(uuid "17748776-426e-4dee-bdee-f19559b145eb")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "NA"
+		(at 105.9 135.75 0)
+		(layer "F.SilkS")
+		(uuid "079ddf0d-9530-4e3d-bf57-561ae0c8a16d")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "COM"
+		(at 109.5 135.75 0)
+		(layer "F.SilkS")
+		(uuid "0db4d817-3cfe-4d17-a9e3-2b36cc3c8822")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "NF"
+		(at 114.5 135.75 0)
+		(layer "F.SilkS")
+		(uuid "4fb61ae4-e950-4743-9d32-cfb549bc4019")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
 	(gr_text "J8"
 		(at 109.1825 125.63375 0)
 		(layer "F.Fab")
