@@ -376,7 +376,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Zona de grupo hidráulico => motor (setDesired); zona livre => false (caminho atual).
     bool routeZoneToGroup(uint8_t zoneId, bool open, uint16_t durationS);
     void gwSendMaintWindow(uint32_t node, uint16_t minutes); // Fase 6b Task 15: janela de manutenção do tamper
-    void gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch);
+    void gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch, bool retry = false);
     void gwRetryConfigPushes();                     // configs que não puderam sair na hora
     bool gwStationInBusyGroup(uint32_t node) const; // tem saída num grupo com ciclo em curso
     // P2P-fallback: preenche os campos de rota de fallback de `cfg` (config de UMA estação
@@ -470,7 +470,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
         uint32_t node = 0;
         uint32_t lastMs = 0;
         uint32_t remoteEpoch = 0; // o último que a estação disse ter
-        bool due = false;         // há config à espera de poder sair ou ser pedida
+        uint8_t sent = 0;         // envios seguidos sem notícia da estação
+        bool due = false;         // há config à espera de poder sair ou ser pedida, ou enviada e por confirmar
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
     uint32_t lostWritesSeen = 0; // gateway: gravações perdidas que já viraram alerta

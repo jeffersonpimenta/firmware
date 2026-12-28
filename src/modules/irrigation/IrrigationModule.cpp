@@ -88,6 +88,7 @@ static const char *GW_REMOTE_TMP  = "/prefs/irrigation-remote.tmp";
 
 // Cooldown de reconciliação de epoch por nó (30 s)
 static constexpr uint32_t EPOCH_COOLDOWN_MS = 30000;
+static constexpr uint8_t EPOCH_MAX_SENDS = 4; // sem resposta: 90 s de insistência, depois só no próximo heartbeat
 
 IrrigationModule *irrigationModule;
 
@@ -3126,6 +3127,8 @@ bool IrrigationModule::gwApplyLevelDelete(uint8_t id)
 void IrrigationModule::gwRebuildLocalInterlocks()
 {
     bool anyChanged = false;
+    uint32_t changed[StationRegistry::MAX];
+    size_t changedCount = 0;
 
     for (size_t si = 0; si < gateway.stations.count(); si++) {
         // Acessa a entrada mutável (por índice de ocupação).
@@ -3217,6 +3220,7 @@ void IrrigationModule::gwRebuildLocalInterlocks()
         //    gateway quer empurrar esta config atualizada para a estação.
         memcpy(entry->blob, &s, sizeof(s));
         entry->desiredEpoch += 1;
+        changed[changedCount++] = entry->node;
         anyChanged = true;
         LOG_INFO("Irrigation GW: rebuilt local interlocks for node=0x%08x (%u slots), epoch→%u",
                  entry->node, nextSlot, entry->desiredEpoch);
@@ -3225,6 +3229,10 @@ void IrrigationModule::gwRebuildLocalInterlocks()
     // 7. Persiste o estado do gateway uma única vez se qualquer estação mudou.
     if (anyChanged)
         saveGatewayState();
+    // Sem telemetria (gateway a ligar) o primeiro heartbeat da estação trata disso.
+    for (size_t i = 0; i < changedCount; i++)
+        if (const StationTelemetry *tel = gateway.telemetry.byNode(changed[i]))
+            gwReconcileEpoch(changed[i], tel->configEpoch);
 }
 
 // ---------------------------------------------------------------------------
@@ -5075,12 +5083,12 @@ void IrrigationModule::gwRetryConfigPushes()
     for (const EpochCooldown &c : epochCooldowns) {
         if (!c.node || !c.due)
             continue;
-        gwReconcileEpoch(c.node, c.remoteEpoch);
+        gwReconcileEpoch(c.node, c.remoteEpoch, true);
     }
 }
 
 // Decisão §3: reconciliação de epoch com cooldown de 30 s.
-void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
+void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch, bool retry)
 {
     const StationEntry *entry = gateway.stations.byNode(node);
     if (!entry || restartSeq.active()) // config nova fecha as válvulas da estação sem esperar a bomba
@@ -5113,13 +5121,17 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
     // Config por entregar ou por adotar que não pode seguir agora: gwRetryConfigPushes() insiste, sem esperar o próximo
     // heartbeat.
     epochCooldowns[slot].remoteEpoch = remoteEpoch;
+    if (!retry)
+        epochCooldowns[slot].sent = 0;
     epochCooldowns[slot].due = remoteEpoch != entry->desiredEpoch;
     if (now - epochCooldowns[slot].lastMs < EPOCH_COOLDOWN_MS)
         return; // cooldown ainda ativo
     // Pode fechar as válvulas da estação sem o motor saber, e a bomba ligaria contra tudo fechado.
     if (remoteEpoch < entry->desiredEpoch && gwStationInBusyGroup(node))
         return;
-    epochCooldowns[slot].due = false;
+    // Um fragmento perdido no ar perde a config toda: reenvia até a estação confirmar, mas não para sempre.
+    if (epochCooldowns[slot].due && ++epochCooldowns[slot].sent >= EPOCH_MAX_SENDS)
+        epochCooldowns[slot].due = false;
 
     if (remoteEpoch < entry->desiredEpoch) {
         // Estação está atrás: envia SET_CONFIG com o blob desejado.
