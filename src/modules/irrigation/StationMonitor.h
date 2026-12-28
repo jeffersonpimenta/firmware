@@ -27,6 +27,12 @@ struct Alert {
     bool acked = false; // reconhecido individualmente pelo painel (ack por-alerta)
 };
 
+// arg de CMD_FAIL: zona, e o motivo da recusa (0 = ninguém respondeu).
+inline uint32_t cmdFailArg(uint8_t zoneId, uint8_t reason)
+{
+    return zoneId | (uint32_t)reason << 8;
+}
+
 class AlertCenter {
   public:
     static constexpr size_t MAX = 32;

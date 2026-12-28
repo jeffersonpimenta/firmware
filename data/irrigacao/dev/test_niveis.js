@@ -20,7 +20,7 @@ global.confirm = () => true; global.alert = () => {};
 
 // Captura as funções puras (eval estrito não vaza declarações; Object.assign no fim, mesmo escopo).
 global.L = {};
-eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, groupAlert, auditTarget, parseDeg, suppressed, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
+eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, groupAlert, commandAlert, auditTarget, parseDeg, suppressed, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
 
 const stations = [
   { node: 0xa1b2c3d4, name: 'Horta Norte' },
@@ -59,6 +59,11 @@ t(L.nextFireMinutes(127, 420, seg0600) === 60, 'próxima: hoje');
 t(L.nextFireMinutes(127, 360, seg0600) === 1440, 'próxima: já passou, amanhã');
 t(L.nextFireMinutes(2, 300, seg0600) === 7 * 1440 - 60, 'próxima: só segunda, semana que vem');
 t(L.nextFireMinutes(0, 300, seg0600) === Infinity, 'próxima: sem dias nunca roda');
+
+// ---- alerta de comando: arg = zona | motivo << 8 ----
+t(L.commandAlert(1, zones)[0] === 'Comando sem confirmação: ' + L.zoneName(zones, 1), 'commandAlert: ninguém respondeu');
+t(L.commandAlert(1 | (1 << 8), zones)[0].includes('recusado') && L.commandAlert(1 | (1 << 8), zones)[0].includes('bateria baixa'), 'commandAlert: motivo da recusa');
+t(L.commandAlert(200, zones)[0] === 'Comando sem confirmação', 'commandAlert: zona apagada');
 
 // ---- alerta de grupo: arg = código | zona << 8 | grupo << 16 ----
 const groups = [{ id: 2, nome: 'Norte', bombaZoneId: 3 }];

@@ -5343,7 +5343,7 @@ void IrrigationModule::confirmLocalCommand(const LocalAck &a)
 {
     const bool ok = (a.reason == REASON_NONE);
     if (!ok)
-        gateway.alerts.pushUnique({AlertType::CMD_FAIL, a.node, a.reason, millis()});
+        gateway.alerts.pushUnique({AlertType::CMD_FAIL, a.node, cmdFailArg(a.zoneId, a.reason), millis()});
     confirmCommand(a.node, a.seq, a.reason, ok); // sem pendência no tracker: só o motor de grupos reage
     resolveZoneFeedback(a.zoneId, ok);
 }
@@ -5361,13 +5361,10 @@ void IrrigationModule::confirmCommand(uint32_t node, uint32_t seq, uint8_t reaso
         // onAck remove a pendência independente do status.
         if (gateway.tracker.onAck(node, seq)) {
             LOG_WARN("Irrigation GW: NACK from 0x%08x seq=%u reason=%u", node, seq, reason);
-            // Determina zoneId a partir do ackedSeq — o tracker já removeu o slot,
-            // então logamos com zoneId=0 (informação de alerta é best-effort aqui;
-            // o diagnóstico detalhado é Fase 6).
             Alert a;
             a.type = AlertType::CMD_FAIL;
             a.node = node;
-            a.arg = reason; // reason como arg conforme decisão §6
+            a.arg = cmdFailArg(ackZoneId, reason);
             a.atMs = millis();
             gateway.alerts.pushUnique(a);
         }

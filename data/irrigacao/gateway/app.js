@@ -523,11 +523,19 @@ const ALERT_INFO = {
   5: ['Estação silenciosa', 'red'],
   6: ['Estação voltou ao ar', 'green'],
   7: ['Reinícios anormais', 'amber'],
-  8: ['Comando sem confirmação', 'red'],
   9: ['Configuração alterada na estação e adotada aqui', 'amber'],
   10: ['Boia sem sinal — bomba desligada', 'red'],
   12: ['Alteração não foi salva', 'red', 'Memória cheia ou com defeito. Some se o gateway reiniciar'],
 };
+// Alerta 8 (comando): arg = zona | motivo da recusa << 8 (IrrigationProtocol.h); sem motivo = ninguém respondeu.
+function commandAlert(arg, zones) {
+  const z = byId(zones, arg & 255);
+  const where = z ? `: ${zoneName(zones, z.id)}` : '';
+  const reason = (arg >> 8) & 255;
+  if (!reason) return [`Comando sem confirmação${where}`, 'red'];
+  const why = { 1: 'bateria baixa', 3: 'a estação não tem essa saída', 7: 'estação em modo seguro', 12: 'bloqueado por intertravamento' }[reason];
+  return [`Comando recusado${where}${why ? ` (${why})` : ''}`, 'red'];
+}
 // Alerta 11 (grupo hidráulico): arg = código | zona << 8 | grupo << 16 (HydraulicGroupEngine::AlertCode).
 function groupAlert(arg, zones, groups) {
   const code = arg & 255;
@@ -611,7 +619,8 @@ function paintOverview({ ov, alerts, zones, stations, programs, time, groups }) 
   if (alerts.length) {
     html += `<section><div class="sec-hdr"><h2>Alertas</h2><span class="sub">${alerts.length} não reconhecido${alerts.length > 1 ? 's' : ''}</span></div>
       <div class="list">${alerts.map((a, i) => {
-        const info = num(a.type) === 11 ? groupAlert(num(a.arg), zones, groups) : ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
+        const info = num(a.type) === 11 ? groupAlert(num(a.arg), zones, groups)
+          : num(a.type) === 8 ? commandAlert(num(a.arg), zones) : ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
         return `<div class="list-row">
           <span class="dot ${info[1]}"></span>
           <div class="ainfo"><div class="amsg">${info[0]}</div><div class="asub">${info[2] || placeName(stations, a.node, ov.selfNode)} · ${fmtSince(a.ageS)}</div></div>
