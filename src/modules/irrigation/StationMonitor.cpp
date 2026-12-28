@@ -132,23 +132,30 @@ StationMonitor::StationState *StationMonitor::findMutable(uint32_t node)
     return nullptr;
 }
 
-uint8_t StationMonitor::calculateLevel(uint16_t vbatCentiV) const
+uint8_t StationMonitor::calculateLevel(uint16_t vbatCentiV, uint16_t avisoCv, uint16_t criticoCv)
 {
+    // Hibernação fica sempre abaixo do crítico, também para quem o baixou (bateria de tensão menor).
+    const uint16_t belowCv = criticoCv > CRITICO_CV - HIBER_CV ? criticoCv - (CRITICO_CV - HIBER_CV) : 0;
+    const uint16_t hiberCv = belowCv < HIBER_CV ? belowCv : HIBER_CV;
     // Calculate level based on simple thresholds
-    if (vbatCentiV < HIBER_CV) {
+    if (vbatCentiV < hiberCv) {
         return 3; // hibernacao
-    } else if (vbatCentiV < CRITICO_CV) {
+    } else if (vbatCentiV < criticoCv) {
         return 2; // critico
-    } else if (vbatCentiV < AVISO_CV) {
+    } else if (vbatCentiV < avisoCv) {
         return 1; // aviso
     }
     return 0; // normal
 }
 
 int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3],
-                                bool registered)
+                                bool registered, uint16_t avisoCv, uint16_t criticoCv)
 {
     if (node == 0) return 0;
+    if (avisoCv == 0)
+        avisoCv = AVISO_CV;
+    if (criticoCv == 0)
+        criticoCv = CRITICO_CV;
     StationState *state = findOrCreate(node, nowMs, registered);
     if (!state) {
         return 0; // Cannot create more stations
@@ -162,7 +169,7 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
         state->everHeard = true;
         state->silentFired = false;
         // Initialize level from current reading without firing an alert
-        state->level = calculateLevel(vbatCentiV);
+        state->level = calculateLevel(vbatCentiV, avisoCv, criticoCv);
     } else {
         // Clear silent fired on heartbeat (back online)
         if (state->silentFired) {
@@ -183,7 +190,7 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
     // Up: only transition when reaching level_threshold + HYST_CV
 
     // Check if level should go DOWN (immediate) using simple level calculation
-    uint8_t simpleLevel = calculateLevel(vbatCentiV);
+    uint8_t simpleLevel = calculateLevel(vbatCentiV, avisoCv, criticoCv);
 
     if (simpleLevel > state->level) {
         // Battery voltage went below threshold - transition DOWN immediately (level number increases)
@@ -215,7 +222,7 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
 
         if (state->level == 1) {
             // Currently aviso, go normal if >= AVISO+HYST
-            if (vbatCentiV >= AVISO_CV + HYST_CV) {
+            if (vbatCentiV >= avisoCv + HYST_CV) {
                 state->level = 0;
                 if (alertCount < 3) {
                     out[alertCount].type = AlertType::BATT_RECUPEROU;
@@ -227,7 +234,7 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
             }
         } else if (state->level == 2) {
             // Currently critico, check recovery paths
-            if (vbatCentiV >= AVISO_CV + HYST_CV) {
+            if (vbatCentiV >= avisoCv + HYST_CV) {
                 // Full recovery to normal
                 state->level = 0;
                 if (alertCount < 3) {
@@ -237,13 +244,13 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
                     out[alertCount].atMs = nowMs;
                     alertCount++;
                 }
-            } else if (vbatCentiV >= CRITICO_CV + HYST_CV) {
+            } else if (vbatCentiV >= criticoCv + HYST_CV) {
                 // Recover to aviso (no alert on intermediate recovery)
                 state->level = 1;
             }
         } else if (state->level == 3) {
             // Currently hibernacao, check recovery paths
-            if (vbatCentiV >= AVISO_CV + HYST_CV) {
+            if (vbatCentiV >= avisoCv + HYST_CV) {
                 // Full recovery to normal
                 state->level = 0;
                 if (alertCount < 3) {
@@ -253,7 +260,7 @@ int StationMonitor::onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t reb
                     out[alertCount].atMs = nowMs;
                     alertCount++;
                 }
-            } else if (vbatCentiV >= CRITICO_CV + HYST_CV) {
+            } else if (vbatCentiV >= criticoCv + HYST_CV) {
                 // Recover to critico (no alert on intermediate recovery)
                 state->level = 2;
             }

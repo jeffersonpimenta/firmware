@@ -24,6 +24,23 @@ class InterlockTable {
     static constexpr uint32_t MAGIC = 0x494C4B31; // "ILK1"
     bool upsert(const InterlockRule &r);   // por id (1..255); false = cheia
     bool removeById(uint8_t id);
+    // Tira das regras as zonas que keep(id) recusar. Lista vazia = nenhuma zona, nunca "todas". true = algo mudou.
+    template <class Keep> bool retainZones(Keep keep)
+    {
+        bool changed = false;
+        for (auto &r : rules) {
+            uint8_t n = 0;
+            for (uint8_t z : r.zoneIds) {
+                if (z != 0 && keep(z))
+                    r.zoneIds[n++] = z;
+                else
+                    changed |= (z != 0);
+            }
+            while (n < sizeof(r.zoneIds)) // a lista termina no primeiro 0
+                r.zoneIds[n++] = 0;
+        }
+        return changed;
+    }
     const InterlockRule *byId(uint8_t id) const;
     const InterlockRule *ruleAt(size_t index) const; // index-ésima ocupada
     // Acesso por slot físico (0..MAX-1), não por ocupação. nullptr se slot vazio.

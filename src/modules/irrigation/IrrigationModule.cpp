@@ -28,6 +28,8 @@
 #include "modules/irrigation/RemoteButtonEdge.h" // remoteToggleAction/resolveRemoteAction/FallbackRoute (free fns)
 #include "modules/irrigation/StagedFile.h"
 #include "sleep.h"
+#include <memory>
+#include <new>
 #include <string.h>
 #if defined(ARCH_ESP32)
 #include <esp_heap_caps.h>
@@ -1015,6 +1017,7 @@ IrrigationSettings IrrigationModule::mergeRemoteConfig(const IrrigationSettings 
     m.role = settings.role;
     m.boundGateway = settings.boundGateway;
     m.configEpoch = newEpoch;
+    keepLocalCoords(m, settings);
     if (m.pulseMs > 1000)
         m.pulseMs = 1000;
     if (m.cmdRatePerMin == 0)
@@ -2128,6 +2131,12 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
         LOG_WARN("Irrigation GW: backup does not fit in %u bytes", (unsigned)cap);
         return 0;
     }
+    // Por último e só se couberem: um backup que já saía antes não pode deixar de sair por causa delas.
+    const char *climaB = nullptr, *nomesB = nullptr;
+    if (size_t n = IrrigationWeb::buildWeatherRules(gateway.weatherRules, next, left))
+        climaB = keep(n);
+    if (size_t n = IrrigationWeb::buildSensorNames(gateway.sensorNames, next, left))
+        nomesB = keep(n);
     // PSK do canal primário → base64.
     const meshtastic_ChannelSettings &prim = channels.getPrimary();
     char pskB[48] = {0};
@@ -2147,12 +2156,24 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
     s.programasJson = progB;
     s.intertravamentosJson = interB;
     s.gruposJson = grupB;
-    s.sensorNamesJson = "[]"; // nomes de sensor: follow-up (sem builder dedicado)
+    s.sensorNamesJson = nomesB;
+    s.weatherRulesJson = climaB;
     s.niveisJson = niveisB;
     s.remoteButtonsJson = remoteB;
     memcpy(buf, PREFIX, PRE);
     // Reserva o sufixo: cn + NUL cabem em cap - PRE - 2, logo o "]}" + NUL cabe sempre.
-    size_t cn = IrrigationService::buildClientBackup(s, buf + PRE, cap - PRE - (sizeof(SUFFIX) - 1));
+    const size_t room = cap - PRE - (sizeof(SUFFIX) - 1);
+    size_t cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
+    if (!cn && s.sensorNamesJson) {
+        s.sensorNamesJson = nullptr;
+        cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
+    }
+    if (!cn && s.weatherRulesJson) {
+        s.weatherRulesJson = nullptr;
+        cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
+    }
+    if (cn && (!s.sensorNamesJson || !s.weatherRulesJson))
+        LOG_WARN("Irrigation GW: backup without sensor names/weather rules (no room)");
     free(work);
     if (!cn)
         return 0;
@@ -3291,6 +3312,11 @@ bool IrrigationModule::gwApplyGroupDelete(uint8_t id, char *err, size_t errCap)
     }
     gateway.groupEngine.forget(id);
     saveGroups();
+    const size_t before = gateway.weatherRules.count();
+    if (gateway.weatherRules.retainTargets([](uint8_t) { return true; }, [id](uint8_t g) { return g != id; }))
+        saveWeatherRules();                     // o próximo grupo recebe o id livre e herdaria a regra
+    if (gateway.weatherRules.count() != before) // regra de clima que só tinha este grupo
+        auditEvent(AuditOrigin::SISTEMA, AuditAction::CONFIG_EPOCH, id, AuditResult::OK);
     gwRefreshFallbackRoutes(true);
     return true;
 }
@@ -3407,6 +3433,8 @@ bool IrrigationModule::gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap
         snprintf(err, errCap, "tabela cheia");
         return false;
     }
+    if (!old)
+        gwDropZoneRefs(z.id); // regra que versões antigas deixaram a apontar para uma zona excluída com este id
     if (moved) {
         gateway.zoneTimers.clear(z.id);
         interlockClosedMask[z.id >> 3] &= (uint8_t) ~(1u << (z.id & 7)); // regra ativa: fecha também a saída nova
@@ -3416,6 +3444,16 @@ bool IrrigationModule::gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap
         gwRebuildLocalInterlocks(); // a réplica na estação é por saída, não por zona
     gwRefreshFallbackRoutes(true);  // idem a rota P2P das botoeiras (saída e duração)
     return true;
+}
+void IrrigationModule::gwDropZoneRefs(uint8_t id)
+{
+    if (gateway.interlocks.retainZones([id](uint8_t z) { return z != id; }))
+        saveInterlocks();
+    const size_t before = gateway.weatherRules.count();
+    if (gateway.weatherRules.retainTargets([id](uint8_t z) { return z != id; }, [](uint8_t) { return true; }))
+        saveWeatherRules();
+    if (gateway.weatherRules.count() != before) // regra de clima que só tinha esta zona
+        auditEvent(AuditOrigin::SISTEMA, AuditAction::CONFIG_EPOCH, id, AuditResult::OK);
 }
 bool IrrigationModule::gwApplyZoneDelete(uint8_t id, char *err, size_t errCap)
 {
@@ -3434,11 +3472,17 @@ bool IrrigationModule::gwApplyZoneDelete(uint8_t id, char *err, size_t errCap)
         snprintf(err, errCap, "zona em uso %s: retire-a de lá antes de excluir", where);
         return false;
     }
+    char rule[52];
+    if (IrrigationWeb::zoneIsOnlyTarget(id, gateway.interlocks, gateway.weatherRules, rule, sizeof(rule))) {
+        snprintf(err, errCap, "é a única zona %s: mude a regra antes", rule);
+        return false;
+    }
     if (!gwStopZoneOutput(*z)) {
         snprintf(err, errCap, "%s", ERR_CLOSE_NOT_SENT);
         return false;
     }
     gateway.zones.removeById(id);
+    gwDropZoneRefs(id); // a próxima zona criada recebe o id livre e herdaria as regras
     gateway.zoneTimers.clear(id);
     interlockClosedMask[id >> 3] &= (uint8_t) ~(1u << (id & 7));
     saveGatewayState();
@@ -3694,7 +3738,15 @@ bool IrrigationModule::gwRemoveStation(uint32_t node)
             epochCooldowns[i].lastMs = 0;
         }
     gateway.monitor.remove(node); // libera o slot de silêncio/bateria para outra estação
-    saveGatewayState();
+    if (allowlist.remove(node))
+        saveAllowlist();
+    if (gateway.sensorNames.removeNode(node))
+        saveSensorNames();
+    gateway.remoteButtons.removeNode(node); // senão os botões dela continuariam a abrir zonas
+    for (size_t i = 0; i < _ledCacheCount; i++)
+        if (_ledCache[i].node == node)
+            _ledCache[i].node = 0; // se voltar, recebe o estado dos LEDs de novo
+    saveGatewayState();            // inclui as associações de botões
     return true;
 }
 
@@ -3936,40 +3988,81 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     const char *busy = gateway.groupEngine.anyBusy() ? ERR_GROUP_BUSY
                        : gateway.scheduler.running() ? "programa em execução: feche tudo antes de importar"
                                                      : nullptr;
-    for (size_t i = 0; !busy && i < gateway.zones.count(); i++)
-        if (gwZoneLive(*gateway.zones.zoneAt(i)).open)
+    for (size_t i = 0; !busy && i < gateway.zones.count(); i++) {
+        const Zone &z = *gateway.zones.zoneAt(i);
+        if (gwZoneLive(z).open || gwOutputInUse(z)) // aberta, ou com ABRIR a caminho
             busy = "há zona aberta: feche tudo antes de importar";
+    }
+    if (!busy && gateway.closeQueue.size() != 0)
+        busy = "zonas ainda a fechar: aguarde e tente de novo";
     if (busy) {
         snprintf(resp, respCap, "{\"ok\":false,\"errors\":[\"%s\"]}", busy);
         return false;
     }
     IrrigationWeb::ImportCounts c;
-    char err[48];
-    if (!IrrigationWeb::importConfigTablesFromBackup(json, len, gateway.zones, gateway.scheduler,
-                                                     gateway.interlocks, gateway.groups,
-                                                     c, err, sizeof(err))) {
+    char err[96] = "sem memória: tente de novo";
+    std::unique_ptr<IrrigationWeb::ConfigTables> t(new (std::nothrow) IrrigationWeb::ConfigTables);
+    bool ok = t != nullptr;
+    if (ok) {
+        t->zones = gateway.zones;
+        t->programs = gateway.scheduler;
+        t->interlocks = gateway.interlocks;
+        t->groups = gateway.groups;
+        t->levels = gateway.levels;
+        t->remotes = gateway.remoteButtons;
+        t->sensorNames = gateway.sensorNames;
+        t->weather = gateway.weatherRules;
+        ok = IrrigationWeb::importBackupTables(json, len, *t, c, err, sizeof(err));
+    }
+    if (!ok) { // nada foi tocado
         snprintf(resp, respCap, "{\"ok\":false,\"errors\":[\"%s\"]}", err);
         return false;
     }
+
+    // Regras de nível primeiro: soltar a bomba de uma regra ainda precisa das zonas e grupos antigos.
+    LevelRule oldLevels[LevelControlTable::MAX];
+    const size_t nOld = gateway.levels.count();
+    for (size_t i = 0; i < nOld; i++)
+        oldLevels[i] = *gateway.levels.ruleAt(i);
+    gateway.levels = t->levels;
+    for (size_t i = 0; i < nOld; i++)
+        gwReleaseLevelRule(oldLevels[i]);
+
+    for (uint8_t id = 1; id <= HydraulicGroupTable::MAX; id++)
+        if (!t->groups.byId(id))
+            gateway.groupEngine.forget(id);
+    gateway.zones = t->zones;
+    gateway.scheduler = t->programs;
+    gateway.interlocks = t->interlocks;
+    gateway.groups = t->groups;
+    gateway.remoteButtons = t->remotes;
+    gateway.sensorNames = t->sensorNames;
+    gateway.weatherRules = t->weather;
+    t.reset();                                   // as gravações abaixo também usam o heap
+    gateway.interlockEngine = InterlockEngine{}; // o estado é por posição na tabela, que mudou
+    gateway.openGate.dropQueued();
     gateway.zoneTimers.clearAll(); // os ids podem apontar agora para outras saídas
     memset(interlockClosedMask, 0, sizeof(interlockClosedMask));
     for (size_t i = 0; i < gateway.groups.count(); i++)
         gateway.groupEngine.keepMembers(*gateway.groups.groupAt(i));
-    // Importa a tabela de botões remotos (§5.5 Modo Remoto).
-    size_t remoteCount = IrrigationWeb::importRemoteButtonsFromBackup(json, len, gateway.remoteButtons);
-    // Persiste as tabelas recém-importadas.
-    saveGatewayState();  // zonas + programas (+ stations + mirror — inofensivo, não foram tocados)
-    saveInterlocks();    // tabela de intertravamentos (arquivo separado)
-    saveGroups();        // tabela de grupos hidráulicos (arquivo separado)
-    saveRemoteButtons(); // associações botoeira→zona (§5.5 Modo Remoto)
+
+    ok = saveGatewayState(); // zonas, programas e botões (as estações vão junto, sem mudança)
+    ok &= saveInterlocks();
+    ok &= saveGroups();
+    ok &= saveLevels();
+    ok &= saveSensorNames();
+    ok &= saveWeatherRules();
     gwRebuildLocalInterlocks();
     gwRefreshFallbackRoutes(true);
     // §8.9: audita importação de configuração — CONFIG_EPOCH é a ação existente mais próxima
     // de "substituição em bloco das tabelas de config via painel".
-    auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, AuditResult::OK);
-    snprintf(resp, respCap,
-             "{\"ok\":true,\"zonas\":%u,\"programas\":%u,\"intertravamentos\":%u,\"grupos\":%u,\"remoteButtons\":%u}",
-             c.zonas, c.programas, c.intertravamentos, c.grupos, (unsigned)remoteCount);
+    auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, ok ? AuditResult::OK : AuditResult::NACK);
+    if (!ok) {
+        snprintf(resp, respCap,
+                 "{\"ok\":false,\"errors\":[\"restaurado, mas a gravação falhou: ao reiniciar pode perder-se. Repita\"]}");
+        return false;
+    }
+    IrrigationWeb::buildImportResult(c, resp, respCap);
     return true;
 }
 
@@ -4569,10 +4662,6 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
     if (!entry)
         return;
 
-    // Fix 1 (guard §5.4): blob só é válido após adoptConfig; nunca empurrar zeros.
-    if (entry->desiredEpoch == 0)
-        return; // blob só é válido após adoptConfig; nunca empurrar zeros (§5.4)
-
     // Fix 3: cooldown indexado por nó (não por posição na allowlist).
     // Localiza slot existente ou toma o mais antigo (find-or-create).
     uint8_t slot = 0xFF;
@@ -4637,8 +4726,8 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
             txPacket(p);
         }
         LOG_INFO("Irrigation GW: pushed config epoch=%u to node=0x%08x", entry->desiredEpoch, node);
-    } else if (remoteEpoch > entry->desiredEpoch) {
-        // Estação está à frente do desejado: solicita GET_CONFIG para adotar.
+    } else if (remoteEpoch > entry->desiredEpoch || entry->desiredEpoch == 0) {
+        // Estação à frente do desejado, ou ainda sem config adotada (0; a de fábrica também reporta 0): pede para adotar.
         epochCooldowns[slot].lastMs = now;
         meshtastic_MeshPacket *p = newPacket(node);
         if (!p)
@@ -4764,8 +4853,12 @@ void IrrigationModule::handleGwHeartbeat(const meshtastic_MeshPacket &mp, const 
 
     // Alertas de bateria e reboot via StationMonitor.
     Alert monAlerts[3];
-    int cnt = gateway.monitor.onHeartbeat(mp.from, hb.vbatCentiV, hb.rebootCount, millis(), monAlerts,
-                                          gateway.stations.byNode(mp.from) != nullptr);
+    const StationEntry *st = gateway.stations.byNode(mp.from);
+    IrrigationSettings cfg; // sem config adotada: valores de fábrica
+    if (st && st->desiredEpoch != 0)
+        migrateIrrigationSettings(st->blob, sizeof(st->blob), cfg);
+    int cnt = gateway.monitor.onHeartbeat(mp.from, hb.vbatCentiV, hb.rebootCount, millis(), monAlerts, st != nullptr,
+                                          cfg.vbatAvisoCentiV, cfg.vbatCriticaCentiV);
     for (int i = 0; i < cnt; i++)
         gateway.alerts.push(monAlerts[i]);
 

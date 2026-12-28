@@ -171,7 +171,10 @@ static void hNetCommand(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->portalRunNetCommand(c)) {
-        sendJson(res, "{\"errors\":[\"comando rejeitado (sem gateway ou zona inexistente)\"]}", 400);
+        sendJson(res,
+                 "{\"errors\":[\"comando recusado: sem gateway vinculado, zona inexistente, intertravamento ativo, limite "
+                 "de zonas abertas atingido, modo seguro ou rádio indisponível\"]}",
+                 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");

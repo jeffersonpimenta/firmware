@@ -15,6 +15,25 @@ const char *SensorNameTable::get(uint32_t node, uint8_t sensorIdx) const {
     return nullptr;
 }
 
+const SensorName *SensorNameTable::nameAt(size_t index) const
+{
+    for (auto &e : names)
+        if (e.node && index-- == 0)
+            return &e;
+    return nullptr;
+}
+
+bool SensorNameTable::removeNode(uint32_t node)
+{
+    bool any = false;
+    for (auto &e : names)
+        if (node && e.node == node) {
+            e = SensorName{};
+            any = true;
+        }
+    return any;
+}
+
 bool SensorNameTable::set(uint32_t node, uint8_t sensorIdx, const char *name) {
     if (!node) return false;
     auto store = [&](SensorName &e) {

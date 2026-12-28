@@ -84,22 +84,59 @@ bool RemoteButtonTable::setInputTarget(uint32_t node, uint8_t inputIdx, uint8_t 
     const RemoteAssoc *hits[MAX];
     const size_t k = findByTrigger(node, inputIdx, hits, MAX);
     if (targetZoneId == 0) {
-        for (size_t i = 0; i < k; i++)
-            removeById(hits[i]->id);
+        dropTriggers(node, inputIdx);
         return true;
     }
+    if (k > 0 && hits[0]->targetZoneId == targetZoneId)
+        return true; // já aponta para lá
     RemoteAssoc a;
+    uint8_t shared = 0; // id da associação que fica para os outros gatilhos
     if (k > 0) {
         a = *hits[0];
-    } else {
+        for (const auto &t : a.triggers)
+            if (t.node != 0 && (t.node != node || t.inputIdx != inputIdx))
+                shared = a.id;
+    }
+    if (k == 0 || shared) {
+        RemoteTriggerRef own{node, inputIdx, 255};
+        for (auto &t : a.triggers) {
+            if (t.node == node && t.inputIdx == inputIdx)
+                own.ledSlot = t.ledSlot;
+            t = RemoteTriggerRef{};
+        }
+        a.triggers[0] = own;
+        a.id = 0;
         for (uint8_t cand = 1; cand <= MAX && a.id == 0; cand++)
             if (!byId(cand))
                 a.id = cand;
-        a.triggers[0].node = node;
-        a.triggers[0].inputIdx = inputIdx;
     }
     a.targetZoneId = targetZoneId;
-    return upsert(a);
+    if (!upsert(a))
+        return false;
+    for (auto &s : assocs)
+        for (auto &t : s.triggers)
+            if (shared && s.id == shared && t.node == node && t.inputIdx == inputIdx)
+                t = RemoteTriggerRef{};
+    return true;
+}
+
+void RemoteButtonTable::removeNode(uint32_t node)
+{
+    dropTriggers(node, -1);
+}
+
+void RemoteButtonTable::dropTriggers(uint32_t node, int inputIdx)
+{
+    for (auto &s : assocs) {
+        bool hit = false;
+        for (auto &t : s.triggers)
+            if (node != 0 && t.node == node && (inputIdx < 0 || t.inputIdx == inputIdx)) {
+                t = RemoteTriggerRef{};
+                hit = true;
+            }
+        if (hit && s.triggerCount() == 0)
+            s = RemoteAssoc{};
+    }
 }
 
 size_t RemoteButtonTable::serialize(uint8_t *buf, size_t cap) const

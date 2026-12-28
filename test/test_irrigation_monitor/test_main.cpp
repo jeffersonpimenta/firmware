@@ -165,6 +165,37 @@ static void test_pushUnique_skips_identical_pending_alert()
     TEST_ASSERT_EQUAL_UINT8(11, (uint8_t)AlertType::GRUPO);               // number known by the panel
 }
 
+// The limits typed in the panel used to be ignored: the alerts followed the constants.
+static void test_batteryLimitsOfTheStation()
+{
+    StationMonitor m;
+    Alert out[3];
+    TEST_ASSERT_EQUAL_INT(0, m.onHeartbeat(0x11, 1280, 0, 1000, out, true, 1260, 1230));
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x11, 1250, 0, 2000, out, true, 1260, 1230));
+    TEST_ASSERT_EQUAL(AlertType::BATT_AVISO, out[0].type);
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x11, 1225, 0, 3000, out, true, 1260, 1230));
+    TEST_ASSERT_EQUAL(AlertType::BATT_CRITICO, out[0].type);
+    TEST_ASSERT_EQUAL_INT(0, m.onHeartbeat(0x11, 1270, 0, 4000, out, true, 1260, 1230)); // hysteresis
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x11, 1280, 0, 5000, out, true, 1260, 1230));
+    TEST_ASSERT_EQUAL(AlertType::BATT_RECUPEROU, out[0].type);
+    // 0 = not configured: the constants
+    TEST_ASSERT_EQUAL_INT(0, m.onHeartbeat(0x22, 1250, 0, 1000, out, true, 0, 0));
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x22, 1210, 0, 2000, out, true, 0, 0));
+    TEST_ASSERT_EQUAL(AlertType::BATT_AVISO, out[0].type);
+}
+
+// A 9 V pack with low limits must not be reported as hibernating while it is above them.
+static void test_lowLimitsAlsoLowerHibernation()
+{
+    StationMonitor m;
+    Alert out[3];
+    TEST_ASSERT_EQUAL_INT(0, m.onHeartbeat(0x11, 1000, 0, 1000, out, true, 950, 900));
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x11, 890, 0, 2000, out, true, 950, 900));
+    TEST_ASSERT_EQUAL(AlertType::BATT_CRITICO, out[0].type);
+    TEST_ASSERT_EQUAL_INT(1, m.onHeartbeat(0x11, 860, 0, 3000, out, true, 950, 900));
+    TEST_ASSERT_EQUAL(AlertType::BATT_HIBERNACAO, out[0].type);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -180,6 +211,8 @@ void setup()
     RUN_TEST(test_fullEvictsLeastRecentlyHeardAcrossWrap);
     RUN_TEST(test_unregisteredNeverEvictsRegistered);
     RUN_TEST(test_pushUnique_skips_identical_pending_alert);
+    RUN_TEST(test_batteryLimitsOfTheStation);
+    RUN_TEST(test_lowLimitsAlsoLowerHibernation);
     exit(UNITY_END());
 }
 

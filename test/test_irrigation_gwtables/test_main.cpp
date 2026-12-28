@@ -104,6 +104,28 @@ static void test_stations_upsertAdoptAndRoundTrip()
     TEST_ASSERT_EQUAL_UINT8(0, c.byNode(0xa1b2c3d4)->blob[211]);
 }
 
+static void test_stations_adoptConfig_accepts_factory_epoch_zero()
+{
+    // A freshly paired station reports epoch 0. Its config must still be adopted, once.
+    StationRegistry r;
+    StationEntry e;
+    e.node = 0x1234;
+    TEST_ASSERT_TRUE(r.upsert(e));
+    IrrigationSettings src;
+    src.numValves = 3;
+    r.adoptConfig(0x1234, (const uint8_t *)&src, sizeof(src), 0);
+    TEST_ASSERT_EQUAL_UINT32(1, r.byNode(0x1234)->desiredEpoch);
+    IrrigationSettings got;
+    TEST_ASSERT_TRUE(migrateIrrigationSettings(r.byNode(0x1234)->blob, sizeof(e.blob), got));
+    TEST_ASSERT_EQUAL_UINT8(3, got.numValves);
+
+    // A late epoch-0 reply must not overwrite what the panel changed since.
+    src.numValves = 1;
+    r.adoptConfig(0x1234, (const uint8_t *)&src, sizeof(src), 0);
+    TEST_ASSERT_TRUE(migrateIrrigationSettings(r.byNode(0x1234)->blob, sizeof(e.blob), got));
+    TEST_ASSERT_EQUAL_UINT8(3, got.numValves);
+}
+
 static void test_stations_adoptConfig_rejects_legacy_blob()
 {
     // adoptConfig rejeita blob IRR1 (legado) — no-op, epoch nao muda.
@@ -303,6 +325,21 @@ static void test_registerPaired_keeps_the_name_already_stored()
     TEST_ASSERT_EQUAL_STRING("Meshtastic", r.byNode(0x11)->name);
 }
 
+// The panel form sends back lat/lon of the entry: without them it would write 0,0 over the station's coordinates.
+static void test_stations_adoptConfig_brings_coordinates()
+{
+    StationRegistry r;
+    StationEntry e;
+    e.node = 0x11;
+    TEST_ASSERT_TRUE(r.upsert(e));
+    IrrigationSettings s;
+    s.latE7 = -229068000;
+    s.lonE7 = -470616000;
+    r.adoptConfig(0x11, reinterpret_cast<const uint8_t *>(&s), sizeof(s), 3);
+    TEST_ASSERT_EQUAL_INT32(-2290680, r.byNode(0x11)->lat);
+    TEST_ASSERT_EQUAL_INT32(-4706160, r.byNode(0x11)->lon);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -312,6 +349,7 @@ void setup()
     RUN_TEST(test_zones_fullRejects_andIdZeroRejected);
     RUN_TEST(test_zones_serializeRoundTrip);
     RUN_TEST(test_stations_upsertAdoptAndRoundTrip);
+    RUN_TEST(test_stations_adoptConfig_accepts_factory_epoch_zero);
     RUN_TEST(test_stations_adoptConfig_rejects_legacy_blob);
     RUN_TEST(test_stations_roundtrip_preserves_v8_tail_and_fields);
     RUN_TEST(test_stations_fullAndNodeZeroRejected);
@@ -322,6 +360,7 @@ void setup()
     RUN_TEST(test_zone_v3_roundtrip_preserves_fields);
     RUN_TEST(test_utf8Fit_never_splits_a_character);
     RUN_TEST(test_registerPaired_keeps_the_name_already_stored);
+    RUN_TEST(test_stations_adoptConfig_brings_coordinates);
     exit(UNITY_END());
 }
 

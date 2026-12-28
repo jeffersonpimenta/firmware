@@ -191,6 +191,28 @@ bool jsonMember(const char *obj, size_t n, const char *key, Slice &out)
     return m.found;
 }
 
+bool jsonComplete(const char *json, size_t n)
+{
+    int depth = 0;
+    bool inStr = false;
+    for (size_t i = 0; i < n; i++) {
+        const char c = json[i];
+        if (inStr) {
+            if (c == '\\')
+                i++;
+            else if (c == '"')
+                inStr = false;
+        } else if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            depth--;
+        }
+    }
+    return !inStr && depth == 0;
+}
+
 bool jsonForEachMember(Slice obj, void *ctx, bool (*cb)(void *, Slice, Slice))
 {
     return forEachObjMember(obj.p, obj.n, ctx, cb);
@@ -419,12 +441,19 @@ size_t buildClientBackup(const BackupSource &s, char *buf, size_t cap)
     w.raw(s.intertravamentosJson ? s.intertravamentosJson : "[]");
     w.key("grupos");
     w.raw(s.gruposJson ? s.gruposJson : "[]");
-    w.key("sensorNames");
-    w.raw(s.sensorNamesJson ? s.sensorNamesJson : "[]");
     w.key("niveis");
     w.raw(s.niveisJson ? s.niveisJson : "[]");
     w.key("remoteButtons");
     w.raw(s.remoteButtonsJson ? s.remoteButtonsJson : "[]");
+    // Omitidas quando não couberam. Os backups antigos traziam "sensorNames" sempre vazia: daí o nome novo.
+    if (s.sensorNamesJson) {
+        w.key("nomesSensores");
+        w.raw(s.sensorNamesJson);
+    }
+    if (s.weatherRulesJson) {
+        w.key("regrasClima");
+        w.raw(s.weatherRulesJson);
+    }
     w.endObject();
     w.endObject();
     return w.done();

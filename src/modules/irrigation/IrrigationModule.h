@@ -126,6 +126,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // false = recusado, com o motivo em err (>= 96 bytes): saída presa a um ciclo de grupo, zona em uso, tabela cheia.
     bool gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap);
     bool gwApplyZoneDelete(uint8_t id, char *err, size_t errCap);
+    void gwDropZoneRefs(uint8_t id); // tira o id dos intertravamentos e regras de clima
     bool gwApplyProgramUpsert(const Program &p);
     bool gwApplyProgramToggle(uint8_t id, bool enabled);
     bool gwApplyProgramDelete(uint8_t id);
@@ -139,7 +140,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // false = motivo em err. Sem blob adotado, o nome é guardado mesmo assim e só o resto é recusado.
     bool gwApplyStationConfig(const IrrigationWeb::StationConfigReq &r, char *err, size_t errCap);
     int gwCountZonesForNode(uint32_t node) const;                       // zonas vinculadas ao nó
-    bool gwRemoveStation(uint32_t node);                                // false se há zonas vinculadas
+    bool gwRemoveStation(uint32_t node); // false se há zonas vinculadas; tira também a autorização e os botões dela
     bool gwStationPulse(const IrrigationWeb::StationPulseReq &r);       // false se estação/saída ausente
     // Fase 6b, Task 14b: remonta e empurra regras locais de intertravamento para cada estação.
     // Deve ser chamado após loadInterlocks()+loadGatewayState() (init) e após CRUD de interlocks (Task 18).
@@ -164,9 +165,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Fase 8b: backup §5.5 completo (PSK + tabelas) num envelope de 1 cliente, p/ o cofre
     // do device SERVICO / botão de export do painel. GATEWAY-only. → bytes escritos (0 se falhou).
     size_t gwBuildBackup(char *buf, size_t cap);
-    // Sistema restore: importa as 4 tabelas de config de um envelope de backup (NÃO toca PSK/estações/epoch).
-    // Sucesso: persiste, audita, escreve JSON {ok,zonas,programas,intertravamentos,grupos} em resp, retorna true.
-    // Falha: escreve {ok:false,err:"..."} em resp, retorna false. CI-only (gateado pelo endpoint).
+    // Sistema restore: substitui as tabelas de config pelas de um envelope de backup (NÃO toca PSK/estações/epoch).
+    // Tudo ou nada: valida o arquivo inteiro antes de trocar qualquer tabela. Sucesso: persiste, audita e escreve
+    // buildImportResult() em resp. Falha: {ok:false,errors:[...]} em resp, retorna false.
     bool gwImportTables(const char *json, size_t len, char *resp, size_t respCap);
     // Alertas não reconhecidos (§8.1–§8.3) p/ a Visão Geral do painel. Vazio ("[]") fora do gateway.
     size_t gwBuildAlerts(char *buf, size_t cap);

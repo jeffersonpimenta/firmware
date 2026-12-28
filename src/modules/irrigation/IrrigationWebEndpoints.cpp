@@ -284,7 +284,10 @@ static void hStationsPulse(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->gwStationPulse(r)) {
-        sendJson(res, "{\"errors\":[\"saída inexistente\"]}", 400);
+        sendJson(res,
+                 "{\"errors\":[\"pulso recusado: saída inexistente, intertravamento ativo, limite de saídas abertas "
+                 "atingido ou rádio indisponível\"]}",
+                 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -448,7 +451,10 @@ static void hCommand(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->gwRunCommand(cmd)) {
-        sendJson(res, "{\"errors\":[\"comando rejeitado\"]}", 400);
+        sendJson(res,
+                 "{\"errors\":[\"comando recusado: zona inexistente, intertravamento ativo, limite de zonas abertas "
+                 "atingido ou rádio indisponível\"]}",
+                 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -882,7 +888,7 @@ static void hRemoteCommand(HTTPRequest *req, HTTPResponse *res)
     sendJson(res, "{\"ok\":true}");
 }
 
-// POST /api/gateway/import — restaura as 4 tabelas de config de um envelope de backup (§5.5).
+// POST /api/gateway/import — substitui as tabelas de config pelas de um envelope de backup (§5.5).
 // NÃO toca PSK/canal; NÃO reinicializa; NÃO bumpa epoch das estações. CI-only.
 static void hImport(HTTPRequest *req, HTTPResponse *res)
 {
@@ -896,7 +902,7 @@ static void hImport(HTTPRequest *req, HTTPResponse *res)
     size_t nb = readBody(req, sb.data(), sb.size());
     if (!bodyOk(req, res, sb.size()))
         return;
-    char resp[128];
+    char resp[384]; // pior caso de buildImportResult: ~300 bytes
     bool ok = irrigationModule->gwImportTables(sb.data(), nb, resp, sizeof(resp));
     sendJson(res, resp, ok ? 200 : 400);
 }
@@ -1164,7 +1170,10 @@ static void hAcionamentoEntradaPost(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->gwApplyAcionamentoEntrada(r.node, r.i, r.mode, r.invertido, r.targetZoneId)) {
-        sendJson(res, "{\"ok\":false,\"errors\":[\"estacao nao configurada ou node desconhecido\"]}", 400);
+        sendJson(res,
+                 "{\"ok\":false,\"errors\":[\"não salvo: tabela de botões cheia (8), estação desconhecida ou que ainda "
+                 "não enviou a configuração dela\"]}",
+                 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");

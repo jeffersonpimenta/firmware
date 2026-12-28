@@ -66,8 +66,9 @@ class StationMonitor {
     // Returns number of alerts written to out (0-3)
     // até 3 alertas: volta de silêncio + nível de bateria + reboot
     // registered = nó no StationRegistry; com a tabela cheia, um nó avulso nunca desaloja um registrado.
+    // avisoCv/criticoCv = limites da estação; 0 = não configurado (vale a constante).
     int onHeartbeat(uint32_t node, uint16_t vbatCentiV, uint16_t rebootCount, uint32_t nowMs, Alert out[3],
-                    bool registered = true);
+                    bool registered = true, uint16_t avisoCv = 0, uint16_t criticoCv = 0);
 
     // Libera o slot de uma estação removida.
     void remove(uint32_t node);
@@ -97,5 +98,5 @@ class StationMonitor {
     StationState *findOrCreate(uint32_t node, uint32_t nowMs, bool registered);
     const StationState *find(uint32_t node) const;
     StationState *findMutable(uint32_t node);
-    uint8_t calculateLevel(uint16_t vbatCentiV) const;
+    static uint8_t calculateLevel(uint16_t vbatCentiV, uint16_t avisoCv, uint16_t criticoCv);
 };

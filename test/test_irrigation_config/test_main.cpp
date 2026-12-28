@@ -297,6 +297,22 @@ static void test_save_replaces_existing_file()
     FSCom.remove("/prefs/irrigation.dat");
 }
 
+// Coordinates typed in the station portal were erased by the next config the gateway pushed (0,0).
+static void test_keepLocalCoords()
+{
+    IrrigationSettings local, in;
+    local.latE7 = -229068000;
+    local.lonE7 = -470616000;
+    keepLocalCoords(in, local);
+    TEST_ASSERT_EQUAL_INT32(-229068000, in.latE7);
+    TEST_ASSERT_EQUAL_INT32(-470616000, in.lonE7);
+    in.latE7 = 10;
+    in.lonE7 = 0; // on the Greenwich meridian: still a coordinate
+    keepLocalCoords(in, local);
+    TEST_ASSERT_EQUAL_INT32(10, in.latE7);
+    TEST_ASSERT_EQUAL_INT32(0, in.lonE7);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -319,6 +335,7 @@ void setup()
     RUN_TEST(test_fallback_minutes_use_former_padding);
     RUN_TEST(test_load_recovers_staged_file_left_by_power_loss);
     RUN_TEST(test_save_replaces_existing_file);
+    RUN_TEST(test_keepLocalCoords);
     exit(UNITY_END());
 }
 

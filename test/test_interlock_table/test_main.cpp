@@ -61,6 +61,26 @@ static void test_corrupt_deserialize_empties()
     TEST_ASSERT_EQUAL_UINT32(0, t.count());
 }
 
+// The coverage scan stops at the first 0: the list has to stay compact.
+static void test_retainZones_compacts_and_never_widens()
+{
+    InterlockTable t;
+    InterlockRule r;
+    r.id = 1;
+    r.zoneIds[0] = 2;
+    r.zoneIds[1] = 5;
+    r.zoneIds[2] = 7;
+    TEST_ASSERT_TRUE(t.upsert(r));
+    TEST_ASSERT_FALSE(t.retainZones([](uint8_t) { return true; }));
+    TEST_ASSERT_TRUE(t.retainZones([](uint8_t z) { return z != 2; }));
+    TEST_ASSERT_EQUAL_UINT8(5, t.byId(1)->zoneIds[0]);
+    TEST_ASSERT_EQUAL_UINT8(7, t.byId(1)->zoneIds[1]);
+    TEST_ASSERT_EQUAL_UINT8(0, t.byId(1)->zoneIds[2]);
+    TEST_ASSERT_TRUE(t.retainZones([](uint8_t) { return false; }));
+    TEST_ASSERT_EQUAL_UINT8(0, t.byId(1)->zoneIds[0]);
+    TEST_ASSERT_FALSE(t.byId(1)->todas); // empty covers no zone
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -69,6 +89,7 @@ void setup()
     RUN_TEST(test_remove_and_full);
     RUN_TEST(test_roundtrip_serialize);
     RUN_TEST(test_corrupt_deserialize_empties);
+    RUN_TEST(test_retainZones_compacts_and_never_widens);
     exit(UNITY_END());
 }
 void loop() {}

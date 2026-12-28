@@ -14,6 +14,8 @@ struct Slice {
 };
 // Value slice for a top-level key in an object. false = absent.
 bool jsonMember(const char *obj, size_t n, const char *key, Slice &out);
+// false = truncated: an object, array or string is still open at the end.
+bool jsonComplete(const char *json, size_t n);
 // Iterate array elements; cb returns false to stop early.
 bool jsonForEachArray(Slice arr, void *ctx, bool (*cb)(void *, Slice elem));
 // Iterate object members (dynamic keys); cb(ctx, keyWithoutQuotes, valueSlice).
@@ -63,7 +65,8 @@ struct BackupSource {
     const char *programasJson = "[]";
     const char *intertravamentosJson = "[]";
     const char *gruposJson = "[]";
-    const char *sensorNamesJson = "[]";
+    const char *sensorNamesJson = nullptr;   // "[{node,sensor,nome}]"; nullptr omits the section
+    const char *weatherRulesJson = nullptr;  // "[{id,nome,...}]"; nullptr omits the section
     const char *niveisJson = nullptr;        // "[{...}]" ou nullptr/omitido → "[]"
     const char *remoteButtonsJson = nullptr; // "[{id,enabled,targetZoneId,triggers:[…]}]" ou nullptr → "[]"
     const char *seqJson = ""; // "" to omit

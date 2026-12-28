@@ -63,6 +63,22 @@ static void test_corrupt_empties() {
     TEST_ASSERT_EQUAL(0, t.count());
 }
 
+static void test_retainTargets_drops_rule_left_without_target()
+{
+    WeatherRuleTable t;
+    WeatherRule only = mkRule(1); // zone 3 only
+    only.grupoIds[0] = 0;
+    t.upsert(only);
+    t.upsert(mkRule(2)); // zone 3 and group 1
+    auto all = [](uint8_t) { return true; };
+    TEST_ASSERT_FALSE(t.retainTargets(all, all));
+    TEST_ASSERT_TRUE(t.retainTargets([](uint8_t z) { return z != 3; }, all));
+    TEST_ASSERT_NULL(t.byId(1));
+    TEST_ASSERT_NOT_NULL(t.byId(2));
+    TEST_ASSERT_FALSE(t.byId(2)->coversZone(3));
+    TEST_ASSERT_TRUE(t.byId(2)->coversGroup(1));
+}
+
 void setup() {
     initializeTestEnvironment();
     UNITY_BEGIN();
@@ -71,6 +87,7 @@ void setup() {
     RUN_TEST(test_remove_and_full);
     RUN_TEST(test_roundtrip);
     RUN_TEST(test_corrupt_empties);
+    RUN_TEST(test_retainTargets_drops_rule_left_without_target);
     exit(UNITY_END());
 }
 void loop() {}

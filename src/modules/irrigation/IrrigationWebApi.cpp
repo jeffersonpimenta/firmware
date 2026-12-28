@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace IrrigationWeb
 {
@@ -1062,6 +1064,37 @@ bool zoneInUse(uint8_t zoneId, const HydraulicGroupTable &groups, const LevelCon
     return false;
 }
 
+bool zoneIsOnlyTarget(uint8_t zoneId, const InterlockTable &interlocks, const WeatherRuleTable &weather, char *where, size_t cap)
+{
+    for (size_t i = 0; i < interlocks.count(); i++) {
+        const InterlockRule *r = interlocks.ruleAt(i);
+        if (!r || r->tipo != IL_SENSOR || r->todas || r->zoneIds[0] == 0)
+            continue;
+        bool only = true;
+        for (uint8_t z : r->zoneIds)
+            only &= (z == 0 || z == zoneId);
+        if (only) {
+            snprintf(where, cap, "do intertravamento %s", r->mensagem[0] ? r->mensagem : "sem mensagem");
+            return true;
+        }
+    }
+    for (size_t i = 0; i < weather.count(); i++) {
+        const WeatherRule *r = weather.ruleAt(i);
+        if (!r || !r->coversZone(zoneId))
+            continue;
+        bool only = true;
+        for (uint8_t z : r->zonaIds)
+            only &= (z == 0 || z == zoneId);
+        for (uint8_t g : r->grupoIds)
+            only &= (g == 0);
+        if (only) {
+            snprintf(where, cap, "da regra de clima %s", r->nome);
+            return true;
+        }
+    }
+    return false;
+}
+
 // ── Fase 7b — groupStateLabel / buildGroups / buildGroupsStatus ───────────────
 
 const char *groupStateLabel(uint8_t state)
@@ -1272,63 +1305,127 @@ static bool sliceToBuf(Slice e, char *buf, size_t cap)
     return true;
 }
 
-// Itera um array dentro de um sub-objeto do client, aplicando um callback por elemento.
-// Retorna true mesmo que a chave esteja ausente (0 elementos = sem erro).
-bool importArray(const char *obj, size_t on, const char *key,
-                 void *ctx, bool (*applyElem)(void *, Slice))
+const char *const SECTION_KEYS[SEC_COUNT] = {"zonas",  "programas",     "intertravamentos", "grupos",
+                                             "niveis", "remoteButtons", "nomesSensores",    "regrasClima"};
+
+// Um addXxx por tabela: lê o elemento e o insere. false = inválido, id repetido ou tabela cheia.
+bool addZone(ConfigTables &t, const char *e, size_t n)
 {
-    Slice arr;
-    if (!IrrigationService::jsonMember(obj, on, key, arr))
-        return true; // ausente = 0 itens, não é erro
-    return IrrigationService::jsonForEachArray(arr, ctx, applyElem);
+    Zone z;
+    return parseZoneUpsert(e, n, z).ok && !t.zones.byId(z.id) && t.zones.upsert(z);
+}
+bool addProgram(ConfigTables &t, const char *e, size_t n)
+{
+    Program p;
+    if (!parseProgramUpsert(e, n, p).ok)
+        return false;
+    for (size_t i = 0; i < t.programs.count(); i++)
+        if (t.programs.programAt(i)->id == p.id)
+            return false;
+    return t.programs.upsert(p);
+}
+bool addInterlock(ConfigTables &t, const char *e, size_t n)
+{
+    InterlockRule r;
+    return parseInterlockUpsert(e, n, r).ok && !t.interlocks.byId(r.id) && t.interlocks.upsert(r);
+}
+bool addGroup(ConfigTables &t, const char *e, size_t n)
+{
+    HydraulicGroup g;
+    return parseGroupUpsert(e, n, g).ok && !t.groups.byId(g.id) && t.groups.upsert(g);
+}
+bool addLevel(ConfigTables &t, const char *e, size_t n)
+{
+    LevelRule r;
+    return parseLevelUpsert(e, n, r).ok && !t.levels.byId(r.id) && t.levels.upsert(r);
+}
+bool addRemote(ConfigTables &t, const char *e, size_t n)
+{
+    RemoteUpsertReq u;
+    if (!parseRemoteUpsert(e, n, u) || !validateRemoteTriggers(u) || t.remotes.byId(u.id))
+        return false;
+    RemoteAssoc a;
+    a.id = u.id;
+    a.enabled = u.enabled;
+    a.targetZoneId = u.targetZoneId;
+    for (size_t i = 0; i < RemoteAssoc::MAX_TRIGGERS; i++)
+        a.triggers[i] = u.triggers[i];
+    return t.remotes.upsert(a);
+}
+bool addSensorName(ConfigTables &t, const char *e, size_t n)
+{
+    uint32_t node = 0;
+    uint8_t idx = 0;
+    char name[sizeof(SensorName::name)] = {0};
+    return parseSensorName(e, n, node, idx, name, sizeof(name)).ok && !t.sensorNames.get(node, idx) &&
+           t.sensorNames.set(node, idx, name);
+}
+bool addWeatherRule(ConfigTables &t, const char *e, size_t n)
+{
+    WeatherRuleParse p = parseWeatherRule(e, n);
+    int64_t id = 0;
+    if (!p.ok || !JsonReader(e, n).getInt("id", id) || id < 1 || id > 255 || t.weather.byId((uint8_t)id))
+        return false;
+    p.rule.id = (uint8_t)id;
+    return t.weather.upsert(p.rule);
 }
 
-struct ZCtx { ZoneTable *t; uint8_t *n; };
-bool applyZone(void *v, Slice e)
+struct SectionCtx {
+    ConfigTables &t;
+    bool (*add)(ConfigTables &, const char *, size_t);
+    uint8_t n = 0;
+    bool ok = true;
+};
+bool sectionElemCb(void *v, Slice e)
 {
-    auto *x = static_cast<ZCtx *>(v);
+    auto *x = static_cast<SectionCtx *>(v);
     char buf[1024];
-    if (!sliceToBuf(e, buf, sizeof(buf))) return true; // elemento grande demais → pula
-    Zone z{};
-    if (parseZoneUpsert(buf, strlen(buf), z).ok && x->t->upsert(z))
-        (*x->n)++;
-    return true;
+    x->ok = sliceToBuf(e, buf, sizeof(buf)) && x->add(x->t, buf, e.n);
+    if (x->ok)
+        x->n++;
+    return x->ok;
 }
 
-struct PCtx { ProgramScheduler *t; uint8_t *n; };
-bool applyProgram(void *v, Slice e)
+// Esvazia a tabela da seção. Programas saem um a um: a cópia do agendador guarda o último minuto avaliado, e sem
+// ele um programa iniciado há pouco dispararia de novo.
+void clearSection(ConfigTables &t, BackupSection s)
 {
-    auto *x = static_cast<PCtx *>(v);
-    char buf[1024];
-    if (!sliceToBuf(e, buf, sizeof(buf))) return true; // elemento grande demais → pula
-    Program p{};
-    if (parseProgramUpsert(buf, strlen(buf), p).ok && x->t->upsert(p))
-        (*x->n)++;
-    return true;
-}
-
-struct ICtx { InterlockTable *t; uint8_t *n; };
-bool applyInterlock(void *v, Slice e)
-{
-    auto *x = static_cast<ICtx *>(v);
-    char buf[1024];
-    if (!sliceToBuf(e, buf, sizeof(buf))) return true; // elemento grande demais → pula
-    InterlockRule r{};
-    if (parseInterlockUpsert(buf, strlen(buf), r).ok && x->t->upsert(r))
-        (*x->n)++;
-    return true;
-}
-
-struct GCtx { HydraulicGroupTable *t; uint8_t *n; };
-bool applyGroup(void *v, Slice e)
-{
-    auto *x = static_cast<GCtx *>(v);
-    char buf[1024];
-    if (!sliceToBuf(e, buf, sizeof(buf))) return true; // elemento grande demais → pula
-    HydraulicGroup g{};
-    if (parseGroupUpsert(buf, strlen(buf), g).ok && x->t->upsert(g))
-        (*x->n)++;
-    return true;
+    switch (s) {
+    case SEC_ZONAS:
+        while (const Zone *z = t.zones.zoneAt(0))
+            t.zones.removeById(z->id);
+        break;
+    case SEC_PROGRAMAS:
+        while (const Program *p = t.programs.programAt(0))
+            t.programs.removeById(p->id);
+        break;
+    case SEC_INTERTRAVAMENTOS:
+        while (const InterlockRule *r = t.interlocks.ruleAt(0))
+            t.interlocks.removeById(r->id);
+        break;
+    case SEC_GRUPOS:
+        while (const HydraulicGroup *g = t.groups.groupAt(0))
+            t.groups.removeById(g->id);
+        break;
+    case SEC_NIVEIS:
+        while (const LevelRule *r = t.levels.ruleAt(0))
+            t.levels.removeById(r->id);
+        break;
+    case SEC_REMOTE_BUTTONS:
+        while (const RemoteAssoc *a = t.remotes.assocAt(0))
+            t.remotes.removeById(a->id);
+        break;
+    case SEC_NOMES_SENSORES:
+        while (const SensorName *n = t.sensorNames.nameAt(0))
+            t.sensorNames.removeNode(n->node);
+        break;
+    case SEC_REGRAS_CLIMA:
+        while (const WeatherRule *r = t.weather.ruleAt(0))
+            t.weather.removeById(r->id);
+        break;
+    default:
+        break;
+    }
 }
 
 // Callback de envelopeForEachClient: captura apenas o primeiro client e para.
@@ -1342,12 +1439,70 @@ bool firstClientCb(void *c, Slice cl)
 
 } // anonymous namespace
 
-bool importConfigTablesFromBackup(const char *json, size_t len, ZoneTable &zones,
-                                  ProgramScheduler &sched, InterlockTable &interlocks,
-                                  HydraulicGroupTable &groups, ImportCounts &out,
-                                  char *err, size_t errCap)
+// Uma seção mantida refere-se às zonas atuais: se o arquivo mudar a saída da zona, a regra acionaria outra coisa.
+static bool zoneStillValid(const ZoneTable &cur, const ZoneTable &next, uint8_t id, bool keptSection)
+{
+    const Zone *z = next.byId(id), *old = cur.byId(id);
+    if (!z || !keptSection)
+        return z != nullptr;
+    return old && old->node == z->node && old->tipo == z->tipo && old->index == z->index;
+}
+
+// Referências cruzadas do conjunto final. Alvos órfãos de intertravamento e clima (versões antigas deixavam o id
+// da zona excluída) são retirados; nas outras tabelas a referência inválida recusa o arquivo.
+static bool checkReferences(const ZoneTable &cur, ConfigTables &t, uint8_t kept, char *err, size_t errCap)
+{
+    auto isKept = [&](BackupSection s) { return ((kept >> s) & 1u) != 0; };
+    auto valid = [&](BackupSection s, uint8_t zoneId, const char *who, unsigned id) {
+        if (zoneStillValid(cur, t.zones, zoneId, isKept(s)))
+            return true;
+        if (isKept(s))
+            snprintf(err, errCap, "o arquivo muda a zona %u, usada %s %u: exclua-o antes", zoneId, who, id);
+        else
+            snprintf(err, errCap, "zona %u, usada %s %u, não existe", zoneId, who, id);
+        return false;
+    };
+    for (size_t i = 0; i < t.programs.count(); i++) {
+        const Program *p = t.programs.programAt(i);
+        for (uint8_t k = 0; k < p->stepCount; k++)
+            if (!valid(SEC_PROGRAMAS, p->steps[k].zoneId, "no programa", p->id))
+                return false;
+    }
+    for (size_t i = 0; i < t.groups.count(); i++) {
+        const HydraulicGroup *g = t.groups.groupAt(i);
+        for (uint8_t k = 0; k < g->zoneCount; k++)
+            if (!valid(SEC_GRUPOS, g->zoneIds[k], "no grupo", g->id))
+                return false;
+        if (g->bombaZoneId != 0 && !valid(SEC_GRUPOS, g->bombaZoneId, "no grupo", g->id))
+            return false;
+        if (!validateGroupZones(*g, t.zones, err, errCap))
+            return false;
+    }
+    for (size_t i = 0; i < t.levels.count(); i++)
+        if (!valid(SEC_NIVEIS, t.levels.ruleAt(i)->targetZoneId, "no controle de nível", t.levels.ruleAt(i)->id))
+            return false;
+    for (size_t i = 0; i < t.remotes.count(); i++)
+        if (!valid(SEC_REMOTE_BUTTONS, t.remotes.assocAt(i)->targetZoneId, "no acionamento", t.remotes.assocAt(i)->id))
+            return false;
+
+    const ZoneTable &known = isKept(SEC_INTERTRAVAMENTOS) ? cur : t.zones;
+    t.interlocks.retainZones([&](uint8_t z) { return known.byId(z) != nullptr; });
+    for (size_t i = 0; i < t.interlocks.count(); i++)
+        for (uint8_t z : t.interlocks.ruleAt(i)->zoneIds)
+            if (z != 0 && !valid(SEC_INTERTRAVAMENTOS, z, "no intertravamento", t.interlocks.ruleAt(i)->id))
+                return false;
+    t.weather.retainTargets([&](uint8_t z) { return zoneStillValid(cur, t.zones, z, isKept(SEC_REGRAS_CLIMA)); },
+                            [&](uint8_t g) { return t.groups.byId(g) != nullptr; });
+    return true;
+}
+
+bool importBackupTables(const char *json, size_t len, ConfigTables &t, ImportCounts &out, char *err, size_t errCap)
 {
     out = ImportCounts{};
+    if (!IrrigationService::jsonComplete(json, len)) {
+        snprintf(err, errCap, "arquivo incompleto ou corrompido");
+        return false;
+    }
     if (!IrrigationService::validateEnvelope(json, len, err, errCap))
         return false;
 
@@ -1355,72 +1510,74 @@ bool importConfigTablesFromBackup(const char *json, size_t len, ZoneTable &zones
     Slice client{};
     FirstClientCtx fcc{&client};
     IrrigationService::envelopeForEachClient(json, len, &fcc, firstClientCb);
-    if (!client.p) {
-        if (errCap) snprintf(err, errCap, "sem client");
+    Slice config{};
+    if (!client.p || !IrrigationService::jsonMember(client.p, client.n, "config", config)) {
+        snprintf(err, errCap, "o arquivo não traz a configuração do gateway");
         return false;
     }
 
-    // Os 4 arrays de configuração ficam dentro do sub-objeto "config" do client
-    // (ver buildClientBackup em ServiceBackup.cpp: w.key("config"); w.beginObject(); ...).
-    Slice config{};
-    if (!IrrigationService::jsonMember(client.p, client.n, "config", config)) {
-        // Envelope sem "config" (e.g. versão antiga sem esse wrapper): tratar como 0 itens.
-        return true;
+    std::unique_ptr<ZoneTable> cur(new (std::nothrow) ZoneTable(t.zones));
+    if (!cur) {
+        snprintf(err, errCap, "sem memória: tente de novo");
+        return false;
     }
-
-    ZCtx   zc{&zones,      &out.zonas};
-    PCtx   pc{&sched,      &out.programas};
-    ICtx   ic{&interlocks, &out.intertravamentos};
-    GCtx   gc{&groups,     &out.grupos};
-
-    importArray(config.p, config.n, "zonas",            &zc, applyZone);
-    importArray(config.p, config.n, "programas",        &pc, applyProgram);
-    importArray(config.p, config.n, "intertravamentos", &ic, applyInterlock);
-    importArray(config.p, config.n, "grupos",           &gc, applyGroup);
+    static bool (*const ADD[SEC_COUNT])(ConfigTables &, const char *, size_t) = {
+        addZone, addProgram, addInterlock, addGroup, addLevel, addRemote, addSensorName, addWeatherRule};
+    for (uint8_t s = 0; s < SEC_COUNT; s++) {
+        Slice arr;
+        if (!IrrigationService::jsonMember(config.p, config.n, SECTION_KEYS[s], arr)) {
+            out.kept |= (uint8_t)(1u << s);
+            continue;
+        }
+        clearSection(t, (BackupSection)s);
+        SectionCtx ctx{t, ADD[s]};
+        if (!IrrigationService::jsonForEachArray(arr, &ctx, sectionElemCb)) {
+            snprintf(err, errCap, "%s: não é uma lista", SECTION_KEYS[s]);
+            return false;
+        }
+        if (!ctx.ok) {
+            snprintf(err, errCap, "%s: item %u inválido, repetido ou além do limite", SECTION_KEYS[s], ctx.n + 1u);
+            return false;
+        }
+        out.n[s] = ctx.n;
+    }
+    if (!checkReferences(*cur, t, out.kept, err, errCap))
+        return false;
+    if (!((out.kept >> SEC_REGRAS_CLIMA) & 1u))
+        out.n[SEC_REGRAS_CLIMA] = (uint8_t)t.weather.count(); // sem as que ficaram sem alvo
     return true;
 }
 
-// ── RemoteButtonTable restore (§5.5 Modo Remoto) ────────────────────────────
-
-namespace {
-struct RBCtx { RemoteButtonTable *t; size_t *n; };
-bool applyRemoteButton(void *v, IrrigationService::Slice e)
+size_t buildImportResult(const ImportCounts &c, char *buf, size_t cap)
 {
-    auto *x = static_cast<RBCtx *>(v);
-    // sliceToBuf isola o elemento para que strstr/strchr não leiam além do objeto
-    char buf[512];
-    if (!sliceToBuf(e, buf, sizeof(buf))) return true; // elemento grande demais → pula
-    RemoteUpsertReq req{};
-    if (!parseRemoteUpsert(buf, strlen(buf), req)) return true;
-    RemoteAssoc a{};
-    a.id           = req.id;
-    a.enabled      = req.enabled;
-    a.targetZoneId = req.targetZoneId;
-    uint8_t cnt = req.triggerCount < RemoteAssoc::MAX_TRIGGERS ? req.triggerCount
-                                                                : (uint8_t)RemoteAssoc::MAX_TRIGGERS;
-    for (uint8_t i = 0; i < cnt; i++)
-        a.triggers[i] = req.triggers[i];
-    if (x->t->upsert(a))
-        (*x->n)++;
-    return true;
+    JsonWriter w(buf, cap);
+    w.beginObject();
+    w.keyBool("ok", true);
+    for (uint8_t s = 0; s < SEC_COUNT; s++)
+        w.keyNum(SECTION_KEYS[s], c.n[s]);
+    w.key("mantidos");
+    w.beginArray();
+    for (uint8_t s = 0; s < SEC_COUNT; s++)
+        if ((c.kept >> s) & 1u)
+            w.str(SECTION_KEYS[s]);
+    w.endArray();
+    w.endObject();
+    return w.done();
 }
-} // anonymous namespace
 
-size_t importRemoteButtonsFromBackup(const char *json, size_t n, RemoteButtonTable &out)
+size_t buildSensorNames(const SensorNameTable &tbl, char *buf, size_t cap)
 {
-    // Obtém o primeiro client do envelope (mesmo padrão de importConfigTablesFromBackup).
-    IrrigationService::Slice client{};
-    FirstClientCtx fcc{&client};
-    IrrigationService::envelopeForEachClient(json, n, &fcc, firstClientCb);
-    if (!client.p) return 0;
-
-    IrrigationService::Slice config{};
-    if (!IrrigationService::jsonMember(client.p, client.n, "config", config)) return 0;
-
-    size_t count = 0;
-    RBCtx ctx{&out, &count};
-    importArray(config.p, config.n, "remoteButtons", &ctx, applyRemoteButton);
-    return count;
+    JsonWriter w(buf, cap);
+    w.beginArray();
+    for (size_t i = 0; const SensorName *s = tbl.nameAt(i); i++) {
+        w.beginObject();
+        w.keyNum("node", (int64_t)s->node);
+        w.keyNum("sensor", s->sensorIdx);
+        w.keyStr("nome", s->name);
+        w.endObject();
+    }
+    w.endArray();
+    return w.done();
 }
 
 // ── Supressão meteorológica — builders e parsers (fase 11) ───────────────────
@@ -1502,6 +1659,39 @@ size_t buildWeatherStatus(const WeatherStatusCtx &ctx, char *buf, size_t cap)
     w.endArray();
     w.keyBool("anySuppressed", anySup);
     w.endObject();
+    return w.done();
+}
+
+size_t buildWeatherRules(const WeatherRuleTable &tbl, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    w.beginArray();
+    for (size_t i = 0; const WeatherRule *r = tbl.ruleAt(i); i++) {
+        char mm[12];
+        snprintf(mm, sizeof(mm), "%u.%02u", r->limiarMmCenti / 100u, r->limiarMmCenti % 100u);
+        w.beginObject();
+        w.keyNum("id", r->id);
+        w.keyStr("nome", r->nome);
+        w.keyBool("enabled", r->enabled != 0);
+        w.key("limiarMm");
+        w.raw(mm);
+        w.keyNum("limiarPct", r->limiarPct);
+        w.keyStr("mensagem", r->mensagem);
+        w.key("zonaIds");
+        w.beginArray();
+        for (uint8_t z : r->zonaIds)
+            if (z)
+                w.num(z);
+        w.endArray();
+        w.key("grupoIds");
+        w.beginArray();
+        for (uint8_t g : r->grupoIds)
+            if (g)
+                w.num(g);
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
     return w.done();
 }
 

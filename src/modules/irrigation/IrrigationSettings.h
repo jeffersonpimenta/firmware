@@ -209,6 +209,15 @@ inline uint16_t btnFallbackDurationS(const IrrigationSettings &s, uint8_t i)
     return (uint16_t)((m ? m : FALLBACK_DEFAULT_MIN) * 60u);
 }
 
+// Coordenada informada no portal da própria estação (§8.8): uma config sem coordenada (0,0) não a apaga.
+inline void keepLocalCoords(IrrigationSettings &incoming, const IrrigationSettings &local)
+{
+    if (incoming.latE7 == 0 && incoming.lonE7 == 0) {
+        incoming.latE7 = local.latE7;
+        incoming.lonE7 = local.lonE7;
+    }
+}
+
 // Greenfield v9 (magic IRR2): aceita apenas blob com MAGIC==IRR2 e size==sizeof(IrrigationSettings).
 // Qualquer blob com magic antigo (IRR1, v1..v8) e retorna false (out fica intacto, caller usa defaults).
 bool migrateIrrigationSettings(const uint8_t *raw, size_t n, IrrigationSettings &out);

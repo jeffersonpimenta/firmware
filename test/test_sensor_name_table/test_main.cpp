@@ -56,6 +56,19 @@ static void test_name_truncates_to_15_chars()
     TEST_ASSERT_EQUAL_UINT32(15, strlen(g)); // 15 + NUL em char[16]
 }
 
+static void test_removeNode_and_nameAt()
+{
+    SensorNameTable t;
+    t.set(0xAA, 0, "a");
+    t.set(0xBB, 1, "b");
+    t.set(0xAA, 2, "c");
+    TEST_ASSERT_TRUE(t.removeNode(0xAA));
+    TEST_ASSERT_FALSE(t.removeNode(0xAA));
+    TEST_ASSERT_EQUAL_UINT32(1, t.count());
+    TEST_ASSERT_EQUAL_STRING("b", t.nameAt(0)->name);
+    TEST_ASSERT_NULL(t.nameAt(1));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -65,6 +78,7 @@ void setup()
     RUN_TEST(test_roundtrip);
     RUN_TEST(test_corrupt_empties);
     RUN_TEST(test_name_truncates_to_15_chars);
+    RUN_TEST(test_removeNode_and_nameAt);
     exit(UNITY_END());
 }
 void loop() {}

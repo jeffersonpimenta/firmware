@@ -291,7 +291,7 @@ function toast(msg, bad) {
   t.textContent = msg;
   t.className = 'toast show' + (bad ? ' bad' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = 'toast'), bad ? 7000 : 3500);
+  toastTimer = setTimeout(() => (t.className = 'toast'), bad || msg.length > 80 ? 7000 : 3500);
 }
 
 // POST com resultado sempre visível. `live` = a tela que pediu ainda está aberta.
@@ -1658,13 +1658,29 @@ async function downloadBackup() {
     a.click();
     a.remove();
     URL.revokeObjectURL(a.href);
-    toast('Backup baixado.');
+    // O gateway omite estas duas quando o arquivo já não cabe no buffer dele.
+    const c = ((JSON.parse(text).clients || [])[0] || {}).config || {};
+    const out = Object.keys(RESTORE).filter((k) => ['regrasClima', 'nomesSensores'].includes(k) && !c[k]).map((k) => RESTORE[k]);
+    toast(out.length ? `Backup baixado, mas sem ${out.join(' e ')}: não couberam no arquivo.` : 'Backup baixado.', !!out.length);
   } catch (e) {
     toast('Falha ao gerar o backup: ' + netMsg(e), true);
   }
 }
 // Erro de rede do navegador vem em inglês e não ajuda ("Failed to fetch").
 const netMsg = (e) => (e.name === 'TypeError' || e.name === 'AbortError' ? 'sem resposta do gateway' : e.message);
+
+// Seções que o /import devolve: número de itens de cada e, em mantidos, as que o arquivo não trazia.
+const RESTORE = {
+  zonas: 'zonas', programas: 'programas', intertravamentos: 'intertravamentos', grupos: 'grupos', niveis: 'controles de nível',
+  remoteButtons: 'botões', regrasClima: 'regras de clima', nomesSensores: 'nomes de sensores',
+};
+function restoredMsg(b) {
+  const kept = arr(b.mantidos);
+  const ks = Object.keys(RESTORE);
+  const done = ks.filter((k) => !kept.includes(k)).map((k) => `${RESTORE[k]} ${num(b[k])}`).join(', ');
+  const old = ks.filter((k) => kept.includes(k)).map((k) => RESTORE[k]).join(', ');
+  return `Restaurado: ${done || 'nada'}.` + (old ? ` O arquivo não traz ${old}: ficou como estava.` : '');
+}
 
 async function restoreBackup(file) {
   try {
@@ -1674,7 +1690,7 @@ async function restoreBackup(file) {
     const b = await r.json().catch(() => ({}));
     if (!r.ok || !b.ok) throw new Error(b.error || arr(b.errors)[0] || 'o gateway recusou (' + r.status + ')');
     Object.values(cache).forEach((c) => (c.at = 0));
-    toast(`Restaurado: ${plural(num(b.zonas), 'zona')}, ${plural(num(b.programas), 'programa')}, ${plural(num(b.intertravamentos), 'intertravamento')}, ${plural(num(b.grupos), 'grupo')}.`);
+    toast(restoredMsg(b));
   } catch (e) {
     toast('Falha ao restaurar: ' + netMsg(e), true);
   }
@@ -1683,12 +1699,12 @@ async function restoreBackup(file) {
 function paintSistema() {
   put(`<div class="card">
       <h2 class="name">Backup</h2>
-      <p class="sub">Salva a configuração completa: chave da rede, estações, zonas, programas, intertravamentos e grupos. Guarde o arquivo em local seguro, porque ele contém a chave da rede.</p>
+      <p class="sub">Salva a configuração completa: chave da rede, estações, zonas, programas, intertravamentos, grupos, controles de nível, botões, regras de clima e nomes de sensores. Guarde o arquivo em local seguro, porque ele contém a chave da rede.</p>
       <button class="btn solid big" data-dl>Baixar backup (.json)</button>
     </div>
     <div class="card">
       <h2 class="name">Restaurar</h2>
-      <p class="sub">Substitui zonas, programas, intertravamentos e grupos pelos do arquivo. A chave da rede e as estações não mudam, e o gateway não reinicia.</p>
+      <p class="sub">Substitui zonas, programas, intertravamentos, grupos, controles de nível, botões, regras de clima e nomes de sensores pelos do arquivo. O que o arquivo não trouxer fica como está. Se algo no arquivo for inválido, nada muda. A chave da rede e as estações não mudam, e o gateway não reinicia.</p>
       <div class="file-pick-row"><span class="file-pick-name" role="status">Nenhum arquivo</span><button class="file-pick-btn" data-pick="restoreFile">Escolher .json</button></div>
       <input type="file" id="restoreFile" accept=".json,application/json" hidden>
       <button class="btn outline big" data-restore>Restaurar backup</button>
@@ -1702,7 +1718,7 @@ function paintSistema() {
   on('[data-dl]', downloadBackup);
   on('[data-restore]', (b) => {
     if (!file.files[0]) return toast('Escolha o arquivo .json antes de restaurar.', true);
-    ask(b, 'Restaurar este backup? As zonas, os programas, os intertravamentos e os grupos atuais serão substituídos.', 'Restaurar', () => restoreBackup(file.files[0]));
+    ask(b, 'Restaurar este backup? As zonas, os programas e as regras atuais serão substituídos pelos do arquivo.', 'Restaurar', () => restoreBackup(file.files[0]));
   });
   on('[data-ble]', (b) => ask(b, `O painel fica fora do ar por ${b.dataset.ble} min. Continuar?`, 'Ligar Bluetooth', () =>
     post('/system/ble-window', { minutes: num(b.dataset.ble) }, `Bluetooth ligado por ${b.dataset.ble} min. Depois, reconecte ao Wi-Fi do gateway.`)));

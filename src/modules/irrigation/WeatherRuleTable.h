@@ -31,6 +31,36 @@ class WeatherRuleTable {
 
     bool upsert(const WeatherRule &r);            // por id (1..255); false = cheia
     bool removeById(uint8_t id);
+    // Tira das regras as zonas e grupos que keepZone(id)/keepGroup(id) recusarem; a regra que ficar sem alvo é
+    // excluída. true = algo mudou.
+    template <class KeepZone, class KeepGroup> bool retainTargets(KeepZone keepZone, KeepGroup keepGroup)
+    {
+        bool changed = false;
+        for (auto &r : rules) {
+            if (!r.id)
+                continue;
+            bool any = false;
+            for (uint8_t &z : r.zonaIds)
+                if (z && !keepZone(z)) {
+                    z = 0;
+                    changed = true;
+                } else {
+                    any |= (z != 0);
+                }
+            for (uint8_t &g : r.grupoIds)
+                if (g && !keepGroup(g)) {
+                    g = 0;
+                    changed = true;
+                } else {
+                    any |= (g != 0);
+                }
+            if (!any) {
+                r = WeatherRule{};
+                changed = true;
+            }
+        }
+        return changed;
+    }
     const WeatherRule *byId(uint8_t id) const;
     const WeatherRule *ruleAt(size_t index) const; // index-ésima ocupada
     size_t count() const;

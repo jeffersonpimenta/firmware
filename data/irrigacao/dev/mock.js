@@ -756,10 +756,16 @@ window.fetch = async function (url, opts) {
             vbatAvisoCentiV: s.vbatAvisoCentiV,
             vbatCriticaCentiV: s.vbatCriticaCentiV,
           })),
-          zonas: STATE.zones,
-          programas: STATE.programs,
-          grupos: STATE.groups,
-          niveis: STATE.levels,
+          config: {
+            zonas: STATE.zones,
+            programas: STATE.programs,
+            intertravamentos: STATE.interlocks,
+            grupos: STATE.groups,
+            niveis: STATE.levels,
+            remoteButtons: [],
+            nomesSensores: [],
+            regrasClima: STATE.weather.rules,
+          },
         },
       ],
     });
@@ -1244,21 +1250,21 @@ function handlePost(path, body) {
     // Backups reais aninham os arrays sob client.config (como buildClientBackup gera).
     // Mantém fallback para client direto caso config esteja ausente (formato legado).
     const cfg = (client.config && typeof client.config === 'object') ? client.config : client;
-    const zonas = Array.isArray(cfg.zonas) ? cfg.zonas : [];
-    const programas = Array.isArray(cfg.programas) ? cfg.programas : [];
-    const interlocks = Array.isArray(cfg.intertravamentos) ? cfg.intertravamentos : [];
-    const grupos = Array.isArray(cfg.grupos) ? cfg.grupos : [];
-    // Aplica ao STATE para que os painéis reflitam o import
-    if (zonas.length) STATE.zones = zonas;
-    if (programas.length) STATE.programs = programas;
-    if (interlocks.length) STATE.interlocks = interlocks;
-    if (grupos.length) STATE.groups = grupos;
+    // Seção presente substitui (mesmo vazia); ausente fica como está e volta em "mantidos". Botões e nomes só contam.
+    const keys = ['zonas', 'programas', 'intertravamentos', 'grupos', 'niveis', 'remoteButtons', 'nomesSensores', 'regrasClima'];
+    const bad = keys.find((k) => k in cfg && !Array.isArray(cfg[k]));
+    if (bad) return mockResponse({ ok: false, errors: [bad + ': não é uma lista'] }, 400);
+    const has = (k) => k in cfg;
+    if (has('zonas')) STATE.zones = cfg.zonas;
+    if (has('programas')) STATE.programs = cfg.programas;
+    if (has('intertravamentos')) STATE.interlocks = cfg.intertravamentos;
+    if (has('grupos')) STATE.groups = cfg.grupos;
+    if (has('niveis')) STATE.levels = cfg.niveis;
+    if (has('regrasClima')) STATE.weather.rules = cfg.regrasClima;
     return mockResponse({
       ok: true,
-      zonas: zonas.length,
-      programas: programas.length,
-      intertravamentos: interlocks.length,
-      grupos: grupos.length,
+      ...Object.fromEntries(keys.map((k) => [k, has(k) ? cfg[k].length : 0])),
+      mantidos: keys.filter((k) => !has(k)),
     });
   }
 

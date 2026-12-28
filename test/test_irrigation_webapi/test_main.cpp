@@ -1201,7 +1201,7 @@ static void test_parseStationPulse_rejects_bad_tipo()
     TEST_ASSERT_FALSE(pr.ok);
 }
 
-// ── Sistema restore — importConfigTablesFromBackup ────────────────────────────
+// ── Sistema restore — importBackupTables ──────────────────────────────────────
 
 static void test_import_config_tables_ok()
 {
@@ -1221,25 +1221,27 @@ static void test_import_config_tables_ok()
           "\"grupos\":[{\"id\":1,\"nome\":\"G1\",\"zonas\":[3],\"minOpen\":1,\"maxOpen\":1}]"
         "}"
         "}]}";
-    ZoneTable z; ProgramScheduler s; InterlockTable il; HydraulicGroupTable g;
-    ImportCounts c; char err[48] = {0};
-    bool ok = importConfigTablesFromBackup(env, strlen(env), z, s, il, g, c, err, sizeof(err));
+    ConfigTables t;
+    ImportCounts c;
+    char err[96] = {0};
+    bool ok = importBackupTables(env, strlen(env), t, c, err, sizeof(err));
     TEST_ASSERT_TRUE_MESSAGE(ok, err);
-    TEST_ASSERT_EQUAL_UINT8(1, c.zonas);
-    TEST_ASSERT_EQUAL_UINT8(0, c.programas);
-    TEST_ASSERT_EQUAL_UINT8(0, c.intertravamentos);
-    TEST_ASSERT_EQUAL_UINT8(1, c.grupos);
-    TEST_ASSERT_NOT_NULL(z.byId(3));
+    TEST_ASSERT_EQUAL_UINT8(1, c.n[SEC_ZONAS]);
+    TEST_ASSERT_EQUAL_UINT8(0, c.n[SEC_PROGRAMAS]);
+    TEST_ASSERT_EQUAL_UINT8(0, c.n[SEC_INTERTRAVAMENTOS]);
+    TEST_ASSERT_EQUAL_UINT8(1, c.n[SEC_GRUPOS]);
+    TEST_ASSERT_NOT_NULL(t.zones.byId(3));
 }
 
 static void test_import_rejects_bad_envelope()
 {
     const char *bad = "{\"fmt\":\"nope\"}";
-    ZoneTable z; ProgramScheduler s; InterlockTable il; HydraulicGroupTable g;
-    ImportCounts c; char err[48] = {0};
-    bool ok = importConfigTablesFromBackup(bad, strlen(bad), z, s, il, g, c, err, sizeof(err));
+    ConfigTables t;
+    ImportCounts c;
+    char err[96] = {0};
+    bool ok = importBackupTables(bad, strlen(bad), t, c, err, sizeof(err));
     TEST_ASSERT_FALSE(ok);
-    TEST_ASSERT_EQUAL_size_t(0, z.count()); // tabela intacta
+    TEST_ASSERT_EQUAL_size_t(0, t.zones.count());
 }
 
 // Dois elementos de zona no mesmo array: cada um deve ser parseado com seu próprio
@@ -1261,14 +1263,15 @@ static void test_import_two_zones_isolated()
           "\"grupos\":[]"
         "}"
         "}]}";
-    ZoneTable z; ProgramScheduler s; InterlockTable il; HydraulicGroupTable g;
-    ImportCounts c; char err[48] = {0};
-    bool ok = importConfigTablesFromBackup(env, strlen(env), z, s, il, g, c, err, sizeof(err));
+    ConfigTables t;
+    ImportCounts c;
+    char err[96] = {0};
+    bool ok = importBackupTables(env, strlen(env), t, c, err, sizeof(err));
     TEST_ASSERT_TRUE_MESSAGE(ok, err);
-    TEST_ASSERT_EQUAL_UINT8(2, c.zonas);
+    TEST_ASSERT_EQUAL_UINT8(2, c.n[SEC_ZONAS]);
     // Cada zona deve existir com o seu próprio node — sem contaminação cruzada de slice.
-    const Zone *z1 = z.byId(1);
-    const Zone *z2 = z.byId(2);
+    const Zone *z1 = t.zones.byId(1);
+    const Zone *z2 = t.zones.byId(2);
     TEST_ASSERT_NOT_NULL(z1);
     TEST_ASSERT_NOT_NULL(z2);
     TEST_ASSERT_EQUAL_HEX32(16u, z1->node);  // 0x10
@@ -2138,6 +2141,248 @@ static void test_webpolicy_known_host_only_for_api()
     TEST_ASSERT_FALSE(needsKnownHost("/irrigacao/index.html"));
 }
 
+static std::string envelope(const std::string &config)
+{
+    return "{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":[{\"id\":\"f\",\"gateway\":\"!a1b2c3d4\",\"canal\":{\"psk_b64\":"
+           "\"AAAA\"},\"config\":{" +
+           config + "}}]}";
+}
+static bool runImport(const std::string &env, ConfigTables &t, ImportCounts &c, char (&err)[96])
+{
+    err[0] = 0;
+    return importBackupTables(env.c_str(), env.size(), t, c, err, sizeof(err));
+}
+static std::string zoneJson(int id, int index, int node = 16)
+{
+    char b[160];
+    snprintf(b, sizeof(b), "{\"id\":%d,\"name\":\"Z%d\",\"node\":%d,\"tipo\":0,\"index\":%d,\"maxMin\":60,\"padraoMin\":20}", id,
+             id, node, index);
+    return b;
+}
+
+// One entry in each table, all referring to zones 1 (valve) and 2 (pump).
+static void fillTables(ConfigTables &t)
+{
+    for (uint8_t id = 1; id <= 2; id++) {
+        Zone z;
+        z.id = id;
+        z.node = 16;
+        z.tipo = id - 1;
+        z.maxMin = 60;
+        z.padraoMin = 20;
+        strcpy(z.name, "Pomar é \"A\"");
+        TEST_ASSERT_TRUE(t.zones.upsert(z));
+    }
+    Program p;
+    p.id = 1;
+    p.daysMask = 3;
+    p.startMinute = 400;
+    p.stepCount = 1;
+    p.steps[0] = {1, 15};
+    TEST_ASSERT_TRUE(t.programs.upsert(p));
+    InterlockRule i;
+    i.id = 4;
+    i.tipo = IL_SENSOR;
+    i.node = 16;
+    i.valorCenti = 150;
+    i.zoneIds[0] = 1;
+    strcpy(i.mensagem, "nível");
+    TEST_ASSERT_TRUE(t.interlocks.upsert(i));
+    HydraulicGroup g;
+    g.id = 1;
+    strcpy(g.name, "G");
+    g.bombaZoneId = 2;
+    g.zoneIds[0] = 1;
+    g.zoneCount = 1;
+    TEST_ASSERT_TRUE(t.groups.upsert(g));
+    LevelRule l;
+    l.id = 2;
+    l.sensorNode = 0xF0000001;
+    l.sensorIdx = 1;
+    l.ligaQuandoAtivo = false;
+    l.targetZoneId = 2;
+    l.minOnS = 45;
+    TEST_ASSERT_TRUE(t.levels.upsert(l));
+    RemoteAssoc a;
+    a.id = 1;
+    a.enabled = 1;
+    a.targetZoneId = 1;
+    a.triggers[0] = {16, 2, 0};
+    a.triggers[1] = {17, 3, 255};
+    TEST_ASSERT_TRUE(t.remotes.upsert(a));
+    TEST_ASSERT_TRUE(t.sensorNames.set(0xF0000001, 1, "bóia"));
+    WeatherRule w;
+    w.id = 3;
+    w.enabled = 0;
+    w.limiarMmCenti = 505;
+    w.limiarPct = 70;
+    w.zonaIds[0] = 1;
+    w.grupoIds[0] = 1;
+    strcpy(w.nome, "Chuva");
+    strcpy(w.mensagem, "adiada");
+    TEST_ASSERT_TRUE(t.weather.upsert(w));
+}
+
+static std::string exportTables(const ConfigTables &t)
+{
+    char b[2048];
+    std::string s;
+    auto section = [&](const char *key, size_t n) {
+        TEST_ASSERT_GREATER_THAN_MESSAGE(0, n, key);
+        s += (s.empty() ? "\"" : ",\"") + std::string(key) + "\":" + b;
+    };
+    section("zonas", buildZones(t.zones, nullptr, b, sizeof(b)));
+    section("programas", buildPrograms(t.programs, b, sizeof(b)));
+    section("intertravamentos", buildInterlocks(t.interlocks, b, sizeof(b)));
+    section("grupos", buildGroups(t.groups, b, sizeof(b)));
+    section("niveis", buildLevelControls(t.levels, b, sizeof(b)));
+    section("remoteButtons", buildRemote(b, sizeof(b), t.remotes, t.zones));
+    section("nomesSensores", buildSensorNames(t.sensorNames, b, sizeof(b)));
+    section("regrasClima", buildWeatherRules(t.weather, b, sizeof(b)));
+    return envelope(s);
+}
+
+// Level rules, sensor names and weather rules used to be lost on the way.
+static void test_import_restores_every_exported_table()
+{
+    ConfigTables src, dst;
+    fillTables(src);
+    ImportCounts c;
+    char err[96];
+    const std::string env = exportTables(src);
+    TEST_ASSERT_TRUE_MESSAGE(runImport(env, dst, c, err), err);
+    TEST_ASSERT_EQUAL_UINT8(0, c.kept);
+    const uint8_t want[SEC_COUNT] = {2, 1, 1, 1, 1, 1, 1, 1};
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want, c.n, SEC_COUNT);
+    TEST_ASSERT_EQUAL_STRING(env.c_str(), exportTables(dst).c_str()); // same content, field by field
+    TEST_ASSERT_EQUAL_UINT8(2, dst.levels.byId(2)->targetZoneId);
+    TEST_ASSERT_EQUAL_HEX32(0xF0000001, dst.levels.byId(2)->sensorNode);
+    TEST_ASSERT_EQUAL_UINT16(505, dst.weather.byId(3)->limiarMmCenti);
+    TEST_ASSERT_EQUAL_UINT8(0, dst.weather.byId(3)->enabled);
+    TEST_ASSERT_EQUAL_STRING("bóia", dst.sensorNames.get(0xF0000001, 1));
+}
+
+static void test_import_replaces_instead_of_merging()
+{
+    ConfigTables t;
+    fillTables(t);
+    ImportCounts c;
+    char err[96];
+    TEST_ASSERT_TRUE_MESSAGE(runImport(envelope("\"zonas\":[" + zoneJson(9, 4) +
+                                                "],\"programas\":[],\"intertravamentos\":[],\"grupos\":[],\"niveis\":[],"
+                                                "\"remoteButtons\":[],\"nomesSensores\":[],\"regrasClima\":[]"),
+                                       t, c, err),
+                             err);
+    TEST_ASSERT_EQUAL_UINT(1, t.zones.count());
+    TEST_ASSERT_NOT_NULL(t.zones.byId(9));
+    TEST_ASSERT_EQUAL_UINT(0, t.programs.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.interlocks.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.groups.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.levels.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.remotes.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.sensorNames.count());
+    TEST_ASSERT_EQUAL_UINT(0, t.weather.count());
+}
+
+// Backups of earlier versions: no level/button/weather sections and a "sensorNames" that was always empty.
+static void test_import_old_backup_keeps_absent_sections()
+{
+    ConfigTables t;
+    fillTables(t);
+    char zones[1024];
+    TEST_ASSERT_GREATER_THAN(0, buildZones(t.zones, nullptr, zones, sizeof(zones)));
+    ImportCounts c;
+    char err[96];
+    TEST_ASSERT_TRUE_MESSAGE(runImport(envelope("\"zonas\":" + std::string(zones) +
+                                                ",\"programas\":[],\"intertravamentos\":[],\"grupos\":[],\"sensorNames\":[]"),
+                                       t, c, err),
+                             err);
+    TEST_ASSERT_EQUAL_UINT(0, t.programs.count());
+    TEST_ASSERT_EQUAL_UINT(1, t.levels.count());
+    TEST_ASSERT_EQUAL_UINT(1, t.remotes.count());
+    TEST_ASSERT_EQUAL_UINT(1, t.sensorNames.count());
+    TEST_ASSERT_EQUAL_UINT(1, t.weather.count());
+    TEST_ASSERT_FALSE(t.weather.byId(3)->coversGroup(1)); // the group is gone with the import
+    char res[384];
+    TEST_ASSERT_GREATER_THAN(0, buildImportResult(c, res, sizeof(res)));
+    TEST_ASSERT_TRUE(contains(res, "\"mantidos\":[\"niveis\",\"remoteButtons\",\"nomesSensores\",\"regrasClima\"]"));
+}
+
+static void test_import_refuses_the_whole_file()
+{
+    ImportCounts c;
+    char err[96];
+    auto refused = [&](const std::string &env, const char *why) {
+        ConfigTables t;
+        fillTables(t);
+        TEST_ASSERT_FALSE_MESSAGE(runImport(env, t, c, err), why);
+        TEST_ASSERT_TRUE_MESSAGE(contains(err, why), err);
+    };
+    const std::string z1 = zoneJson(1, 0), z2 = zoneJson(2, 1);
+    refused(envelope("\"zonas\":[" + z1 + ",{\"id\":2}]"), "zonas: item 2");
+    refused(envelope("\"zonas\":[" + z1 + "," + z1 + "]"), "zonas: item 2"); // repeated id
+    refused(envelope("\"zonas\":{}"), "zonas: não é uma lista");
+    refused(envelope("\"zonas\":[" + z1 + "]").substr(0, 150), "incompleto");
+    refused("{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":[{\"id\":\"f\",\"gateway\":\"!a1b2c3d4\",\"canal\":{\"psk_b64\":"
+            "\"AAAA\"}}]}",
+            "configuração");
+    refused(envelope("\"zonas\":[" + z1 + "," + z2 +
+                     "],\"programas\":[{\"id\":1,\"daysMask\":1,\"startMinute\":1,\"steps\":[{\"zoneId\":7,\"durationMin\":5}]}],"
+                     "\"grupos\":[],\"niveis\":[],\"remoteButtons\":[]"),
+            "zona 7, usada no programa 1, não existe");
+    std::string five = "\"niveis\":[";
+    for (int i = 0; i < 5; i++)
+        five += std::string(i ? "," : "") + "{\"id\":" + std::to_string(i + 1) + ",\"sensorNode\":5,\"targetZoneId\":2}";
+    refused(envelope(five + "]"), "niveis: item 5");
+}
+
+// A kept rule must not start driving another output because the file gave its zone id to something else.
+static void test_import_refuses_moving_a_zone_used_by_a_kept_section()
+{
+    ImportCounts c;
+    char err[96];
+    ConfigTables t;
+    fillTables(t);
+    TEST_ASSERT_FALSE(
+        runImport(envelope("\"zonas\":[" + zoneJson(1, 5) + "],\"programas\":[],\"grupos\":[],\"niveis\":[]"), t, c, err));
+    TEST_ASSERT_TRUE_MESSAGE(contains(err, "muda a zona 1"), err);
+}
+
+static void test_import_result_worst_case_fits()
+{
+    ImportCounts c;
+    c.kept = 0xFF;
+    for (auto &n : c.n)
+        n = 255;
+    char res[384];
+    TEST_ASSERT_GREATER_THAN(0, buildImportResult(c, res, sizeof(res)));
+}
+
+static void test_zoneIsOnlyTarget()
+{
+    ConfigTables t;
+    fillTables(t);
+    char where[40];
+    TEST_ASSERT_TRUE(zoneIsOnlyTarget(1, t.interlocks, t.weather, where, sizeof(where)));
+    TEST_ASSERT_EQUAL_STRING("do intertravamento nível", where);
+    InterlockRule i = *t.interlocks.byId(4);
+    i.zoneIds[1] = 2;
+    t.interlocks.upsert(i);
+    TEST_ASSERT_FALSE(zoneIsOnlyTarget(1, t.interlocks, t.weather, where, sizeof(where))); // weather rule also has a group
+    WeatherRule w = *t.weather.byId(3);
+    w.grupoIds[0] = 0;
+    t.weather.upsert(w);
+    TEST_ASSERT_TRUE(zoneIsOnlyTarget(1, t.interlocks, t.weather, where, sizeof(where)));
+    TEST_ASSERT_EQUAL_STRING("da regra de clima Chuva", where);
+    TEST_ASSERT_FALSE(zoneIsOnlyTarget(2, t.interlocks, t.weather, where, sizeof(where)));
+    // "todas" covers every zone whatever the list says; a simultaneity rule does not use the list
+    i.zoneIds[1] = 0;
+    i.todas = true;
+    t.interlocks.upsert(i);
+    TEST_ASSERT_TRUE(t.weather.removeById(3));
+    TEST_ASSERT_FALSE(zoneIsOnlyTarget(1, t.interlocks, t.weather, where, sizeof(where)));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2280,6 +2525,13 @@ void setup()
     RUN_TEST(test_webpolicy_host_list);
     RUN_TEST(test_webpolicy_mdns_names);
     RUN_TEST(test_webpolicy_known_host_only_for_api);
+    RUN_TEST(test_import_restores_every_exported_table);
+    RUN_TEST(test_import_replaces_instead_of_merging);
+    RUN_TEST(test_import_old_backup_keeps_absent_sections);
+    RUN_TEST(test_import_refuses_the_whole_file);
+    RUN_TEST(test_import_refuses_moving_a_zone_used_by_a_kept_section);
+    RUN_TEST(test_import_result_worst_case_fits);
+    RUN_TEST(test_zoneIsOnlyTarget);
     exit(UNITY_END());
 }
 

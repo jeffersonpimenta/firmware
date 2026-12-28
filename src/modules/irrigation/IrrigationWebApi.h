@@ -7,6 +7,7 @@
 #include "modules/irrigation/LevelControlTable.h"
 #include "modules/irrigation/ProgramScheduler.h"
 #include "modules/irrigation/RemoteButtonTable.h"
+#include "modules/irrigation/SensorNameTable.h"
 #include "modules/irrigation/StationMonitor.h" // AlertCenter/Alert p/ buildAlerts
 #include "modules/irrigation/StationTelemetryCache.h"
 #include "modules/irrigation/SurveyLog.h"
@@ -278,6 +279,9 @@ bool validateGroupRules(const HydraulicGroup &g, const HydraulicGroupTable &grou
 bool zoneInUse(uint8_t zoneId, const HydraulicGroupTable &groups, const LevelControlTable &levels, const ProgramScheduler &sched,
                const RemoteButtonTable &remotes, char *where, size_t cap);
 
+// A zona é o único alvo de um intertravamento ou regra de clima? A exclusão deixaria a regra sem zona nenhuma.
+bool zoneIsOnlyTarget(uint8_t zoneId, const InterlockTable &interlocks, const WeatherRuleTable &weather, char *where, size_t cap);
+
 const char *groupStateLabel(uint8_t state);
 size_t buildGroups(const HydraulicGroupTable &tbl, char *buf, size_t cap);
 
@@ -313,23 +317,43 @@ ParseResult parseSurveyStart(const char *json, size_t len, SurveyStartReq &out);
 
 // ── Sistema restore — import de tabelas de configuração (§5.5) ───────────────
 
-struct ImportCounts {
-    uint8_t zonas = 0;
-    uint8_t programas = 0;
-    uint8_t intertravamentos = 0;
-    uint8_t grupos = 0;
+// Tudo o que o restore substitui (~4,5 KB: só no heap).
+struct ConfigTables {
+    ZoneTable zones;
+    ProgramScheduler programs;
+    InterlockTable interlocks;
+    HydraulicGroupTable groups;
+    LevelControlTable levels;
+    RemoteButtonTable remotes;
+    SensorNameTable sensorNames;
+    WeatherRuleTable weather;
 };
-// Aplica os 4 arrays de tabela do primeiro client do envelope. NÃO toca PSK/estações.
-// false = envelope inválido (validateEnvelope) — tabelas ficam intactas.
-bool importConfigTablesFromBackup(const char *json, size_t len, ZoneTable &zones,
-                                  ProgramScheduler &sched, InterlockTable &interlocks,
-                                  HydraulicGroupTable &groups, ImportCounts &out,
-                                  char *err, size_t errCap);
 
-// Importa o array remoteButtons do primeiro client do envelope para a tabela fornecida.
-// Retorna o número de itens importados (0 = seção ausente ou vazia).
-// Não valida o envelope — deve ser chamada após importConfigTablesFromBackup que já valida.
-size_t importRemoteButtonsFromBackup(const char *json, size_t n, RemoteButtonTable &out);
+enum BackupSection : uint8_t {
+    SEC_ZONAS,
+    SEC_PROGRAMAS,
+    SEC_INTERTRAVAMENTOS,
+    SEC_GRUPOS,
+    SEC_NIVEIS,
+    SEC_REMOTE_BUTTONS,
+    SEC_NOMES_SENSORES,
+    SEC_REGRAS_CLIMA,
+    SEC_COUNT
+};
+struct ImportCounts {
+    uint8_t n[SEC_COUNT] = {0};
+    uint8_t kept = 0; // bit = BackupSection ausente do arquivo: a tabela atual fica
+};
+// Lê as tabelas do primeiro client do envelope. `t` entra com as tabelas atuais (cópia) e sai com o resultado: a
+// seção presente substitui a tabela, a ausente a mantém. NÃO toca PSK/estações.
+// false = arquivo recusado, motivo em err (>= 96 bytes) e `t` a descartar.
+bool importBackupTables(const char *json, size_t len, ConfigTables &t, ImportCounts &out, char *err, size_t errCap);
+// {"ok":true,"zonas":N,...,"mantidos":["niveis",...]}
+size_t buildImportResult(const ImportCounts &c, char *buf, size_t cap);
+
+// Seções do backup sem outro builder. weatherRules usa o formato que parseWeatherRule lê.
+size_t buildSensorNames(const SensorNameTable &tbl, char *buf, size_t cap);
+size_t buildWeatherRules(const WeatherRuleTable &tbl, char *buf, size_t cap);
 
 // ── Supressão meteorológica (fase 11) ────────────────────────────────────────
 

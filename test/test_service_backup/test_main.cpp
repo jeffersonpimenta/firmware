@@ -252,14 +252,30 @@ static void test_planMerge_replace_removes_absent()
 
 static void test_import_remoteButtons()
 {
-    const char *env = "{\"clients\":[{\"config\":{\"remoteButtons\":["
-        "{\"id\":1,\"enabled\":1,\"targetZoneId\":5,"
-        "\"triggers\":[{\"node\":170,\"inputIdx\":2,\"ledSlot\":0}]}]}}]}";
-    RemoteButtonTable t;
-    size_t n = IrrigationWeb::importRemoteButtonsFromBackup(env, strlen(env), t);
-    TEST_ASSERT_EQUAL_UINT(1, n);
-    TEST_ASSERT_NOT_NULL(t.byId(1));
-    TEST_ASSERT_EQUAL_UINT8(5, t.byId(1)->targetZoneId);
+    const char *env = "{\"fmt\":\"irrig-vault\",\"version\":1,\"clients\":[{\"id\":\"f\",\"gateway\":\"!a1b2c3d4\",\"canal\":{"
+                      "\"psk_b64\":\"AAAA\"},"
+                      "\"config\":{\"remoteButtons\":["
+                      "{\"id\":1,\"enabled\":1,\"targetZoneId\":5,"
+                      "\"triggers\":[{\"node\":170,\"inputIdx\":2,\"ledSlot\":0}]}]}}]}";
+    IrrigationWeb::ConfigTables t;
+    Zone z;
+    z.id = 5;
+    z.node = 1;
+    t.zones.upsert(z);
+    IrrigationWeb::ImportCounts c;
+    char err[96] = {0};
+    TEST_ASSERT_TRUE_MESSAGE(IrrigationWeb::importBackupTables(env, strlen(env), t, c, err, sizeof(err)), err);
+    TEST_ASSERT_EQUAL_UINT(1, c.n[IrrigationWeb::SEC_REMOTE_BUTTONS]);
+    TEST_ASSERT_NOT_NULL(t.remotes.byId(1));
+    TEST_ASSERT_EQUAL_UINT8(5, t.remotes.byId(1)->targetZoneId);
+}
+
+static void test_jsonComplete()
+{
+    auto ok = [](const char *s) { return jsonComplete(s, strlen(s)); };
+    TEST_ASSERT_TRUE(ok("{\"a\":[1,{\"b\":\"}\\\"[\"}]}"));
+    TEST_ASSERT_FALSE(ok("{\"a\":[1,2"));
+    TEST_ASSERT_FALSE(ok("{\"a\":\"x"));
 }
 
 void setup()
@@ -284,6 +300,7 @@ void setup()
     RUN_TEST(test_planMerge_keeps_others_when_not_replace);
     RUN_TEST(test_planMerge_replace_removes_absent);
     RUN_TEST(test_import_remoteButtons);
+    RUN_TEST(test_jsonComplete);
     exit(UNITY_END());
 }
 

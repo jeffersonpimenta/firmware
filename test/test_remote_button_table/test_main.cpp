@@ -144,6 +144,70 @@ static void test_hasTrigger_ignores_disabled_associations()
     TEST_ASSERT_FALSE(t.hasTrigger(0xAA, 1));
 }
 
+// Clearing one button used to delete the association together with the triggers of the other stations.
+static void test_setInputTarget_zero_keeps_other_triggers()
+{
+    RemoteButtonTable t;
+    RemoteAssoc a = mkAssoc(1, 5, 0xAA, 0);
+    a.triggers[1] = {0xBB, 1, 2};
+    t.upsert(a);
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAA, 0, 0));
+    TEST_ASSERT_FALSE(t.hasTrigger(0xAA, 0));
+    TEST_ASSERT_TRUE(t.hasTrigger(0xBB, 1));
+    TEST_ASSERT_EQUAL_UINT8(5, t.byId(1)->targetZoneId);
+    TEST_ASSERT_TRUE(t.setInputTarget(0xBB, 1, 0)); // last trigger: the association goes too
+    TEST_ASSERT_EQUAL_UINT(0, t.count());
+}
+
+static void test_setInputTarget_splits_shared_association()
+{
+    RemoteButtonTable t;
+    RemoteAssoc a = mkAssoc(1, 5, 0xAA, 0);
+    a.triggers[0].ledSlot = 1;
+    a.triggers[1] = {0xBB, 1, 2};
+    t.upsert(a);
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAA, 0, 5)); // already there: nothing to split
+    TEST_ASSERT_EQUAL_UINT(1, t.count());
+
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAA, 0, 7));
+    TEST_ASSERT_EQUAL_UINT(2, t.count());
+    TEST_ASSERT_EQUAL_UINT8(5, t.byId(1)->targetZoneId);
+    TEST_ASSERT_EQUAL_UINT8(1, t.byId(1)->triggerCount());
+    const RemoteAssoc *hits[4];
+    TEST_ASSERT_EQUAL_UINT(1, t.findByTrigger(0xAA, 0, hits, 4));
+    TEST_ASSERT_EQUAL_UINT8(7, hits[0]->targetZoneId);
+    TEST_ASSERT_EQUAL_UINT8(1, hits[0]->triggerCount());
+    TEST_ASSERT_EQUAL_UINT8(1, hits[0]->triggers[0].ledSlot);
+    TEST_ASSERT_EQUAL_UINT(1, t.findByTrigger(0xBB, 1, hits, 4));
+    TEST_ASSERT_EQUAL_UINT8(5, hits[0]->targetZoneId);
+}
+
+static void test_setInputTarget_split_needs_a_free_slot()
+{
+    RemoteButtonTable t;
+    for (uint8_t id = 1; id <= RemoteButtonTable::MAX; id++)
+        t.upsert(mkAssoc(id, 5, 0xA0 + id, 0));
+    RemoteAssoc a = *t.byId(3);
+    a.triggers[1] = {0xEE, 1, 255};
+    t.upsert(a);
+    TEST_ASSERT_FALSE(t.setInputTarget(0xEE, 1, 9));
+    TEST_ASSERT_EQUAL_UINT8(2, t.byId(3)->triggerCount());
+    TEST_ASSERT_EQUAL_UINT8(5, t.byId(3)->targetZoneId);
+}
+
+static void test_removeNode_drops_only_that_station()
+{
+    RemoteButtonTable t;
+    RemoteAssoc a = mkAssoc(1, 5, 0xAA, 0);
+    a.triggers[1] = {0xBB, 1, 2};
+    t.upsert(a);
+    t.upsert(mkAssoc(2, 6, 0xAA, 3));
+    t.removeNode(0xAA);
+    TEST_ASSERT_EQUAL_UINT(1, t.count());
+    TEST_ASSERT_TRUE(t.hasTrigger(0xBB, 1));
+    TEST_ASSERT_FALSE(t.hasTrigger(0xAA, 0));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -156,6 +220,10 @@ void setup()
     RUN_TEST(test_setInputTarget_zero_removes_only_that_input);
     RUN_TEST(test_setInputTarget_full_table_changes_nothing);
     RUN_TEST(test_hasTrigger_ignores_disabled_associations);
+    RUN_TEST(test_setInputTarget_zero_keeps_other_triggers);
+    RUN_TEST(test_setInputTarget_splits_shared_association);
+    RUN_TEST(test_setInputTarget_split_needs_a_free_slot);
+    RUN_TEST(test_removeNode_drops_only_that_station);
     exit(UNITY_END());
 }
 

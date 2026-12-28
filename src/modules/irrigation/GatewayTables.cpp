@@ -243,6 +243,8 @@ void StationRegistry::adoptConfig(uint32_t node, const uint8_t *blobData, size_t
     auto *e = mutableByNode(node);
     if (!e)
         return; // no-op se nó ausente
+    if (epoch == 0)
+        epoch = 1; // estação nunca configurada: aqui 0 significa "sem config", e a reconciliação leva a 1 até ela
     // regra do maior epoch (§5.4): estritamente maior; mesmo epoch = já adotado, ignora
     if (epoch > e->desiredEpoch) {
         // Migra o blob recebido (v4=128B, v5=176B, v6=180B ou v7=184B) para v7 canônico antes de armazenar.
@@ -252,6 +254,8 @@ void StationRegistry::adoptConfig(uint32_t node, const uint8_t *blobData, size_t
             return;
         memcpy(e->blob, &tmp, sizeof(tmp));
         e->desiredEpoch = epoch;
+        e->lat = tmp.latE7 / 100; // o formulário do painel devolve estes valores: sem isto gravaria 0,0 por cima
+        e->lon = tmp.lonE7 / 100;
     }
 }
 
