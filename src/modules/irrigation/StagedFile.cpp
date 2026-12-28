@@ -46,11 +46,18 @@ bool stagedFileSave(const char *path, const char *tmp, const void *buf, size_t n
         w += len;
     }
     letOthersRun();
+    bool ok = w == n;
     {
         concurrency::LockGuard g(spiLock);
         f.close();
+        if (ok) { // flash cheia: o último pedaço pode falhar só no close(), que não avisa
+            File check = FSCom.open(tmp, FILE_O_READ);
+            ok = check && check.size() == n;
+            if (check)
+                check.close();
+        }
     }
-    if (w != n) {
+    if (!ok) {
         removeLocked(tmp);
         return false;
     }

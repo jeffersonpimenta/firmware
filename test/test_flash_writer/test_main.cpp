@@ -210,6 +210,21 @@ static void test_concurrent_saves_end_with_the_newest_version()
     FSCom.remove("/prefs/test_fw_b.dat");
 }
 
+// Factory reset: a table still in RAM, or a save asked before the reboot, must not bring back a file just erased.
+static void test_closed_writer_writes_nothing_more()
+{
+    FlashWriter w(fakeSave);
+    w.setQueued(true);
+    put(w, "/a", "1");
+    w.close();
+    TEST_ASSERT_FALSE(put(w, "/b", "2"));
+    w.requestRingFlush();
+    TEST_ASSERT_TRUE(w.step() == FlashWriter::Step::IDLE);
+    TEST_ASSERT_TRUE(w.drain()); // the reboot observer calls it
+    TEST_ASSERT_EQUAL_UINT32(0, writes.size());
+    TEST_ASSERT_EQUAL_size_t(0, w.pendingBytes()); // what was queued is dropped and freed
+}
+
 // The radio shares spiLock: file access must wait for it, and must not keep it afterwards.
 static void test_staged_file_takes_and_releases_the_spi_lock()
 {
@@ -263,6 +278,7 @@ void setup()
     RUN_TEST(test_empty_save_is_rejected);
     RUN_TEST(test_audit_ring_is_flushed_by_the_writer);
     RUN_TEST(test_concurrent_saves_end_with_the_newest_version);
+    RUN_TEST(test_closed_writer_writes_nothing_more);
     RUN_TEST(test_staged_file_takes_and_releases_the_spi_lock);
     RUN_TEST(test_torn_staged_copy_does_not_replace_the_good_file);
     exit(UNITY_END());

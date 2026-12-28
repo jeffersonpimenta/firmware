@@ -12,7 +12,7 @@ RetunePlan channelFromProfile(const LightProfile &p)
     r.name[12] = 0;
     r.preset = p.preset;
     int m = base64Decode(p.pskB64, strlen(p.pskB64), r.psk, sizeof r.psk);
-    if (m < 0 || r.name[0] == 0) {
+    if (m < 0 || r.name[0] == 0 || p.preset == PRESET_UNKNOWN) {
         r.ok = false;
         return r;
     }

@@ -179,6 +179,40 @@ static void test_parseNodeConfigReq()
     TEST_ASSERT_FALSE(parseNodeConfigReq("{\"node\":\"!1\",\"route\":\"x\",\"config\":{}}", 36, bad).ok);
 }
 
+// The write goes out as the parsed copy of the blob read from the station: whatever the form does not show has to
+// survive the parse, or saving a config wipes the P2P fallback routes the gateway compiled for that station.
+static void test_config_write_keeps_what_the_form_does_not_show()
+{
+    IrrigationSettings read;
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
+        read.btnFallbackNode[i] = 0x1000u + i;
+        read.btnFallbackOutId[i] = i;
+        setBtnFallbackMinutes(read, i, 30 + i);
+        read.digitalInMode[i] = InputMode::EDGE_TOGGLE;
+    }
+    read.btnFallbackKind = 0x44;
+    read.remoteFallbackMs = 7000;
+    read.hbTrafficFlags = IrrigationSettings::HBFLAG_DISABLE_JITTER;
+    read.vbatAvisoCentiV = 1300;
+    read.vbatCriticaCentiV = 1250;
+    read.pinsRemoteLed[0] = 12;
+    read.digitalInBtnMask = 0x0F;
+    read.digitalInLedIdx = 0xE4;
+    // Every field the editor sends (data/irrigacao/node/app.js), only the heartbeat changed.
+    const char *js = "{\"node\":\"!e5f6a7b8\",\"route\":\"direct\",\"config\":{\"pinsHbridgeA\":[-1,-1,-1,-1,-1,-1,-1,-1],"
+                     "\"pinsHbridgeB\":[-1,-1,-1,-1,-1,-1,-1,-1],\"pinsDigitalIn\":[-1,-1,-1,-1],\"pinsGpo\":[-1,-1],"
+                     "\"sensores\":[],\"localInterlocks\":[],\"numValves\":2,\"hbMinutes\":25,\"vbatMinAbrirCentiV\":1180,"
+                     "\"maxOpenConfigS\":0,\"cmdRatePerMin\":10,\"pulseMs\":50,\"latE7\":0,\"lonE7\":0,\"pinBtn\":-1,"
+                     "\"pinLed\":-1,\"pinTamper\":-1,\"digitalInActiveLow\":0,\"hwFlags\":0}}";
+    read.pulseMs = 50;
+    NodeConfigReq req;
+    req.config = read;
+    TEST_ASSERT_TRUE(parseNodeConfigReq(js, strlen(js), req).ok);
+    TEST_ASSERT_EQUAL_UINT16(25, req.config.hbMinutes);
+    req.config.hbMinutes = read.hbMinutes;
+    TEST_ASSERT_EQUAL_MEMORY(&read, &req.config, sizeof(read));
+}
+
 static void test_parseNodeAction()
 {
     NodeAction a{};
@@ -385,6 +419,7 @@ void setup()
     RUN_TEST(test_node_backup_roundtrips_own_settings);
     RUN_TEST(test_node_restore_preserves_bond_and_bumps_epoch);
     RUN_TEST(test_parseNodeConfigReq);
+    RUN_TEST(test_config_write_keeps_what_the_form_does_not_show);
     RUN_TEST(test_parseNodeAction);
     RUN_TEST(test_buildServiceLog);
     RUN_TEST(test_config_read_polls_do_not_resend);

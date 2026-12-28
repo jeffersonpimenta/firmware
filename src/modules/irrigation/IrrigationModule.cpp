@@ -51,6 +51,7 @@ static const char *AUDIT_LOG_TMP = "/prefs/irrigation_log.tmp";
 static const char *TXSEQ_PATH = "/prefs/irrigation-txseq.dat";
 static const char *TXSEQ_TMP = "/prefs/irrigation-txseq.tmp";
 static const char *AUDIT_FLASH_OLD_PATH = "/prefs/irrigation_audit.dat";
+static constexpr const char *SVC_VAULT_DIR = "/clientes"; // cofre do device SERVICO
 
 // Persistência do estado gateway (Task 6, decisão §5) — staged-write em 4 arquivos.
 static const char *GW_STATIONS_PATH = "/prefs/irrigation-stations.dat";
@@ -121,8 +122,9 @@ static const char *BLE_WINDOW_PATH = "/prefs/ble_window.dat";
 static IrrigationSettings loadIrrigationSettingsOrDefault()
 {
     IrrigationSettings s;
-    if (!loadIrrigationSettings(s))      // sem blob persistido = 1º boot (nenhum blob jamais gravado)
-        applyBoardIrrigationDefaults(s); // aplica o mapa de pinos da board (no-op sem variant custom)
+    bool wasReset;
+    if (!loadBootSettings(s, wasReset) && !wasReset) // sem blob persistido = 1º boot (nenhum blob jamais gravado)
+        applyBoardIrrigationDefaults(s);             // aplica o mapa de pinos da board (no-op sem variant custom)
     if (s.pulseMs > 1000)
         s.pulseMs = 1000;
     return s;
@@ -357,10 +359,12 @@ IrrigationModule::IrrigationModule()
       gpos(gpoDriver, 0), rateLimiter(settings.cmdRatePerMin)
 {
     IrrigationSettings probe;
-    safeMode = !loadIrrigationSettings(probe); // sem config persistida = modo seguro (spec §5.5)
-    provisioned = !safeMode;                   // sem config salva = nó de fábrica → wizard de 1º boot (§6)
+    safeMode = !loadBootSettings(probe, awaitingSetup); // sem config persistida = modo seguro (spec §5.5)
+    provisioned = !safeMode;                            // sem config salva = nó de fábrica → wizard de 1º boot (§6)
     if (safeMode)
         gpos.allOff(); // §5.5 GPOs inativos em modo seguro
+    if (awaitingSetup)
+        eraseFarmFiles(); // o reset pode ter sido interrompido por queda de energia
     driver.configure(settings);
     gpoDriver.configure(settings);
     gpos.setNumGpos(countGpos(settings));
@@ -399,7 +403,7 @@ IrrigationModule::IrrigationModule()
     }
     // Fase 8b: device SERVICO — cofre LittleFS + controlador (§11).
     if ((IrrigationRole)settings.role == IrrigationRole::SERVICO) {
-        svcStore = new LittleFsProfileStore("/clientes");
+        svcStore = new LittleFsProfileStore(SVC_VAULT_DIR);
         svcStore->ensureDir();
         svc = new ServiceController(*svcStore);
     }
@@ -483,6 +487,8 @@ bool IrrigationModule::senderAuthorized(uint32_t from, uint16_t flags) const
 
 ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
+    if (factoryResetDone)
+        return ProcessMessage::STOP; // à espera do reboot: nada pode abrir saída nem regravar o que foi apagado
     const auto &d = mp.decoded;
     Header h;
     if (!decodeHeader(d.payload.bytes, d.payload.size, h)) {
@@ -1055,6 +1061,10 @@ void IrrigationModule::handleSetConfig(const meshtastic_MeshPacket &mp, const He
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_UNAUTHORIZED, AuditResult::NACK, mp.from, h.seq);
         return;
     }
+    if (awaitingSetup) { // o gateway antigo, se ainda estiver na mesma rede, devolveria ao nó a config apagada
+        LOG_WARN("Irrigation: config from 0x%08x ignored until setup", mp.from);
+        return;
+    }
     if (!seqTable.checkAndUpdate(mp.from, h.seq)) {
         LOG_WARN("Irrigation: replayed config seq %u from 0x%08x", h.seq, mp.from);
         return; // replay silencioso: sem NACK, sem auditoria
@@ -1163,7 +1173,7 @@ void IrrigationModule::handleGetConfig(const meshtastic_MeshPacket &mp, const He
 void IrrigationModule::pollInputs()
 {
     const IrrigationRole role = (IrrigationRole)settings.role;
-    if (role != IrrigationRole::ESTACAO && role != IrrigationRole::GATEWAY)
+    if (factoryResetDone || (role != IrrigationRole::ESTACAO && role != IrrigationRole::GATEWAY))
         return;
     // (Re)configura a política só quando o epoch muda: configure() reseta o debounce.
     const bool reconfigInputs = (settings.configEpoch != _inputPolicyEpoch);
@@ -1243,6 +1253,8 @@ void IrrigationModule::logMemory()
 
 int32_t IrrigationModule::runOnce()
 {
+    if (factoryResetDone)
+        return 1000; // saídas já fechadas; só falta o reboot
     logMemory();
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
     portalApLoop(millis());
@@ -1606,8 +1618,6 @@ void IrrigationModule::commitPairing()
     rebootAtMsec = millis() + 3000;
 }
 
-// Decision §3: factory reset clears irrigation prefs only; channel PSK remains
-// (full credential removal requires the Phase-5 portal — documented limitation).
 void IrrigationModule::startBleWindow(uint8_t minutes)
 {
 #ifdef FSCom
@@ -1624,37 +1634,70 @@ void IrrigationModule::startBleWindow(uint8_t minutes)
     rebootAtMsec = millis() + 3000;
 }
 
+// Tudo o que é da fazenda em arquivo, em qualquer papel. Fica só o contador de envio (TXSEQ): se ele recuasse, quem já
+// ouviu este nó descartaria os comandos dele como repetidos.
+void IrrigationModule::eraseFarmFiles()
+{
+#ifdef FSCom
+    const char *const files[] = {
+        GW_PROGRAMS_PATH,   GW_PROGRAMS_TMP,    GW_NIVEIS_PATH,    GW_NIVEIS_TMP,        GW_REMOTE_PATH,
+        GW_REMOTE_TMP,      GW_GRUPOS_PATH,     GW_GRUPOS_TMP,     GW_ZONES_PATH,        GW_ZONES_TMP,
+        GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,  GW_STATIONS_PATH,  GW_STATIONS_TMP,      GW_SENSORNAMES_PATH,
+        GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
+        ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH};
+    for (const char *path : files) {
+        concurrency::LockGuard g(spiLock);
+        if (FSCom.exists(path))
+            FSCom.remove(path);
+    }
+    {
+        concurrency::LockGuard g(spiLock);
+        if (FSCom.exists(SVC_VAULT_DIR))
+            rmDir(SVC_VAULT_DIR); // cofre do SERVICO: tem a chave de rede de cada cliente
+    }
+#endif
+    auditFlash.clear();
+    audit.clear();
+    auditDirty = false;
+}
+
 void IrrigationModule::factoryReset()
 {
-    // pulsos saem no pin map atual; depois do wipe os pinos viram -1 e nada mais fecha fisicamente.
     valves.forceCloseAll();
     driver.flush();
     gpos.allOff(); // §5.5 GPOs inativos em modo seguro
-    LOG_WARN("Irrigation: factory reset by button");
+    safeMode = true;
+    LOG_WARN("Irrigation: factory reset");
     led.setMode(LedPatternController::Mode::PAIRING); // visual confirmation for 2 s before reboot
     sendEvento(EV_FACTORY_RESET); // entrega best-effort — reboot em 2 s pode cortar o TX
-    IrrigationSettings def; // defaults: credenciais e parâmetros zerados
-    def.role = settings.role; // papel e pinos são realidade física, não credencial
-    def.numValves = settings.numValves;
-    memcpy(def.pinsHbridgeA, settings.pinsHbridgeA, sizeof(def.pinsHbridgeA));
-    memcpy(def.pinsHbridgeB, settings.pinsHbridgeB, sizeof(def.pinsHbridgeB));
-    memcpy(def.pinsDigitalIn, settings.pinsDigitalIn, sizeof(def.pinsDigitalIn));
-    def.digitalInActiveLow = settings.digitalInActiveLow;
-    def.pinBtn = settings.pinBtn;
-    def.pinLed = settings.pinLed;
-    saveIrrigationSettings(def); // boundGateway=0, epoch=0: nó volta ao modo fábrica
-#ifdef FSCom
-    flashWriter.drain(); // uma gravação ainda na fila recriaria os arquivos apagados abaixo
-    spiLock->lock();
-    FSCom.remove(ALLOWLIST_PATH);
-    // §8.9: factory reset apaga o log — estação volta zerada (decisão de design:
-    // log de auditoria é parte da identidade do nó; reset deve limpar tudo).
-    audit.clear();
-    auditDirty = false; // reset já apagou o arquivo; não deixa o debounce gravar anel vazio.
-    FSCom.remove(AUDIT_LOG_PATH);
-    spiLock->unlock();
+    flashWriter.drain();          // grava o contador de envio pendente
+    flashWriter.close();          // daqui em diante uma tabela em RAM recriaria os arquivos apagados abaixo
     factoryResetDone = true;
-#endif
+
+    // Primeiro a marca de reset e a chave: se a energia cair a seguir, o boot termina de apagar os arquivos.
+    const IrrigationSettings def = factoryResetSettings(settings);
+    const bool marked = saveIrrigationSettings(def);
+
+    // Canal e rádio como numa placa nova (USERPREFS do variant, se houver); Wi-Fi e fuso também.
+    memset(&channelFile, 0, sizeof(channelFile));
+    channelFile.version = DEVICESTATE_CUR_VER;
+    channels.initDefaults();
+    channels.onConfigChanged();
+    memset(config.network.wifi_ssid, 0, sizeof(config.network.wifi_ssid));
+    memset(config.network.wifi_psk, 0, sizeof(config.network.wifi_psk));
+    config.network.wifi_enabled = false;
+    memset(config.device.tzdef, 0, sizeof(config.device.tzdef));
+    const bool ble = config.bluetooth.enabled; // a janela de acesso desliga o BLE só em RAM: não gravar isso
+    config.bluetooth.enabled = true;
+    const bool saved = nodeDB->saveToDisk(SEGMENT_CHANNELS | SEGMENT_CONFIG);
+    eraseFarmFiles();
+    // Flash cheia: repete agora, que os arquivos apagados deram espaço.
+    if (!marked && !saveIrrigationSettings(def))
+        LOG_ERROR("Irrigation: factory reset could not save the pin map");
+    if (!saved && !nodeDB->saveToDisk(SEGMENT_CHANNELS | SEGMENT_CONFIG))
+        LOG_ERROR("Irrigation: factory reset could not save the default channel");
+    config.bluetooth.enabled = ble;
+    nodeDB->resetNodes();
     rebootAtMsec = millis() + 2000;
 }
 
@@ -1929,8 +1972,7 @@ bool IrrigationModule::svcPortalWriteConfig(const IrrigationWeb::NodeConfigReq &
     IrrigationSettings blob = req.config;
     RouteDecision d = decideConfigRoute(false, req.config.configEpoch);
     blob.configEpoch = d.epochToWrite;
-    // P2P fallback: sobrepõe a rota compilada nesta cópia local antes de calcular o CRC.
-    gwOverlayFallbackRoute(req.node, blob);
+    // As rotas P2P ficam como lidas da estação: só o gateway tem as tabelas para as recompilar.
     const uint8_t *raw = (const uint8_t *)&blob;
     uint16_t totalLen = (uint16_t)sizeof(IrrigationSettings);
     uint32_t crc = crc32(raw, totalLen);
@@ -2143,12 +2185,15 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
     if (prim.psk.size > 0)
         IrrigationService::base64Encode(prim.psk.bytes, prim.psk.size, pskB, sizeof pskB);
     const char *chName = channels.getName(channels.getPrimaryIndex());
+    char id[32];
+    IrrigationService::farmId(nodeDB->getNodeNum(), id);
     IrrigationService::BackupSource s{};
-    s.id = "gateway"; // identidade default; o operador renomeia o cliente no cofre
+    s.id = id;
     s.nome = chName;
     s.canalNome = chName;
     s.pskB64 = pskB;
-    s.preset = (uint8_t)config.lora.modem_preset;
+    // Sem use_preset o modem_preset não é o do ar: UNKNOWN faz o SERVICO recusar em vez de sintonizar errado.
+    s.preset = config.lora.use_preset ? (uint8_t)config.lora.modem_preset : IrrigationService::PRESET_UNKNOWN;
     s.gateway = nodeDB->getNodeNum();
     s.estacoesJson = estB;
     s.snapshotEpochJson = epoB;
@@ -2224,6 +2269,8 @@ void IrrigationModule::applyAccessWindowShort()
 void IrrigationModule::onButtonEvent(ButtonGestureDetector::Event ev)
 {
     using Ev = ButtonGestureDetector::Event;
+    if (factoryResetDone)
+        return;
     IrrigationRole role = (IrrigationRole)settings.role;
     if (ev == Ev::HOLD_10S) { // factory reset valid in any role/state
         factoryReset();

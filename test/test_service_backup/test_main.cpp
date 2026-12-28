@@ -1,9 +1,11 @@
 #include "Arduino.h"
 #include "TestUtil.h"
+#include "mesh/generated/meshtastic/config.pb.h"
 #include "modules/irrigation/IrrigationWebApi.h"
 #include "modules/irrigation/RemoteButtonTable.h"
 #include "modules/irrigation/ServiceBackup.h"
 #include <cstring>
+#include <string>
 #include <unity.h>
 
 using namespace IrrigationService;
@@ -166,7 +168,36 @@ static void test_preset_roundtrip()
 {
     TEST_ASSERT_EQUAL_UINT8(1, presetFromString("LONG_SLOW"));
     TEST_ASSERT_EQUAL_STRING("LONG_FAST", presetToString(0));
-    TEST_ASSERT_EQUAL_UINT8(0, presetFromString("garbage")); // default
+    TEST_ASSERT_EQUAL_UINT8(PRESET_UNKNOWN, presetFromString("garbage"));
+}
+
+// SHORT_TURBO, LONG_TURBO and later presets used to come out as LONG_FAST in both directions: the service device then
+// tuned to a preset the farm does not use. A preset added to the protobuf fails here until the table knows it.
+static void test_every_modem_preset_roundtrips()
+{
+    TEST_ASSERT_EQUAL_UINT8(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, presetFromString("SHORT_TURBO"));
+    TEST_ASSERT_EQUAL_UINT8(meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO, presetFromString("LONG_TURBO"));
+    TEST_ASSERT_EQUAL_UINT8(meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, presetFromString("NARROW_SLOW"));
+    TEST_ASSERT_EQUAL_UINT8(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO, presetFromString("MEDIUM_TURBO"));
+    for (int p = 0; p <= _meshtastic_Config_LoRaConfig_ModemPreset_MAX; p++)
+        TEST_ASSERT_EQUAL_UINT8(p, presetFromString(presetToString((uint8_t)p)));
+    const uint8_t next = _meshtastic_Config_LoRaConfig_ModemPreset_MAX + 1;
+    TEST_ASSERT_EQUAL_UINT8(PRESET_UNKNOWN, presetFromString(presetToString(next)));
+}
+
+static uint8_t presetOfClient(const char *canal)
+{
+    std::string c = std::string("{\"id\":\"f\",\"canal\":{\"nome\":\"c\"") + canal + "},\"gateway\":\"!1\"}";
+    LightProfile p;
+    TEST_ASSERT_TRUE(extractLight(Slice{c.c_str(), c.size()}, p));
+    return p.preset;
+}
+static void test_extractLight_flags_unknown_preset()
+{
+    TEST_ASSERT_EQUAL_UINT8(9, presetOfClient(",\"modem_preset\":\"LONG_TURBO\""));
+    TEST_ASSERT_EQUAL_UINT8(PRESET_UNKNOWN, presetOfClient(",\"modem_preset\":\"WARP_9\""));
+    TEST_ASSERT_EQUAL_UINT8(PRESET_UNKNOWN, presetOfClient(",\"modem_preset\":8")); // not a name
+    TEST_ASSERT_EQUAL_UINT8(0, presetOfClient(""));                                 // files without the field are LONG_FAST
 }
 
 static void test_buildClientBackup_roundtrips_through_extractLight()
@@ -295,6 +326,8 @@ void setup()
     RUN_TEST(test_extractLight_fields);
     RUN_TEST(test_extractLight_toleratesV6StationFields);
     RUN_TEST(test_preset_roundtrip);
+    RUN_TEST(test_every_modem_preset_roundtrips);
+    RUN_TEST(test_extractLight_flags_unknown_preset);
     RUN_TEST(test_buildClientBackup_roundtrips_through_extractLight);
     RUN_TEST(test_buildClientBackup_carries_niveis);
     RUN_TEST(test_planMerge_keeps_others_when_not_replace);

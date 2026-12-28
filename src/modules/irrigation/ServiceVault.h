@@ -13,7 +13,8 @@ class ServiceVault {
     static constexpr size_t PROFILE_MAX = 8192; // cabe o maior cliente de gwBuildBackup (~6 KB)
 
     explicit ServiceVault(IProfileStore &s) : store(s) {}
-    // Validate + merge an envelope into the vault. replace=true wipes existing first.
+    // Validate + merge an envelope into the vault. replace=true removes the other clients, only after the new
+    // ones are saved. On failure the list of clients stays as it was.
     bool importEnvelope(const char *json, size_t n, bool replace, char *err, size_t errCap);
     // Light metadata for every stored client. → count.
     // LightProfile tem ~712 B: não usar com array na pilha do loop (8 KB); ali serve o forEachClient.

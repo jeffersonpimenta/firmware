@@ -94,7 +94,7 @@ bool FlashWriter::enqueue(const char *path, const char *tmp, const void *buf, si
 
 bool FlashWriter::save(const char *path, const char *tmp, const void *buf, size_t n)
 {
-    if (n == 0)
+    if (n == 0 || closed)
         return false;
     if (queued) {
         if (enqueue(path, tmp, buf, n)) {
@@ -105,7 +105,7 @@ bool FlashWriter::save(const char *path, const char *tmp, const void *buf, size_
         drain(); // uma versão antiga na fila não pode sobrescrever esta
     }
     concurrency::LockGuard g(&writeLock);
-    return saveFn(path, tmp, buf, n);
+    return !closed && saveFn(path, tmp, buf, n); // close() pode ter chegado durante a espera
 }
 
 void FlashWriter::requestRingFlush()
@@ -120,6 +120,8 @@ void FlashWriter::requestRingFlush()
 FlashWriter::Step FlashWriter::step()
 {
     concurrency::LockGuard w(&writeLock);
+    if (closed)
+        return Step::IDLE;
     if (ringRequested.exchange(false) && ring)
         return ring->flush() ? Step::DONE : Step::FAILED;
 
@@ -159,6 +161,8 @@ FlashWriter::Step FlashWriter::step()
 
 bool FlashWriter::drain()
 {
+    if (closed)
+        return true;
     const uint32_t before = lost;
     bool ok = true;
     if (ring) {
@@ -169,6 +173,17 @@ bool FlashWriter::drain()
     while (step() != Step::IDLE)
         ;
     return ok && lost == before;
+}
+
+void FlashWriter::close()
+{
+    concurrency::LockGuard w(&writeLock); // espera a gravação em curso
+    closed = true;
+    concurrency::LockGuard g(&queueLock);
+    for (Job &j : jobs) {
+        free(j.data);
+        j = Job();
+    }
 }
 
 size_t FlashWriter::pendingBytes() const

@@ -41,3 +41,38 @@ bool saveIrrigationSettings(const IrrigationSettings &s)
 {
     return stagedFileSave(SETTINGS_PATH, SETTINGS_TMP, &s, sizeof(s));
 }
+
+IrrigationSettings factoryResetSettings(const IrrigationSettings &cur)
+{
+    IrrigationSettings def;
+    def.role = IRRIGATION_ROLE_UNSET;
+    def.numValves = cur.numValves;
+    memcpy(def.pinsHbridgeA, cur.pinsHbridgeA, sizeof(def.pinsHbridgeA));
+    memcpy(def.pinsHbridgeB, cur.pinsHbridgeB, sizeof(def.pinsHbridgeB));
+    memcpy(def.pinsDigitalIn, cur.pinsDigitalIn, sizeof(def.pinsDigitalIn));
+    def.digitalInActiveLow = cur.digitalInActiveLow;
+    def.pinBtn = cur.pinBtn;
+    def.pinLed = cur.pinLed;
+    memcpy(def.pinsGpo, cur.pinsGpo, sizeof(def.pinsGpo));
+    def.pinTamper = cur.pinTamper;
+    def.hwFlags = cur.hwFlags;
+    memcpy(def.pinsRemoteLed, cur.pinsRemoteLed, sizeof(def.pinsRemoteLed));
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_SENSORS; i++) {
+        def.sensores[i].pino = cur.sensores[i].pino;
+        def.sensores[i].tipo = cur.sensores[i].tipo;
+        def.sensores[i].flags = cur.sensores[i].flags;
+    }
+    return def;
+}
+
+bool loadBootSettings(IrrigationSettings &s, bool &wasReset)
+{
+    wasReset = false;
+    if (!loadIrrigationSettings(s))
+        return false;
+    if (s.role != IRRIGATION_ROLE_UNSET)
+        return true;
+    wasReset = true;
+    s.role = (uint8_t)IrrigationRole::ESTACAO;
+    return false;
+}

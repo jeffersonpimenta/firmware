@@ -1,5 +1,6 @@
 #pragma once
 #include "modules/irrigation/IProfileStore.h"
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <string>
@@ -11,10 +12,10 @@ class RamProfileStore : public IProfileStore {
     size_t listIds(char ids[][32], size_t maxIds) override
     {
         size_t i = 0;
-        for (auto &kv : profiles) {
+        for (auto &id : listed) {
             if (i >= maxIds)
                 break;
-            strncpy(ids[i], kv.first.c_str(), 31);
+            strncpy(ids[i], id.c_str(), 31);
             ids[i][31] = 0;
             i++;
         }
@@ -31,10 +32,32 @@ class RamProfileStore : public IProfileStore {
     }
     bool writeProfile(const char *id, const char *buf, size_t n) override
     {
+        if (writesLeft == 0)
+            return false;
+        writesLeft--;
         profiles[id] = std::string(buf, n);
         return true;
     }
-    bool removeProfile(const char *id) override { return profiles.erase(id) > 0; }
+    bool setIds(const char (*ids)[32], size_t n) override
+    {
+        if (writesLeft == 0)
+            return false;
+        writesLeft--;
+        listed.assign(ids, ids + n);
+        return true;
+    }
+    bool removeProfile(const char *id) override
+    {
+        removedBeforeCommit |= std::find(listed.begin(), listed.end(), id) != listed.end();
+        seqs.erase(id);
+        return profiles.erase(id) > 0;
+    }
+    size_t freeBytes() override { return freeFlash; }
+    size_t files() const { return profiles.size(); }
+
+    int writesLeft = -1; // writes that still succeed; -1 = no limit
+    size_t freeFlash = 1024 * 1024;
+    bool removedBeforeCommit = false; // a client that was still listed lost its data
     bool readSeq(const char *id, uint8_t *buf, size_t cap, size_t &outN) override
     {
         auto it = seqs.find(id);
@@ -70,6 +93,7 @@ class RamProfileStore : public IProfileStore {
 
   private:
     std::map<std::string, std::string> profiles, seqs;
+    std::vector<std::string> listed;
     std::string active;
     std::vector<std::string> logLines;
     struct RamReader : IrrigationWeb::IServiceLogReader {

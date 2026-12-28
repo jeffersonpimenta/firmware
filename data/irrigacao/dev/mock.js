@@ -669,8 +669,8 @@ window.fetch = async function (url, opts) {
     });
     if (ppath.startsWith('/service/clients')) return mockResponse({
       clients: [
-        { id: 'fazenda-bela-vista', nome: 'Fazenda Bela Vista', canal: 'farm', estacoes: 4, active: true },
-        { id: 'sitio-sao-joao',    nome: 'Sítio São João',    canal: 'sitio', estacoes: 2, active: false },
+        { id: 'fazenda-bela-vista', nome: 'Fazenda Bela Vista', canal: 'farm', gateway: 0xa1b2c3d4, estacoes: 4, active: true },
+        { id: 'sitio-sao-joao',    nome: 'Sítio São João',    canal: 'sitio', gateway: 0x12345678, estacoes: 2, active: false },
       ],
     });
     if (ppath.startsWith('/service/log')) return mockResponse({
@@ -741,7 +741,7 @@ window.fetch = async function (url, opts) {
       version: 1,
       clients: [
         {
-          id: 'gateway',
+          id: 'gw-a1b2c3d4',
           nome: 'Fazenda Bela Vista',
           canalNome: 'farm',
           psk_base64: 'QWJjREVGR0hJSktMTW4v',

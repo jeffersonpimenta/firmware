@@ -6,7 +6,7 @@
 
 // SERVICO runtime helpers. Hardware-free: pure decisions + intents the module executes.
 
-// Plan for re-tuning the radio to a client's channel (§11.3). ok=false → bad psk / empty name.
+// Plan for re-tuning the radio to a client's channel (§11.3). ok=false → bad psk / empty name / unknown preset.
 struct RetunePlan {
     char name[13];  // ≤ 12 + NUL, clamped to Meshtastic channel name limit
     uint8_t psk[32];

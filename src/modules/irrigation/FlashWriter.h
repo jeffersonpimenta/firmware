@@ -28,6 +28,8 @@ class FlashWriter
     Step step(); // executa uma gravação pendente
     // Grava tudo já, na thread de quem chama. Usar antes de reiniciar, dormir ou entrar em OTA.
     bool drain();
+    // Reset de fábrica: a partir daqui nada mais é gravado até reiniciar.
+    void close();
 
     size_t pendingBytes() const;
     uint32_t lostWrites() const { return lost; }
@@ -47,6 +49,7 @@ class FlashWriter
     uint32_t nextOrder = 0;
     std::atomic<bool> queued{false};
     std::atomic<bool> ringRequested{false};
+    std::atomic<bool> closed{false};
     std::atomic<uint32_t> lost{0};
     mutable concurrency::Lock queueLock; // só RAM: nunca retido durante uma gravação
     concurrency::Lock writeLock;         // um único gravador por vez (task ou drain)

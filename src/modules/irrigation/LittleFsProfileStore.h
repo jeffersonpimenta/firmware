@@ -19,7 +19,9 @@ class LittleFsProfileStore : public IProfileStore {
     size_t listIds(char ids[][32], size_t maxIds) override;
     bool readProfile(const char *id, char *buf, size_t cap, size_t &outN) override;
     bool writeProfile(const char *id, const char *buf, size_t n) override;
+    bool setIds(const char (*ids)[32], size_t n) override;
     bool removeProfile(const char *id) override;
+    size_t freeBytes() override;
     bool readSeq(const char *id, uint8_t *buf, size_t cap, size_t &outN) override;
     bool writeSeq(const char *id, const uint8_t *buf, size_t n) override;
     bool getActive(char *out, size_t cap) override;
@@ -29,8 +31,6 @@ class LittleFsProfileStore : public IProfileStore {
 
   private:
     const char *base_;
-    bool indexAdd(const char *id); // false = índice cheio ou não gravou
-    void indexRemove(const char *id);
     struct LogReader : IrrigationWeb::IServiceLogReader {
         LittleFsProfileStore *s;
         LogReader(LittleFsProfileStore *o) : s(o) {}

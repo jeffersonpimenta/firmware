@@ -26,6 +26,8 @@ static void test_ramstore_write_read_list()
 {
     RamProfileStore s;
     TEST_ASSERT_TRUE(s.writeProfile("f1", "{\"id\":\"f1\"}", 11));
+    const char listed[1][32] = {"f1"};
+    TEST_ASSERT_TRUE(s.setIds(listed, 1));
     char buf[64];
     size_t n = 0;
     TEST_ASSERT_TRUE(s.readProfile("f1", buf, sizeof buf, n));
@@ -206,6 +208,8 @@ static void test_vault_oversized_stored_profile_fails_export()
     v.importEnvelope(kEnv2, strlen(kEnv2), false, err, sizeof err);
     std::string big = clientOfSize("big", ServiceVault::PROFILE_MAX + 1);
     s.writeProfile("big", big.c_str(), big.size());
+    const char listed[3][32] = {"f1", "f2", "big"};
+    s.setIds(listed, 3);
     LightProfile lp[4];
     TEST_ASSERT_EQUAL_size_t(2, v.listClients(lp, 4));
     SinkLog l;
@@ -225,6 +229,164 @@ static void test_vault_full_seq_table_drops_the_oldest_node()
     TEST_ASSERT_EQUAL_UINT32(165, v.seqFor("f1", 65));
 }
 
+// ── One profile per farm, and a replace that cannot lose the vault ───────────
+
+static std::string farmBackup(const char *id, const char *gateway, const char *nome)
+{
+    return std::string("{\"id\":\"") + id + "\",\"nome\":\"" + nome +
+           "\",\"canal\":{\"nome\":\"irriga\",\"psk_b64\":\"1PG7Og==\",\"modem_preset\":\"SHORT_TURBO\"},\"gateway\":\"" +
+           gateway + "\",\"estacoes\":[]}";
+}
+static bool importClients(ServiceVault &v, const std::string &clients, bool replace, char (&err)[48])
+{
+    std::string env = envelopeOf(clients);
+    return v.importEnvelope(env.c_str(), env.size(), replace, err, sizeof err);
+}
+// "id=nome;" of every client, in vault order.
+static std::string vaultSummary(ServiceVault &v)
+{
+    LightProfile lp[16];
+    size_t k = v.listClients(lp, 16);
+    std::string out;
+    for (size_t i = 0; i < k; i++)
+        out += std::string(lp[i].id) + "=" + lp[i].nome + ";";
+    return out;
+}
+
+// Every gateway exported its backup as id "gateway", so importing a second farm overwrote the first.
+static void test_vault_farms_with_the_generic_id_do_not_overwrite_each_other()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    char err[48];
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gateway", "!a1b2c3d4", "A"), false, err));
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gateway", "!00000022", "B"), false, err));
+    TEST_ASSERT_EQUAL_STRING("gw-a1b2c3d4=A;gw-00000022=B;", vaultSummary(v).c_str());
+
+    // The same farm again, from old or new gateway firmware, updates its own profile.
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gateway", "!a1b2c3d4", "A2"), false, err));
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gw-00000022", "!00000022", "B2"), false, err));
+    TEST_ASSERT_EQUAL_STRING("gw-a1b2c3d4=A2;gw-00000022=B2;", vaultSummary(v).c_str());
+
+    // The listed id is the one that selects the client.
+    TEST_ASSERT_TRUE(v.select("gw-00000022"));
+    TEST_ASSERT_FALSE(v.select("gateway"));
+}
+
+// A profile saved by older firmware stays under "gateway", with its counters, and only its own farm updates it.
+static void test_vault_profile_saved_under_the_generic_id_is_kept()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    char err[48];
+    std::string old = farmBackup("gateway", "!a1b2c3d4", "A");
+    s.writeProfile("gateway", old.c_str(), old.size());
+    const char listed[1][32] = {"gateway"};
+    s.setIds(listed, 1);
+    v.setSeq("gateway", 0x11, 7);
+    v.select("gateway");
+
+    TEST_ASSERT_EQUAL_STRING("gateway=A;", vaultSummary(v).c_str());
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gateway", "!00000022", "B"), false, err));
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("gw-a1b2c3d4", "!a1b2c3d4", "A2"), false, err));
+    TEST_ASSERT_EQUAL_STRING("gateway=A2;gw-00000022=B;", vaultSummary(v).c_str());
+    TEST_ASSERT_EQUAL_UINT32(7, v.seqFor("gateway", 0x11));
+
+    // The whole vault survives an export and a replace on this device and on an empty one.
+    std::vector<char> out(4096);
+    size_t n = v.exportEnvelope(out.data(), out.size());
+    TEST_ASSERT_TRUE(v.importEnvelope(out.data(), n, true, err, sizeof err));
+    TEST_ASSERT_EQUAL_STRING("gateway=A2;gw-00000022=B;", vaultSummary(v).c_str());
+    RamProfileStore s2;
+    ServiceVault v2(s2);
+    TEST_ASSERT_TRUE(v2.importEnvelope(out.data(), n, false, err, sizeof err));
+    TEST_ASSERT_EQUAL_STRING("gw-a1b2c3d4=A2;gw-00000022=B;", vaultSummary(v2).c_str());
+}
+
+// The operator may rename a client in the file; a gateway number of 0 identifies nothing.
+static void test_vault_explicit_ids_are_kept()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    char err[48];
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("bela", "!11", "A") + "," + farmBackup("gateway", "!0", "B"), false, err));
+    TEST_ASSERT_EQUAL_STRING("bela=A;gateway=B;", vaultSummary(v).c_str());
+}
+
+// "Substituir" removed every client before writing the new ones: a failure in between lost the vault.
+// The id becomes a file name and a line of the index: it must not leave the vault directory.
+static void test_vault_refuses_ids_that_are_paths()
+{
+    for (const char *id : {"../prefs/x", "a/b", "a\\\\b", "a\nb"}) {
+        RamProfileStore s;
+        ServiceVault v(s);
+        char err[48];
+        std::string env = kEnv2;
+        env.replace(env.find("\"f2\""), 4, std::string("\"") + id + "\"");
+        TEST_ASSERT_FALSE_MESSAGE(v.importEnvelope(env.c_str(), env.size(), false, err, sizeof err), id);
+        LightProfile lp[4];
+        TEST_ASSERT_EQUAL_size_t(0, v.listClients(lp, 4)); // all or nothing
+    }
+}
+
+static void test_vault_failed_replace_keeps_every_old_client()
+{
+    const std::string incoming = farmBackup("n1", "!1", "N1") + "," + farmBackup("n2", "!2", "N2");
+    for (int writes = 0; writes <= 3; writes++) { // 2 profiles + the list
+        RamProfileStore s;
+        ServiceVault v(s);
+        char err[48];
+        TEST_ASSERT_TRUE(v.importEnvelope(kEnv2, strlen(kEnv2), false, err, sizeof err));
+        s.writesLeft = writes;
+        bool ok = importClients(v, incoming, true, err);
+        TEST_ASSERT_EQUAL(writes == 3, ok);
+        TEST_ASSERT_EQUAL_STRING(ok ? "n1=N1;n2=N2;" : "f1=A;f2=B;", vaultSummary(v).c_str());
+        TEST_ASSERT_EQUAL_size_t(2, s.files()); // no orphan profile in either case
+        TEST_ASSERT_FALSE(s.removedBeforeCommit);
+        if (!ok)
+            TEST_ASSERT_EQUAL_STRING("store write failed", err);
+    }
+}
+
+static void test_vault_import_checks_flash_space_first()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    char err[48];
+    TEST_ASSERT_TRUE(v.importEnvelope(kEnv2, strlen(kEnv2), false, err, sizeof err));
+    s.freeFlash = 3 * 4096 - 1; // one profile block plus the list and the directory
+    TEST_ASSERT_FALSE(importClients(v, farmBackup("n1", "!1", "N1"), true, err));
+    TEST_ASSERT_NOT_NULL(strstr(err, "sem espaco"));
+    TEST_ASSERT_EQUAL_STRING("f1=A;f2=B;", vaultSummary(v).c_str());
+    s.freeFlash++;
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("n1", "!1", "N1"), true, err));
+    TEST_ASSERT_EQUAL_STRING("n1=N1;", vaultSummary(v).c_str());
+}
+
+// Old and new clients together may exceed the 16 of the list: a full vault can still be replaced, not extended.
+static void test_vault_full_can_be_replaced_but_not_extended()
+{
+    RamProfileStore s;
+    ServiceVault v(s);
+    char err[48], id[8];
+    std::string sixteen, others;
+    for (int i = 0; i < 16; i++) {
+        snprintf(id, sizeof id, "a%02d", i);
+        sixteen += (i ? "," : "") + farmBackup(id, "!1", "A");
+        id[0] = 'b';
+        others += (i ? "," : "") + farmBackup(id, "!1", "B");
+    }
+    TEST_ASSERT_TRUE(importClients(v, sixteen, false, err));
+    std::string before = vaultSummary(v);
+    TEST_ASSERT_FALSE(importClients(v, farmBackup("b00", "!1", "B"), false, err));
+    TEST_ASSERT_EQUAL_STRING("too many clients", err);
+    TEST_ASSERT_TRUE(before == vaultSummary(v));
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("a03", "!1", "A"), false, err)); // updating one still works
+    TEST_ASSERT_TRUE(importClients(v, others, true, err));
+    TEST_ASSERT_EQUAL_size_t(16, s.files());
+    TEST_ASSERT_EQUAL_STRING("b00=B;", vaultSummary(v).substr(0, 6).c_str());
+}
+
 // ── LittleFsProfileStore on the real (sandboxed) filesystem ──────────────────
 
 static const char *const BASE = "/prefs/test_vault";
@@ -239,6 +401,7 @@ static void openCleanStore(LittleFsProfileStore &s)
     size_t k = s.listIds(ids, 16);
     for (size_t i = 0; i < k; i++)
         s.removeProfile(ids[i]);
+    s.setIds(ids, 0);
     FSCom.remove(LOG_FILE);
     FSCom.remove(LOG_OLD);
 }
@@ -317,25 +480,34 @@ static void test_store_remove_leaves_no_staged_counters()
     TEST_ASSERT_FALSE(s.readSeq("f1", buf, sizeof buf, n));
 }
 
-// The index holds 16 ids: a 17th client used to leave a file on flash that nothing listed or removed.
-static void test_store_refuses_a_17th_client_without_orphan_file()
+static void test_store_list_holds_16_of_the_longest_ids()
 {
     LittleFsProfileStore s(BASE);
     openCleanStore(s);
-    char id[32], ids[16][32];
-    for (int i = 0; i < 16; i++) {
-        snprintf(id, sizeof id, "client-with-a-31-char-name-%04d", i); // longest id: index at its largest
-        TEST_ASSERT_TRUE(s.writeProfile(id, "{}", 2));
-    }
-    TEST_ASSERT_FALSE(s.writeProfile("extra", "{}", 2));
-    TEST_ASSERT_FALSE(FSCom.exists("/prefs/test_vault/extra.json"));
-    TEST_ASSERT_TRUE(s.writeProfile(id, "{\"a\":1}", 7)); // updating an existing one still works
+    char ids[16][32], got[16][32];
+    for (int i = 0; i < 16; i++)
+        snprintf(ids[i], sizeof ids[i], "client-with-a-31-char-name-%04d", i);
+    TEST_ASSERT_TRUE(s.setIds(ids, 16));
+    TEST_ASSERT_EQUAL_size_t(16, s.listIds(got, 16));
+    for (int i = 0; i < 16; i++)
+        TEST_ASSERT_EQUAL_STRING(ids[i], got[i]);
+    TEST_ASSERT_FALSE(s.setIds(ids, 17)); // refused before reading any id
+    TEST_ASSERT_TRUE(s.setIds(ids, 0));
+    TEST_ASSERT_EQUAL_size_t(0, s.listIds(got, 16));
+}
 
-    TEST_ASSERT_TRUE(s.removeProfile("client-with-a-31-char-name-0003"));
-    TEST_ASSERT_EQUAL_size_t(15, s.listIds(ids, 16));
-    TEST_ASSERT_EQUAL_STRING("client-with-a-31-char-name-0002", ids[2]);
-    TEST_ASSERT_EQUAL_STRING("client-with-a-31-char-name-0004", ids[3]);
-    TEST_ASSERT_EQUAL_STRING(id, ids[14]);
+static void test_store_vault_replace_on_files()
+{
+    LittleFsProfileStore s(BASE);
+    openCleanStore(s);
+    ServiceVault v(s);
+    char err[48];
+    TEST_ASSERT_TRUE(v.importEnvelope(kEnv2, strlen(kEnv2), false, err, sizeof err));
+    v.setSeq("f1", 0x11, 5);
+    TEST_ASSERT_TRUE(importClients(v, farmBackup("f2", "!2", "B2") + "," + farmBackup("gateway", "!3", "C"), true, err));
+    TEST_ASSERT_EQUAL_STRING("f2=B2;gw-00000003=C;", vaultSummary(v).c_str());
+    TEST_ASSERT_FALSE(FSCom.exists("/prefs/test_vault/f1.json"));
+    TEST_ASSERT_FALSE(FSCom.exists("/prefs/test_vault/f1.seq"));
     openCleanStore(s);
 }
 
@@ -359,7 +531,15 @@ void setup()
     RUN_TEST(test_store_log_rotates_and_keeps_recent_lines);
     RUN_TEST(test_store_log_reader_yields_nothing_while_buffer_is_busy);
     RUN_TEST(test_store_remove_leaves_no_staged_counters);
-    RUN_TEST(test_store_refuses_a_17th_client_without_orphan_file);
+    RUN_TEST(test_vault_farms_with_the_generic_id_do_not_overwrite_each_other);
+    RUN_TEST(test_vault_profile_saved_under_the_generic_id_is_kept);
+    RUN_TEST(test_vault_explicit_ids_are_kept);
+    RUN_TEST(test_vault_refuses_ids_that_are_paths);
+    RUN_TEST(test_vault_failed_replace_keeps_every_old_client);
+    RUN_TEST(test_vault_import_checks_flash_space_first);
+    RUN_TEST(test_vault_full_can_be_replaced_but_not_extended);
+    RUN_TEST(test_store_list_holds_16_of_the_longest_ids);
+    RUN_TEST(test_store_vault_replace_on_files);
     exit(UNITY_END());
 }
 void loop() {}

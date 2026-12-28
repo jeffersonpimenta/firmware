@@ -313,6 +313,69 @@ static void test_keepLocalCoords()
     TEST_ASSERT_EQUAL_INT32(0, in.lonE7);
 }
 
+// The reset lost the relay pins, and because it saved a normal config the first-boot assistant never came back.
+static void test_factory_reset_keeps_only_the_wiring()
+{
+    IrrigationSettings cur;
+    cur.role = (uint8_t)IrrigationRole::GATEWAY;
+    cur.boundGateway = 0xAABBCCDD;
+    cur.configEpoch = 42;
+    cur.latE7 = -221000000;
+    cur.digitalInMode[0] = InputMode::FOLLOW;
+    cur.localInterlocks[0].saidasValvMask = 1;
+    cur.btnFallbackNode[0] = 0x11;
+    cur.sensores[1].debounceMs = 900;
+    IrrigationSettings wiring; // what must be left
+    wiring.role = IRRIGATION_ROLE_UNSET;
+    for (IrrigationSettings *s : {&cur, &wiring}) {
+        s->numValves = 3;
+        for (int8_t i = 0; i < IrrigationSettings::MAX_VALVES; i++) {
+            s->pinsHbridgeA[i] = i;
+            s->pinsHbridgeB[i] = (int8_t)(10 + i);
+        }
+        s->pinsDigitalIn[3] = 39;
+        s->digitalInActiveLow = 0x0B;
+        s->pinBtn = 0;
+        s->pinLed = 25;
+        s->pinsGpo[0] = 33;
+        s->pinsGpo[1] = 32;
+        s->pinTamper = 37;
+        s->hwFlags = 1;
+        s->pinsRemoteLed[1] = 13;
+        s->sensores[1].pino = 34;
+        s->sensores[1].tipo = 1;
+        s->sensores[1].flags = 1;
+    }
+    IrrigationSettings got = factoryResetSettings(cur);
+    TEST_ASSERT_EQUAL_MEMORY(&wiring, &got, sizeof(got));
+}
+
+static void test_boot_after_reset_waits_for_the_assistant()
+{
+    FSCom.mkdir("/prefs");
+    FSCom.remove("/prefs/irrigation.dat");
+    IrrigationSettings s;
+    bool wasReset = true;
+    TEST_ASSERT_FALSE(loadBootSettings(s, wasReset)); // new board: no file
+    TEST_ASSERT_FALSE(wasReset);
+
+    s.role = (uint8_t)IrrigationRole::GATEWAY;
+    s.pinsGpo[0] = 33;
+    TEST_ASSERT_TRUE(saveIrrigationSettings(factoryResetSettings(s)));
+    IrrigationSettings r;
+    TEST_ASSERT_FALSE(loadBootSettings(r, wasReset));
+    TEST_ASSERT_TRUE(wasReset);
+    TEST_ASSERT_EQUAL_INT8(33, r.pinsGpo[0]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)IrrigationRole::ESTACAO, r.role); // the marker never reaches the module
+
+    r.role = (uint8_t)IrrigationRole::SERVICO; // the assistant saves the chosen role
+    TEST_ASSERT_TRUE(saveIrrigationSettings(r));
+    TEST_ASSERT_TRUE(loadBootSettings(s, wasReset));
+    TEST_ASSERT_FALSE(wasReset);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)IrrigationRole::SERVICO, s.role);
+    FSCom.remove("/prefs/irrigation.dat");
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -336,6 +399,8 @@ void setup()
     RUN_TEST(test_load_recovers_staged_file_left_by_power_loss);
     RUN_TEST(test_save_replaces_existing_file);
     RUN_TEST(test_keepLocalCoords);
+    RUN_TEST(test_factory_reset_keeps_only_the_wiring);
+    RUN_TEST(test_boot_after_reset_waits_for_the_assistant);
     exit(UNITY_END());
 }
 

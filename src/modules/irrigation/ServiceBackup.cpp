@@ -342,16 +342,22 @@ bool validateEnvelope(const char *json, size_t n, char *err, size_t errCap)
 
 // ── Light profile extraction ────────────────────────────────────────────────
 
-static const char *kPresets[] = {"LONG_FAST",  "LONG_SLOW",  "VERY_LONG_SLOW", "MEDIUM_SLOW",
-                                 "MEDIUM_FAST", "SHORT_SLOW", "SHORT_FAST",     "LONG_MODERATE"};
+static const char *kPresets[] = {
+    "LONG_FAST",   "LONG_SLOW",     "VERY_LONG_SLOW", "MEDIUM_SLOW", "MEDIUM_FAST", "SHORT_SLOW",
+    "SHORT_FAST",  "LONG_MODERATE", "SHORT_TURBO",    "LONG_TURBO",  "LITE_FAST",   "LITE_SLOW",
+    "NARROW_FAST", "NARROW_SLOW",   "TINY_FAST",      "TINY_SLOW",   "MEDIUM_TURBO"}; // ordem = enum ModemPreset
+static constexpr uint8_t PRESET_COUNT = sizeof(kPresets) / sizeof(kPresets[0]);
 uint8_t presetFromString(const char *s)
 {
-    for (uint8_t i = 0; i < 8; i++)
+    for (uint8_t i = 0; i < PRESET_COUNT; i++)
         if (strcmp(s, kPresets[i]) == 0)
             return i;
-    return 0;
+    return PRESET_UNKNOWN;
 }
-const char *presetToString(uint8_t p) { return (p < 8) ? kPresets[p] : kPresets[0]; }
+const char *presetToString(uint8_t p)
+{
+    return (p < PRESET_COUNT) ? kPresets[p] : "UNKNOWN";
+}
 
 uint32_t parseNodeHex(const char *s)
 {
@@ -395,14 +401,37 @@ bool extractLight(Slice client, LightProfile &out)
         jsonStr(canal, "nome", out.canalNome, sizeof out.canalNome);
         jsonStr(canal, "psk_b64", out.pskB64, sizeof out.pskB64);
         char pre[24];
-        if (jsonStr(canal, "modem_preset", pre, sizeof pre))
-            out.preset = presetFromString(pre);
+        Slice raw;
+        if (jsonMember(canal.p, canal.n, "modem_preset", raw)) // ausente = LONG_FAST
+            out.preset = jsonStr(canal, "modem_preset", pre, sizeof pre) ? presetFromString(pre) : PRESET_UNKNOWN;
     }
     Slice est;
     if (jsonMember(client.p, client.n, "estacoes", est)) {
         EstCtx c{&out};
         jsonForEachArray(est, &c, estCb);
     }
+    return true;
+}
+
+void farmId(uint32_t gateway, char out[32])
+{
+    snprintf(out, 32, "gw-%08x", (unsigned)gateway);
+}
+
+bool storageId(Slice client, uint32_t genericGw, char out[32])
+{
+    if (!jsonStr(client, "id", out, 32) || out[0] == 0)
+        return false;
+    for (const char *c = out; *c; c++) // vira nome de arquivo e linha do índice
+        if (*c == '/' || *c == '\\' || (unsigned char)*c < 0x20)
+            return false;
+    char s[32];
+    uint32_t gw = jsonStr(client, "gateway", s, sizeof s) ? parseNodeHex(s) : 0;
+    if (gw == 0)
+        return true;
+    farmId(gw, s);
+    if (strcmp(out, GENERIC_ID) == 0 || strcmp(out, s) == 0)
+        strcpy(out, gw == genericGw ? GENERIC_ID : s);
     return true;
 }
 

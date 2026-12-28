@@ -35,68 +35,103 @@ static ProfileRead readText(IProfileStore &store, const char *id, VaultScan &s, 
     return ProfileRead::FOUND;
 }
 
-struct FitCtx {
-    size_t count;
-    const char *err;
+// Importação em heap: as duas listas de ids não cabem folgadas na pilha.
+struct ImportPlan {
+    IProfileStore &store;
+    char oldIds[ServiceVault::MAX_CLIENTS][32];
+    size_t nOld = 0;
+    char ids[ServiceVault::MAX_CLIENTS][32]; // lista depois de importar
+    size_t n = 0;
+    uint32_t genericGw = 0; // ver storageId()
+    size_t addBytes = 0;    // perfis novos
+    size_t swapBytes = 0;   // maior perfil regravado: o antigo só sai depois do rename
+    const char *err = nullptr;
+    char head[512]; // começo do perfil GENERIC_ID, até "gateway"
+    explicit ImportPlan(IProfileStore &s) : store(s) {}
 };
-static bool fitClientCb(void *c, Slice cl)
+
+static bool hasId(const char (*ids)[32], size_t n, const char *id)
 {
-    auto *f = (FitCtx *)c;
-    if (cl.n > ServiceVault::PROFILE_MAX)
-        f->err = "client too large";
-    else if (++f->count > ServiceVault::MAX_CLIENTS)
-        f->err = "too many clients";
-    return !f->err;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(ids[i], id) == 0)
+            return true;
+    return false;
 }
 
-struct ImportCtx {
-    IProfileStore *store;
-    char err[48];
-    bool ok;
-};
-static bool importClientCb(void *c, Slice cl)
+static bool planClientCb(void *c, Slice cl)
 {
-    auto *ic = (ImportCtx *)c;
+    auto *p = (ImportPlan *)c;
     char id[32];
-    if (!jsonStr(cl, "id", id, sizeof id) || id[0] == 0) {
-        ic->ok = false;
-        strcpy(ic->err, "client missing id");
-        return false;
+    if (cl.n > ServiceVault::PROFILE_MAX)
+        p->err = "client too large";
+    else if (!storageId(cl, p->genericGw, id))
+        p->err = "id de cliente ausente ou invalido";
+    else {
+        const size_t flash = (cl.n / 4096 + 1) * 4096; // blocos do LittleFS
+        if (hasId(p->oldIds, p->nOld, id))
+            p->swapBytes = flash > p->swapBytes ? flash : p->swapBytes;
+        else
+            p->addBytes += flash;
+        if (!hasId(p->ids, p->n, id)) {
+            if (p->n == ServiceVault::MAX_CLIENTS)
+                p->err = "too many clients";
+            else
+                strcpy(p->ids[p->n++], id);
+        }
     }
-    if (!ic->store->writeProfile(id, cl.p, cl.n)) {
-        ic->ok = false;
-        strcpy(ic->err, "store write failed");
-        return false;
+    return !p->err;
+}
+
+static bool writeClientCb(void *c, Slice cl)
+{
+    auto *p = (ImportPlan *)c;
+    char id[32];
+    if (!storageId(cl, p->genericGw, id) || !p->store.writeProfile(id, cl.p, cl.n))
+        p->err = "store write failed";
+    return !p->err;
+}
+
+static const char *runImport(ImportPlan &p, const char *json, size_t n, bool replace)
+{
+    p.nOld = p.store.listIds(p.oldIds, ServiceVault::MAX_CLIENTS);
+    size_t got = 0;
+    if (hasId(p.oldIds, p.nOld, GENERIC_ID) && p.store.readProfile(GENERIC_ID, p.head, sizeof p.head, got)) {
+        char gw[16];
+        if (jsonStr(Slice{p.head, got}, "gateway", gw, sizeof gw))
+            p.genericGw = parseNodeHex(gw);
     }
-    return true;
+    if (!replace) {
+        memcpy(p.ids, p.oldIds, sizeof p.ids);
+        p.n = p.nOld;
+    }
+    envelopeForEachClient(json, n, &p, planClientCb);
+    if (!p.err && p.addBytes + p.swapBytes + 2 * 4096 > p.store.freeBytes()) // +2: índice e diretório
+        p.err = "sem espaco na flash; o cofre nao mudou";
+    if (p.err)
+        return p.err; // nada foi tocado
+    envelopeForEachClient(json, n, &p, writeClientCb);
+    if (!p.err && !p.store.setIds(p.ids, p.n))
+        p.err = "store write failed";
+    // Só agora se apaga: os que saíram do cofre ou, se falhou, os novos que não chegaram a entrar.
+    const auto *drop = p.err ? p.ids : p.oldIds, *keep = p.err ? p.oldIds : p.ids;
+    const size_t nDrop = p.err ? p.n : p.nOld, nKeep = p.err ? p.nOld : p.n;
+    for (size_t i = 0; i < nDrop; i++)
+        if (!hasId(keep, nKeep, drop[i]))
+            p.store.removeProfile(drop[i]);
+    return p.err;
 }
 
 bool ServiceVault::importEnvelope(const char *json, size_t n, bool replace, char *err, size_t errCap)
 {
     if (!validateEnvelope(json, n, err, errCap))
         return false;
-    FitCtx fit{0, nullptr};
-    envelopeForEachClient(json, n, &fit, fitClientCb);
-    if (fit.err) { // antes do replace: recusar não pode custar o cofre atual
-        if (errCap) {
-            strncpy(err, fit.err, errCap - 1);
-            err[errCap - 1] = 0;
-        }
-        return false;
-    }
-    if (replace) {
-        char ids[MAX_CLIENTS][32];
-        size_t k = store.listIds(ids, MAX_CLIENTS);
-        for (size_t i = 0; i < k; i++)
-            store.removeProfile(ids[i]);
-    }
-    ImportCtx ic{&store, "", true};
-    envelopeForEachClient(json, n, &ic, importClientCb);
-    if (!ic.ok && errCap) {
-        strncpy(err, ic.err, errCap - 1);
+    std::unique_ptr<ImportPlan> plan(new (std::nothrow) ImportPlan(store));
+    const char *why = plan ? runImport(*plan, json, n, replace) : "no RAM";
+    if (why && errCap) {
+        strncpy(err, why, errCap - 1);
         err[errCap - 1] = 0;
     }
-    return ic.ok;
+    return !why;
 }
 
 size_t ServiceVault::forEachClient(void *ctx, bool (*cb)(void *, const LightProfile &), bool *ok)
@@ -112,6 +147,7 @@ size_t ServiceVault::forEachClient(void *ctx, bool (*cb)(void *, const LightProf
         size_t n;
         if (readText(store, s->ids[i], *s, n) != ProfileRead::FOUND || !extractLight(Slice{s->text, n}, s->light))
             continue;
+        strcpy(s->light.id, s->ids[i]); // vale o id do cofre; o do backup pode ser GENERIC_ID
         visited++;
         if (!cb(ctx, s->light))
             break;

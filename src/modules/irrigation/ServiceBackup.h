@@ -46,10 +46,18 @@ struct LightProfile {
     LightStation estacoes[16];
     uint8_t estacaoCount = 0;
 };
-uint8_t presetFromString(const char *s); // "LONG_FAST"→0…; default LONG_FAST(0)
-const char *presetToString(uint8_t p);
+constexpr uint8_t PRESET_UNKNOWN = 0xFF; // nome que este firmware não conhece: a troca de rede é recusada
+uint8_t presetFromString(const char *s); // "LONG_FAST"→0…; PRESET_UNKNOWN se não existe
+const char *presetToString(uint8_t p);   // "UNKNOWN" se não existe
 uint32_t parseNodeHex(const char *s); // "!a1b2c3d4"→0xa1b2c3d4; leading '!' optional
 bool extractLight(Slice client, LightProfile &out);
+
+// Id do cliente no cofre. Backups antigos trazem todos GENERIC_ID, e uma fazenda sobrescrevia a outra.
+constexpr const char *GENERIC_ID = "gateway";
+void farmId(uint32_t gateway, char out[32]); // "gw-a1b2c3d4"
+// Id sob o qual guardar `client`: o escrito pelo operador, ou o da fazenda. `genericGw` = gateway do perfil que
+// já está no cofre com GENERIC_ID (0 = nenhum): a mesma fazenda continua a atualizar esse perfil.
+bool storageId(Slice client, uint32_t genericGw, char out[32]);
 
 // ── §5.5 client backup assembly (glue builds sub-arrays via IrrigationWeb::build*) ──
 struct BackupSource {

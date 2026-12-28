@@ -65,7 +65,7 @@ static void hSvcSelect(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->svcPortalSelect(id)) {
-        sendJson(res, "{\"errors\":[\"cliente inexistente ou PSK invalida\"]}", 400);
+        sendJson(res, "{\"errors\":[\"cliente inexistente, ou com PSK ou preset de radio que este firmware nao conhece\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true,\"rebooting\":true}", 202); // re-tune + reboot em 3 s

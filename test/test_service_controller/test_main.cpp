@@ -46,6 +46,19 @@ static void test_channelFromProfile_bad_psk_not_ok()
     TEST_ASSERT_FALSE(r.ok);
 }
 
+// Tuning to a guessed preset would silently cut the service device off the farm.
+static void test_channelFromProfile_refuses_unknown_preset()
+{
+    IrrigationService::LightProfile p{};
+    strcpy(p.canalNome, "c");
+    strcpy(p.pskB64, "1PG7Og==");
+    p.preset = 8; // SHORT_TURBO
+    TEST_ASSERT_TRUE(channelFromProfile(p).ok);
+    TEST_ASSERT_EQUAL_UINT8(8, channelFromProfile(p).preset);
+    p.preset = IrrigationService::PRESET_UNKNOWN;
+    TEST_ASSERT_FALSE(channelFromProfile(p).ok);
+}
+
 static void test_route_via_gateway_when_reachable()
 {
     RouteDecision d = decideConfigRoute(true, 17);
@@ -154,6 +167,7 @@ void setup()
     RUN_TEST(test_channelFromProfile_decodes);
     RUN_TEST(test_channelFromProfile_clamps_long_name);
     RUN_TEST(test_channelFromProfile_bad_psk_not_ok);
+    RUN_TEST(test_channelFromProfile_refuses_unknown_preset);
     RUN_TEST(test_route_via_gateway_when_reachable);
     RUN_TEST(test_route_direct_bumps_epoch);
     RUN_TEST(test_resync_helpers);

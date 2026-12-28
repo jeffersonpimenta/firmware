@@ -575,7 +575,7 @@ $("sis-reboot-btn").onclick = () => confirmBox("sis-reset-confirm", "O nó fica 
   const r = await cmd($("sis-reboot-btn"), "Reiniciando o nó.", "O nó não reiniciou", "/api/node/node/reboot");
   if (r.ok) sisNote("sis-note", "Reiniciando. Reconecte ao Wi-Fi do nó em cerca de 10 s.");
 }, true);
-$("sis-reset-btn").onclick = () => confirmBox("sis-reset-confirm", "Apaga a chave da rede, o vínculo com o gateway e toda a configuração. O nó volta ao assistente de 1º acesso. Não dá para desfazer.", "Apagar tudo", async () => {
+$("sis-reset-btn").onclick = () => confirmBox("sis-reset-confirm", "Apaga o papel do nó, o vínculo com o gateway, o Wi-Fi, o fuso horário, as estações, zonas, programas e regras, e o registro de eventos. A chave da rede volta à de fábrica. Só ficam os pinos da placa e o número do nó. O nó volta ao assistente de 1º acesso. Não dá para desfazer.", "Apagar tudo", async () => {
   const r = await cmd($("sis-reset-btn"), "Reset de fábrica iniciado.", "O reset não foi feito", "/api/node/node/reset");
   if (r.ok) sisNote("sis-note", "Configuração apagada. O nó está reiniciando; reconecte ao Wi-Fi dele para configurar de novo.");
 });
@@ -617,7 +617,7 @@ async function loadClients() {
   if (!ok || !Array.isArray(body.clients)) return loadFailed(el);
   clients = body.clients;
   loaded(el, clients.map((c, i) => `<div class="fp-node"><div class="hd"><div><div class="fp-nm">${esc(c.nome || c.id)}</div>
-      <div class="meta">canal ${esc(c.canal || "—")} · ${esc(c.estacoes || 0)} ${c.estacoes === 1 ? "estação" : "estações"}</div></div>
+      <div class="meta">canal ${esc(c.canal || "—")} · gateway ${c.gateway ? nodeHex(c.gateway) : "—"} · ${esc(c.estacoes || 0)} ${c.estacoes === 1 ? "estação" : "estações"}</div></div>
       ${c.active ? '<span class="fp-badge-green">Ativo</span>' : `<button type="button" data-client="${i}">Selecionar</button>`}</div></div>`).join("")
     || muted("nenhum cliente no cofre"));
 }

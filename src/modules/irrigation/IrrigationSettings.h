@@ -225,3 +225,10 @@ bool migrateIrrigationSettings(const uint8_t *raw, size_t n, IrrigationSettings 
 // false = arquivo ausente/corrompido; `s` fica com os defaults acima.
 bool loadIrrigationSettings(IrrigationSettings &s);
 bool saveIrrigationSettings(const IrrigationSettings &s);
+
+// Valor de `role` que o reset de fábrica grava: do arquivo só valem os pinos, e o nó espera o assistente de 1º boot.
+constexpr uint8_t IRRIGATION_ROLE_UNSET = 0xFF;
+// O que fica depois do reset de fábrica: as ligações elétricas da placa; o resto volta ao padrão.
+IrrigationSettings factoryResetSettings(const IrrigationSettings &cur);
+// Config do boot. false = nó ainda sem papel; `wasReset` = foi o reset de fábrica, e `s` traz os pinos que ele manteve.
+bool loadBootSettings(IrrigationSettings &s, bool &wasReset);

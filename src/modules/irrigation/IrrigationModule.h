@@ -289,7 +289,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
 
     FlashWriter flashWriter;
     BatteryCutoff batteryCutoff;
-    bool factoryResetDone = false; // não regravar o mini-log que o reset acabou de apagar
+    bool factoryResetDone = false; // reset feito, à espera do reboot: o módulo fica parado
     int persistAll(void *);
     CallbackObserver<IrrigationModule, void *> rebootObserver{this, &IrrigationModule::persistAll};
     CallbackObserver<IrrigationModule, void *> deepSleepObserver{this, &IrrigationModule::persistAll};
@@ -355,6 +355,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void gwRefreshFallbackRoutes(bool pushNow); // após mexer em zona, grupo ou associação
     void commitPairing();
     void factoryReset();
+    void eraseFarmFiles();
     void logFarmKey(); // dumps primary PSK as base64 to serial (spec §11.2)
     void sendEvento(uint8_t code, uint32_t arg = 0);
     void refreshLedMode(); // call at end of runOnce
@@ -453,6 +454,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void noteGatewayLink(int8_t snrQ, int16_t rssi);
     bool safeMode = false;
     bool provisioned = false; // false = nó de fábrica (sem config salva no boot) → wizard de 1º boot (§6)
+    bool awaitingSetup = false; // boot logo após um reset de fábrica: só o assistente ou o pareamento configuram o nó
     // Janela de acesso (Portal AP + BLE) nos nós de campo — spec 2026-08-11.
     bool bleReleasedThisBoot = false; // BLE já foi liberado (RAM) nesta sessão; release é sticky até reboot.
     bool apWasUp = false;             // nível anterior de portal.apShouldBeUp() p/ detectar a borda OPEN->CLOSED.

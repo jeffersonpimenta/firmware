@@ -29,23 +29,6 @@ static void joinPath(char *dst, size_t cap, const char *base, const char *id, co
     snprintf(dst, cap, "%s/%s%s", base, id, ext);
 }
 
-// Texto do índice montado no próprio array: cada linha cabe nos 32 bytes da sua entrada, sem segundo buffer.
-static size_t packIndex(char (*ids)[32], size_t k, const char *skip)
-{
-    char *out = reinterpret_cast<char *>(ids);
-    size_t o = 0;
-    for (size_t i = 0; i < k; i++) {
-        const char *id = out + i * 32;
-        if (skip && strcmp(id, skip) == 0)
-            continue;
-        size_t len = strlen(id);
-        memmove(out + o, id, len);
-        out[o + len] = '\n';
-        o += len + 1;
-    }
-    return o;
-}
-
 // Últimos `cap` bytes do arquivo; cut = começou no meio. Chamar com o spiLock retido.
 static size_t readTailLocked(const char *path, char *dst, size_t cap, bool &cut)
 {
@@ -123,17 +106,29 @@ bool LittleFsProfileStore::writeProfile(const char *id, const char *buf, size_t 
 #ifdef FSCom
     char path[80];
     joinPath(path, sizeof path, base_, id, ".json");
-    if (!fsWrite(path, buf, n))
-        return false;
-    if (!indexAdd(id)) { // fora do índice o arquivo ficaria órfão na flash
-        concurrency::LockGuard g(spiLock);
-        FSCom.remove(path);
-        return false;
-    }
-    return true;
+    return fsWrite(path, buf, n);
 #else
     (void)id;
     (void)buf;
+    (void)n;
+    return false;
+#endif
+}
+
+bool LittleFsProfileStore::setIds(const char (*ids)[32], size_t n)
+{
+#ifdef FSCom
+    if (n > MAX_IDS)
+        return false;
+    char buf[MAX_IDS * 32];
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++)
+        o += (size_t)snprintf(buf + o, sizeof buf - o, "%.31s\n", ids[i]); // o último '\n' pode dar lugar ao NUL
+    char idx[64];
+    joinPath(idx, sizeof idx, base_, "index", "");
+    return fsWrite(idx, buf, o < sizeof buf ? o : sizeof buf - 1);
+#else
+    (void)ids;
     (void)n;
     return false;
 #endif
@@ -151,11 +146,21 @@ bool LittleFsProfileStore::removeProfile(const char *id)
         if (FSCom.exists(path))
             FSCom.remove(path);
     }
-    indexRemove(id);
     return true;
 #else
     (void)id;
     return false;
+#endif
+}
+
+size_t LittleFsProfileStore::freeBytes()
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    size_t total = fsTotalBytes(), used = fsUsedBytes();
+    return total > used ? total - used : 0;
+#else
+    return 0;
 #endif
 }
 
@@ -299,41 +304,5 @@ void LittleFsProfileStore::LogReader::forEachLine(size_t maxLines, void *ctx, vo
     (void)maxLines;
     (void)ctx;
     (void)cb;
-#endif
-}
-
-bool LittleFsProfileStore::indexAdd(const char *id)
-{
-#ifdef FSCom
-    char ids[MAX_IDS][32];
-    size_t k = listIds(ids, MAX_IDS);
-    for (size_t i = 0; i < k; i++)
-        if (strcmp(ids[i], id) == 0)
-            return true; // already present
-    if (k == MAX_IDS)
-        return false;
-    strncpy(ids[k], id, 31);
-    ids[k][31] = 0;
-    char idx[64];
-    joinPath(idx, sizeof idx, base_, "index", "");
-    size_t n = packIndex(ids, k + 1, nullptr);
-    return fsWrite(idx, ids, n);
-#else
-    (void)id;
-    return false;
-#endif
-}
-
-void LittleFsProfileStore::indexRemove(const char *id)
-{
-#ifdef FSCom
-    char ids[MAX_IDS][32];
-    size_t k = listIds(ids, MAX_IDS);
-    char idx[64];
-    joinPath(idx, sizeof idx, base_, "index", "");
-    size_t n = packIndex(ids, k, id);
-    fsWrite(idx, ids, n);
-#else
-    (void)id;
 #endif
 }
