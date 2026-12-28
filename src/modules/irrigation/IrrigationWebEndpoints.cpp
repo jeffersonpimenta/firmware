@@ -882,7 +882,7 @@ static void hRemoteCommand(HTTPRequest *req, HTTPResponse *res)
     char body[128];
     size_t nb = readBody(req, body, sizeof(body));
     if (!irrigationModule->remoteRunCommand(body, nb)) {
-        sendJson(res, "{\"errors\":[\"zona inexistente ou comando inválido\"]}", 400);
+        sendJson(res, "{\"errors\":[\"comando inválido, zona inexistente ou recusada (intertravamento ou limite)\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");

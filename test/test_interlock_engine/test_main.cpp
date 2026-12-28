@@ -323,6 +323,30 @@ static void test_output_verdict_reports_the_zone_when_free()
     TEST_ASSERT_EQUAL_UINT8(7, zoneId);
 }
 
+// A button got OK for a zone whose group pump was interlocked: only the zone's own verdict was checked.
+static void test_open_is_blocked_by_the_zone_or_its_pump()
+{
+    InterlockTable tbl;
+    InterlockRule r;
+    r.id = 1;
+    r.tipo = IL_SENSOR;
+    r.node = 0xAA;
+    r.condicao = COND_ATIVO;
+    r.acao = ACAO_BLOQUEAR_ABERTURA;
+    r.zoneIds[0] = 9; // the pump
+    tbl.upsert(r);
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, true, 0};
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_TRUE(eng.openBlocked(4, 9));
+    TEST_ASSERT_TRUE(eng.openBlocked(9, 0));
+    TEST_ASSERT_FALSE(eng.openBlocked(4, 0)); // group without a pump
+    TEST_ASSERT_FALSE(eng.openBlocked(4, 8));
+    s.active = false;
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_FALSE(eng.openBlocked(4, 9));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -348,6 +372,7 @@ void setup()
     RUN_TEST(test_stale_deadline_follows_station_settings);
     RUN_TEST(test_output_verdict_finds_the_blocked_zone_behind_an_output);
     RUN_TEST(test_output_verdict_reports_the_zone_when_free);
+    RUN_TEST(test_open_is_blocked_by_the_zone_or_its_pump);
     exit(UNITY_END());
 }
 void loop() {}

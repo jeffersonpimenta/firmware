@@ -506,6 +506,16 @@ bool HydraulicGroupEngine::pumpOn(uint8_t groupId) const
     return rt[groupId - 1].pump;
 }
 
+bool HydraulicGroupEngine::wants(uint8_t groupId, uint8_t zoneId) const
+{
+    if (groupId < 1 || groupId > MAX_GROUPS || zoneId == 0)
+        return false;
+    for (const auto &z : rt[groupId - 1].zones)
+        if (z.zoneId == zoneId)
+            return z.wanted;
+    return false;
+}
+
 uint8_t HydraulicGroupEngine::currentZone(uint8_t groupId) const
 {
     if (groupId < 1 || groupId > MAX_GROUPS)

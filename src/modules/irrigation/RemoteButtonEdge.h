@@ -44,6 +44,21 @@ inline uint8_t resolveRemoteAction(uint8_t action, bool isOpen)
     return isOpen ? 0u : 1u; // RT_ACTION_TOGGLE: inverte
 }
 
+// Resultado de um gatilho com várias zonas: uma recusa basta para não haver OK.
+struct RemoteFireResult {
+    uint8_t firstZone = 0;
+    bool refused = false;
+    void add(uint8_t zoneId, bool accepted)
+    {
+        if (!accepted)
+            refused = true;
+        else if (firstZone == 0)
+            firstZone = zoneId;
+    }
+    // Zona cuja resposta confirma o acionamento; 0 = falha.
+    uint8_t confirmZone() const { return refused ? 0 : firstZone; }
+};
+
 // Resposta do gateway a um gatilho. NACK também cancela o fallback da estação: uma recusa não pode ser contornada.
 inline uint8_t remoteTriggerReason(bool assigned, bool fired)
 {

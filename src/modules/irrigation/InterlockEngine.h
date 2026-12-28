@@ -55,6 +55,11 @@ class InterlockEngine {
     uint8_t evaluate(const InterlockTable &tbl, const SensorSnapshot *snaps, size_t nSnaps);
     // Veredito p/ uma zona, após evaluate().
     ZoneVerdict zoneVerdict(uint8_t zoneId) const;
+    // Abrir a zona seria em vão: ela ou a bomba do seu grupo está bloqueada. pumpZoneId 0 = sem bomba.
+    bool openBlocked(uint8_t zoneId, uint8_t pumpZoneId) const
+    {
+        return zoneVerdict(zoneId).bloqueada || (pumpZoneId != 0 && zoneVerdict(pumpZoneId).bloqueada);
+    }
     // Veredito p/ uma saída física (pulso, portal). zoneId = zona que a usa (a bloqueada, se houver); 0 = nenhuma,
     // e aí só valem as regras de "todas as zonas".
     ZoneVerdict outputVerdict(const ZoneTable &zones, uint32_t node, uint8_t tipo, uint8_t index, uint8_t &zoneId) const;

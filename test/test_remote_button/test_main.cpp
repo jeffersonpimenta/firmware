@@ -60,6 +60,28 @@ static void test_every_trigger_outcome_has_an_answer()
     TEST_ASSERT_EQUAL_UINT8(IrrigationProto::REASON_INVALID_ID, remoteTriggerReason(false, false));
 }
 
+// One button may act on several zones. Any accepted zone used to be enough for OK, hiding the blocked one.
+static void test_partly_refused_trigger_is_not_ok()
+{
+    RemoteFireResult none;
+    TEST_ASSERT_EQUAL_UINT8(0, none.confirmZone());
+
+    RemoteFireResult all;
+    all.add(4, true);
+    all.add(5, true);
+    TEST_ASSERT_EQUAL_UINT8(4, all.confirmZone());
+
+    RemoteFireResult lastRefused;
+    lastRefused.add(4, true);
+    lastRefused.add(5, false);
+    TEST_ASSERT_EQUAL_UINT8(0, lastRefused.confirmZone());
+
+    RemoteFireResult firstRefused;
+    firstRefused.add(4, false);
+    firstRefused.add(5, true);
+    TEST_ASSERT_EQUAL_UINT8(0, firstRefused.confirmZone());
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -70,6 +92,7 @@ void setup()
     RUN_TEST(test_compileFallbackRoute_old_fw_is_empty);
     RUN_TEST(test_compileFallbackRoute_gpo_kind);
     RUN_TEST(test_every_trigger_outcome_has_an_answer);
+    RUN_TEST(test_partly_refused_trigger_is_not_ok);
     exit(UNITY_END());
 }
 

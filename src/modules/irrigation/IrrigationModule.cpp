@@ -4351,8 +4351,7 @@ bool IrrigationModule::routeZoneToGroup(uint8_t zoneId, bool open, uint16_t dura
         return false; // zona livre — chamador segue caminho direto/OpenGate
     if (open) {
         // Intertravamento: zona ou bomba bloqueada não entra no desejado (mesma política do scheduler).
-        if (gateway.interlockEngine.zoneVerdict(zoneId).bloqueada ||
-            (hg->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(hg->bombaZoneId).bloqueada)) {
+        if (gateway.interlockEngine.openBlocked(zoneId, hg->bombaZoneId)) {
             const Zone *z = gateway.zones.byId(zoneId);
             auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, zoneId,
                        AuditResult::NACK, z ? z->node : 0);
@@ -4449,9 +4448,14 @@ void IrrigationModule::gwTick()
                     // reabri-la no próximo tick (wanted ainda true), quicando o intertravamento.
                     const HydraulicGroup *hg = gateway.groups.byZone(z->id);
                     if (hg) {
+                        if (gateway.groupEngine.wants(hg->id, z->id))
+                            resolveZoneFeedback(z->id, false); // senão o ACK do FECHAR confirmaria o botão que abriu
                         gateway.groupEngine.setDesired(hg->id, z->id, false, 0);
                         gateway.groupEngine.skipBridge(hg->id); // última zona: não segura a válvula pelo tempo mínimo
                     } else {
+                        uint8_t pendZone = 0, pendAction = 0;
+                        if (gateway.tracker.pendingFor(z->node, z->index, z->tipo, pendZone, pendAction) && pendAction == 1)
+                            resolveZoneFeedback(pendZone, false);
                         // Borda de subida: envia FECHAR direto (zona não agrupada).
                         if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, INTERLOCK_CLOSE_ATTEMPTS))
                             continue; // nada foi enviado: a borda segue aberta e o próximo tick tenta de novo
@@ -4578,9 +4582,14 @@ void IrrigationModule::gwTick()
     // --- Fase 7a: motor de grupos hidráulicos ---
     {
         for (size_t i = 0; i < gateway.groups.count(); i++)
-            if (const HydraulicGroup *hg = gateway.groups.groupAt(i))
-                gateway.groupEngine.setPumpBlocked(hg->id, hg->bombaZoneId != 0 &&
-                                                               gateway.interlockEngine.zoneVerdict(hg->bombaZoneId).bloqueada);
+            if (const HydraulicGroup *hg = gateway.groups.groupAt(i)) {
+                const bool blocked = hg->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(hg->bombaZoneId).bloqueada;
+                gateway.groupEngine.setPumpBlocked(hg->id, blocked);
+                // O tick() abaixo desiste destes pedidos: o botão do gateway que ainda esperava recebe FALHA.
+                for (uint8_t k = 0; blocked && k < hg->zoneCount && k < 8; k++)
+                    if (gateway.groupEngine.wants(hg->id, hg->zoneIds[k]))
+                        resolveZoneFeedback(hg->zoneIds[k], false);
+            }
         GroupEmit emits[HydraulicGroupEngine::MAX_GROUPS * 2];
         size_t ne = gateway.groupEngine.tick(gateway.groups, gateway.zones, millis(), emits,
                                              sizeof(emits) / sizeof(emits[0]));
@@ -5287,10 +5296,8 @@ void IrrigationModule::handleRemoteLed(const meshtastic_MeshPacket &mp, const Ir
     IrrigationProto::RemoteLed rl;
     if (!decodeRemoteLed(mp.decoded.payload.bytes, mp.decoded.payload.size, rl))
         return;
-    // O gateway confirmou o comando (estado real já está na zona); sinaliza no LED de status.
-    beginCmdFeedback(LedPatternController::Mode::CMD_OK);
-    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
-        _fallback.clear(i);
+    // É só estado das zonas, mudado por qualquer origem: quem diz OK ou FALHA ao botão é o ACK/NACK do gatilho.
+    _fallback.cancelDirect();
 }
 
 // ---------------------------------------------------------------------------
@@ -5332,8 +5339,9 @@ bool IrrigationModule::gwRunCommandOpen(uint8_t zoneId)
     const Zone *z = gateway.zones.byId(zoneId);
     if (!z || safeMode)
         return false;
-    // Zona de grupo não disputa vaga: quem a admite é o motor.
-    if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada || (!gateway.groups.byZone(z->id) && !gwHasOpenSlot(*z))) {
+    // Zona de grupo não disputa vaga: quem a admite é o motor. Bomba bloqueada recusa já aqui, para o botão ver FALHA.
+    const HydraulicGroup *hg = gateway.groups.byZone(z->id);
+    if (gateway.interlockEngine.openBlocked(z->id, hg ? hg->bombaZoneId : 0) || (!hg && !gwHasOpenSlot(*z))) {
         auditEvent(AuditOrigin::MODO_REMOTO, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
         return false;
     }
@@ -5370,7 +5378,7 @@ uint8_t IrrigationModule::gwRemoteWouldOpen(uint32_t node, uint8_t inputIdx, uin
 
 uint8_t IrrigationModule::gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t action)
 {
-    uint8_t firstZone = 0;
+    RemoteFireResult result;
     const RemoteAssoc *hits[RemoteButtonTable::MAX];
     size_t k = gateway.remoteButtons.findByTrigger(node, inputIdx, hits, RemoteButtonTable::MAX);
     for (size_t i = 0; i < k; i++) {
@@ -5381,11 +5389,10 @@ uint8_t IrrigationModule::gwFireRemote(uint32_t node, uint8_t inputIdx, uint8_t 
             continue;
         uint8_t act = resolveRemoteAction(action, gwZoneIsOpen(a->targetZoneId));
         bool sent = (act == 1) ? gwRunCommandOpen(a->targetZoneId) : gwRunCommandClose(a->targetZoneId);
-        if (sent && firstZone == 0)
-            firstZone = a->targetZoneId;
+        result.add(a->targetZoneId, sent);
         gwPushRemoteLed();
     }
-    return firstZone;
+    return result.confirmZone();
 }
 
 // ---------------------------------------------------------------------------
@@ -5713,12 +5720,9 @@ bool IrrigationModule::gwRunRemoteCommand(uint8_t targetZoneId)
     if (!gateway.zones.byId(targetZoneId))
         return false;
     bool on = gwZoneIsOpen(targetZoneId);
-    if (remoteToggleAction(on) == 1)
-        gwRunCommandOpen(targetZoneId);
-    else
-        gwRunCommandClose(targetZoneId);
+    const bool sent = remoteToggleAction(on) == 1 ? gwRunCommandOpen(targetZoneId) : gwRunCommandClose(targetZoneId);
     gwPushRemoteLed();
-    return true;
+    return sent;
 }
 
 // ---------------------------------------------------------------------------
