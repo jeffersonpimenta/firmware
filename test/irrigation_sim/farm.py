@@ -28,6 +28,9 @@ MAX_PULSE_MS = 600
 PUBLIC_KHZ = 919_875  # LongFast in region ANZ
 HARD_LIMIT_S = 120 * 60 + 30  # firmware ceiling for any output
 
+# Status observers call a method of a base class of the same object: valid, and printing that report leaks in the sanitizer
+UBSAN_SKIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ubsan.supp")
+
 ESTACAO, GATEWAY, REPETIDOR, SERVICO = range(4)
 
 
@@ -59,7 +62,7 @@ class Node:
         os.makedirs(self.dir, exist_ok=True)
         env = dict(os.environ, IRRIGATION_SIM_FD=str(theirs.fileno()), IRRIGATION_SIM_VBAT=str(self.vbat),
                    IRRIGATION_SIM_MILLIS=str(self.millis),
-                   ASAN_OPTIONS="exitcode=98:detect_leaks=1:abort_on_error=0", UBSAN_OPTIONS="print_stacktrace=1")
+                   ASAN_OPTIONS="exitcode=98:detect_leaks=1:abort_on_error=0", UBSAN_OPTIONS=f"print_stacktrace=1:suppressions={UBSAN_SKIP}")
         self.log = open(self.dir + ".log", "ab")
         self.proc = subprocess.Popen(
             [self.farm.program, "-s", "-d", self.dir, "-h", "0242AC00%04X" % (self.index + 1), "-p", str(4500 + self.index)],

@@ -21,8 +21,11 @@
 
 #if defined(__SANITIZE_ADDRESS__)
 #define SIM_ASAN 1
-#include <sanitizer/allocator_interface.h>
 #include <sanitizer/lsan_interface.h>
+extern "C" { // GCC has the functions but not their header, <sanitizer/allocator_interface.h>
+size_t __sanitizer_get_current_allocated_bytes(void);
+size_t __sanitizer_get_heap_size(void);
+}
 #else
 #define SIM_ASAN 0
 #endif
