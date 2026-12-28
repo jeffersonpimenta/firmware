@@ -1305,8 +1305,8 @@ static bool sliceToBuf(Slice e, char *buf, size_t cap)
     return true;
 }
 
-const char *const SECTION_KEYS[SEC_COUNT] = {"zonas",  "programas",     "intertravamentos", "grupos",
-                                             "niveis", "remoteButtons", "nomesSensores",    "regrasClima"};
+const char *const SECTION_KEYS[SEC_COUNT] = {"zonas",         "programas",     "intertravamentos", "grupos", "niveis",
+                                             "remoteButtons", "nomesSensores", "regrasClima",      "clima",  "entradas"};
 
 // Um addXxx por tabela: lê o elemento e o insere. false = inválido, id repetido ou tabela cheia.
 bool addZone(ConfigTables &t, const char *e, size_t n)
@@ -1370,6 +1370,44 @@ bool addWeatherRule(ConfigTables &t, const char *e, size_t n)
     return t.weather.upsert(p.rule);
 }
 
+bool addWeatherConfig(ConfigTables &t, const char *e, size_t n)
+{
+    if (t.weatherCfg.ok)
+        return false; // a seção tem um item só
+    t.weatherCfg = parseWeatherConfig(e, n);
+    return t.weatherCfg.ok;
+}
+struct InputModesCtx {
+    InputConfigEntry &e;
+    uint8_t n = 0;
+    bool ok = true;
+};
+bool inputModeCb(void *v, Slice elem)
+{
+    auto *x = static_cast<InputModesCtx *>(v);
+    x->ok =
+        x->n < IrrigationSettings::MAX_DIGITAL_IN && elem.n == 1 && *elem.p >= '0' && *elem.p <= '0' + (int)InputMode::EDGE_CLOSE;
+    if (x->ok)
+        x->e.modes[x->n++] = (uint8_t)(*elem.p - '0');
+    return x->ok;
+}
+bool addInputConfig(ConfigTables &t, const char *e, size_t n)
+{
+    InputConfigEntry x;
+    InputModesCtx m{x};
+    const Slice obj{e, n};
+    Slice modes;
+    int64_t node = 0, low = 0;
+    if (!IrrigationService::jsonInt(obj, "node", node) || node < 1 || node > 0xFFFFFFFFLL ||
+        !IrrigationService::jsonInt(obj, "invertidas", low) || low < 0 || low >= (1 << IrrigationSettings::MAX_DIGITAL_IN) ||
+        !IrrigationService::jsonMember(e, n, "modos", modes) || !IrrigationService::jsonForEachArray(modes, &m, inputModeCb) ||
+        !m.ok || m.n != IrrigationSettings::MAX_DIGITAL_IN)
+        return false;
+    x.node = (uint32_t)node;
+    x.activeLow = (uint8_t)low;
+    return t.inputs.add(x);
+}
+
 struct SectionCtx {
     ConfigTables &t;
     bool (*add)(ConfigTables &, const char *, size_t);
@@ -1423,6 +1461,12 @@ void clearSection(ConfigTables &t, BackupSection s)
         while (const WeatherRule *r = t.weather.ruleAt(0))
             t.weather.removeById(r->id);
         break;
+    case SEC_CLIMA:
+        t.weatherCfg = WeatherConfigParse{};
+        break;
+    case SEC_ENTRADAS:
+        t.inputs.n = 0;
+        break;
     default:
         break;
     }
@@ -1450,7 +1494,7 @@ static bool zoneStillValid(const ZoneTable &cur, const ZoneTable &next, uint8_t 
 
 // Referências cruzadas do conjunto final. Alvos órfãos de intertravamento e clima (versões antigas deixavam o id
 // da zona excluída) são retirados; nas outras tabelas a referência inválida recusa o arquivo.
-static bool checkReferences(const ZoneTable &cur, ConfigTables &t, uint8_t kept, char *err, size_t errCap)
+static bool checkReferences(const ZoneTable &cur, ConfigTables &t, uint16_t kept, char *err, size_t errCap)
 {
     auto isKept = [&](BackupSection s) { return ((kept >> s) & 1u) != 0; };
     auto valid = [&](BackupSection s, uint8_t zoneId, const char *who, unsigned id) {
@@ -1496,6 +1540,17 @@ static bool checkReferences(const ZoneTable &cur, ConfigTables &t, uint8_t kept,
     return true;
 }
 
+bool InputConfigTable::add(const InputConfigEntry &x)
+{
+    for (uint8_t i = 0; i < n; i++)
+        if (e[i].node == x.node)
+            return false;
+    if (n >= MAX)
+        return false;
+    e[n++] = x;
+    return true;
+}
+
 bool importBackupTables(const char *json, size_t len, ConfigTables &t, ImportCounts &out, char *err, size_t errCap)
 {
     out = ImportCounts{};
@@ -1521,12 +1576,13 @@ bool importBackupTables(const char *json, size_t len, ConfigTables &t, ImportCou
         snprintf(err, errCap, "sem memória: tente de novo");
         return false;
     }
-    static bool (*const ADD[SEC_COUNT])(ConfigTables &, const char *, size_t) = {
-        addZone, addProgram, addInterlock, addGroup, addLevel, addRemote, addSensorName, addWeatherRule};
+    static bool (*const ADD[SEC_COUNT])(ConfigTables &, const char *,
+                                        size_t) = {addZone,   addProgram,    addInterlock,   addGroup,         addLevel,
+                                                   addRemote, addSensorName, addWeatherRule, addWeatherConfig, addInputConfig};
     for (uint8_t s = 0; s < SEC_COUNT; s++) {
         Slice arr;
         if (!IrrigationService::jsonMember(config.p, config.n, SECTION_KEYS[s], arr)) {
-            out.kept |= (uint8_t)(1u << s);
+            out.kept |= (uint16_t)(1u << s);
             continue;
         }
         clearSection(t, (BackupSection)s);
@@ -1659,6 +1715,45 @@ size_t buildWeatherStatus(const WeatherStatusCtx &ctx, char *buf, size_t cap)
     w.endArray();
     w.keyBool("anySuppressed", anySup);
     w.endObject();
+    return w.done();
+}
+
+size_t buildWeatherConfig(const WeatherConfig &cfg, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    char t[20];
+    w.beginArray();
+    w.beginObject();
+    // Ligado sem localização (versões antigas deixavam) não consulta nada, e o import recusaria o arquivo por isso.
+    w.keyBool("enabled", cfg.enabled && (cfg.latE7 || cfg.lonE7));
+    fmtE7ToDecimal(t, sizeof(t), cfg.latE7);
+    w.key("lat");
+    w.raw(t);
+    fmtE7ToDecimal(t, sizeof(t), cfg.lonE7);
+    w.key("lon");
+    w.raw(t);
+    w.endObject();
+    w.endArray();
+    return w.done();
+}
+
+size_t buildInputConfigs(const InputConfigTable &tbl, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    w.beginArray();
+    for (uint8_t i = 0; i < tbl.n; i++) {
+        const InputConfigEntry &x = tbl.e[i];
+        w.beginObject();
+        w.keyNum("node", (int64_t)x.node);
+        w.key("modos");
+        w.beginArray();
+        for (uint8_t m : x.modes)
+            w.num(m);
+        w.endArray();
+        w.keyNum("invertidas", x.activeLow);
+        w.endObject();
+    }
+    w.endArray();
     return w.done();
 }
 

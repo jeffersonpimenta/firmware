@@ -165,7 +165,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Fase 8b: backup §5.5 completo (PSK + tabelas) num envelope de 1 cliente, p/ o cofre
     // do device SERVICO / botão de export do painel. GATEWAY-only. → bytes escritos (0 se falhou).
     size_t gwBuildBackup(char *buf, size_t cap);
-    // Sistema restore: substitui as tabelas de config pelas de um envelope de backup (NÃO toca PSK/estações/epoch).
+    // Sistema restore: substitui as tabelas de config pelas de um envelope de backup (NÃO toca PSK nem a lista de estações).
     // Tudo ou nada: valida o arquivo inteiro antes de trocar qualquer tabela. Sucesso: persiste, audita e escreve
     // buildImportResult() em resp. Falha: {ok:false,errors:[...]} em resp, retorna false.
     bool gwImportTables(const char *json, size_t len, char *resp, size_t respCap);
@@ -221,6 +221,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool portalSetCoords(const IrrigationWeb::PortalCoords &c); // persiste settings (coordenada é local, não mexe em epoch)
     // Reaplica um backup JSON neste nó: parse → merge (preserva role/boundGateway) → sobe epoch → avisa gw.
     bool portalRestoreConfig(const char *json, size_t len, uint32_t &newEpochOut);
+    bool savePortalSettings(const IrrigationSettings &s);
     // Wizard de 1º boot (§6): grava o papel escolhido (+ PSK da fazenda se GATEWAY) e reinicia.
     bool portalProvision(const IrrigationWeb::ProvisionReq &r);
     void startBleWindow(uint8_t minutes); // janela BLE sob demanda: grava flag RTC + reboot

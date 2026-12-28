@@ -1,5 +1,6 @@
 #include "Arduino.h"
 #include "TestUtil.h"
+#include "modules/irrigation/IrrigationSettings.h" // localEditEpoch
 #include "modules/irrigation/ServiceBackup.h"
 #include "modules/irrigation/ServiceController.h"
 #include "support/RamProfileStore.h"
@@ -66,11 +67,14 @@ static void test_route_via_gateway_when_reachable()
     TEST_ASSERT_EQUAL_UINT32(0, d.epochToWrite);
 }
 
-static void test_route_direct_bumps_epoch()
+// The gateway numbers its own pending edits one by one. A direct write that also took the next number would look in sync
+// with a gateway holding a different config, and neither side would ever notice.
+static void test_route_direct_never_reuses_a_pending_gateway_epoch()
 {
     RouteDecision d = decideConfigRoute(false, 17);
     TEST_ASSERT_EQUAL_INT((int)ConfigRoute::DIRECT, (int)d.route);
-    TEST_ASSERT_EQUAL_UINT32(18, d.epochToWrite);
+    TEST_ASSERT_GREATER_THAN_UINT32(17 + 100, d.epochToWrite); // 100 edits while the station was out of reach
+    TEST_ASSERT_EQUAL_UINT32(localEditEpoch(17), d.epochToWrite);
 }
 
 static void test_resync_helpers()
@@ -169,7 +173,7 @@ void setup()
     RUN_TEST(test_channelFromProfile_bad_psk_not_ok);
     RUN_TEST(test_channelFromProfile_refuses_unknown_preset);
     RUN_TEST(test_route_via_gateway_when_reachable);
-    RUN_TEST(test_route_direct_bumps_epoch);
+    RUN_TEST(test_route_direct_never_reuses_a_pending_gateway_epoch);
     RUN_TEST(test_resync_helpers);
     RUN_TEST(test_scan_dedupes_by_node);
     RUN_TEST(test_controller_planRetune_finds_client);

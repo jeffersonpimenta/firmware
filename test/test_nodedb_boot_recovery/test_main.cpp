@@ -175,6 +175,24 @@ static void test_healthyReboot_preservesIdentity(void)
     TEST_ASSERT_EQUAL_UINT64(fpBefore, fileFingerprint(configFileName));
 }
 
+// Firmware that frees the BLE radio for WiFi turns bluetooth off in RAM. Any unrelated config save after that used to
+// write the "off" to flash and leave the node without bluetooth for good.
+static void test_bluetoothSuspension_isNeverPersisted(void)
+{
+    TEST_MESSAGE("=== Bluetooth suspended in RAM: a config save keeps it enabled on flash ===");
+    TEST_ASSERT_TRUE(config.bluetooth.enabled);
+    const uint64_t fpBefore = fileFingerprint(configFileName);
+
+    nodeDB->bluetoothSuspended = true;
+    config.bluetooth.enabled = false;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+    TEST_ASSERT_FALSE(config.bluetooth.enabled); // still off for the rest of this boot
+    TEST_ASSERT_EQUAL_UINT64(fpBefore, fileFingerprint(configFileName));
+
+    rebootNodeDB();
+    TEST_ASSERT_TRUE(config.bluetooth.enabled);
+}
+
 // --- Degraded boot: present-but-undecodable config ---
 
 static void test_corruptConfig_freezesIdentity_leavesFileUntouched(void)
@@ -387,6 +405,7 @@ NBR_TEST_ENTRY void setup()
     printf("\n=== Healthy-boot identity ===\n");
     RUN_TEST(test_firstBoot_establishesKeyedIdentity);
     RUN_TEST(test_healthyReboot_preservesIdentity);
+    RUN_TEST(test_bluetoothSuspension_isNeverPersisted);
 
     printf("\n=== Degraded boot (corrupt config) ===\n");
     RUN_TEST(test_corruptConfig_freezesIdentity_leavesFileUntouched);

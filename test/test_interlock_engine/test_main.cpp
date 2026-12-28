@@ -3,6 +3,7 @@
 #include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/InterlockEngine.h"
 #include "modules/irrigation/InterlockTable.h"
+#include <string.h>
 #include <unity.h>
 
 void setUp(void) {}
@@ -120,6 +121,56 @@ static void test_engine_latch_persiste_entre_ticks()
     SensorSnapshot hi{0xAA, 0, true, false, 160};
     eng.evaluate(tbl, &hi, 1);
     TEST_ASSERT_FALSE(eng.zoneVerdict(4).deveFechar); // desarmou
+}
+
+// Editing a rule in place kept the trip of the old one: a reading inside the new hysteresis band stayed blocked by a
+// condition the new rule never met.
+static void test_engine_edited_trigger_starts_disarmed()
+{
+    InterlockTable tbl;
+    InterlockRule r;
+    r.id = 1;
+    r.tipo = IL_SENSOR;
+    r.node = 0xAA;
+    r.condicao = COND_MENOR_QUE;
+    r.valorCenti = 300;
+    r.histereseCenti = 10;
+    r.acao = ACAO_FECHAR_E_BLOQUEAR;
+    r.zoneIds[0] = 4;
+    tbl.upsert(r);
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, false, 155};
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_TRUE(eng.zoneVerdict(4).deveFechar);
+
+    InterlockRule edited = r;
+    edited.valorCenti = 150; // 155 is not below 150, but it is inside the 150..160 band
+    TEST_ASSERT_FALSE(sameInterlockTrigger(r, edited));
+    tbl.upsert(edited);
+    eng.rearm(tbl, 1);
+    TEST_ASSERT_TRUE(eng.zoneVerdict(4).bloqueada); // nothing is released before the new rule is evaluated
+    eng.evaluate(tbl, &s, 1);
+    TEST_ASSERT_FALSE(eng.zoneVerdict(4).bloqueada);
+
+    InterlockRule renamed = edited; // same trigger: a trip in force must survive the edit
+    strcpy(renamed.mensagem, "x");
+    renamed.zoneIds[1] = 5;
+    TEST_ASSERT_TRUE(sameInterlockTrigger(edited, renamed));
+}
+
+static void test_local_latches_follow_their_rule()
+{
+    IrrigationSettings::LocalInterlock before[4] = {}, after[4] = {};
+    before[0] = {0, COND_MENOR_QUE, 1, 0x01, 300, 10, 0, 0};
+    before[1] = {1, COND_MENOR_QUE, 1, 0x02, 500, 10, 0, 0};
+    bool latch[4] = {true, true, false, false};
+    after[0] = before[1]; // rule 0 was deleted, rule 1 moved up and covers one more valve
+    after[0].saidasValvMask = 0x06;
+    after[1] = {0, COND_MENOR_QUE, 1, 0x01, 150, 10, 0, 0}; // new threshold
+    carryLocalLatches(before, after, latch);
+    TEST_ASSERT_TRUE(latch[0]);
+    TEST_ASSERT_FALSE(latch[1]);
+    TEST_ASSERT_FALSE(latch[2]);
 }
 
 static void test_engine_multiplos_caps_menor_vence()
@@ -285,6 +336,8 @@ void setup()
     RUN_TEST(test_engine_sensor_ausente_nao_dispara);
     RUN_TEST(test_engine_duas_regras_mesma_zona_combina);
     RUN_TEST(test_engine_latch_persiste_entre_ticks);
+    RUN_TEST(test_engine_edited_trigger_starts_disarmed);
+    RUN_TEST(test_local_latches_follow_their_rule);
     RUN_TEST(test_engine_multiplos_caps_menor_vence);
     RUN_TEST(test_local_replica_fecha_e_bloqueia);
     RUN_TEST(test_local_replica_slot_inativo_ignorado);

@@ -317,7 +317,26 @@ ParseResult parseSurveyStart(const char *json, size_t len, SurveyStartReq &out);
 
 // ── Sistema restore — import de tabelas de configuração (§5.5) ───────────────
 
-// Tudo o que o restore substitui (~4,5 KB: só no heap).
+struct InputConfigEntry {
+    uint32_t node = 0;
+    uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN] = {0}; // InputMode
+    uint8_t activeLow = 0;                                   // bit = entrada invertida
+};
+// Modo das entradas digitais de cada estação e do próprio gateway.
+struct InputConfigTable {
+    static constexpr size_t MAX = StationRegistry::MAX + 1;
+    InputConfigEntry e[MAX];
+    uint8_t n = 0;
+    bool add(const InputConfigEntry &x); // false = nó repetido ou tabela cheia
+};
+struct WeatherConfigParse {
+    bool ok = false;
+    uint8_t enabled = 0;
+    int32_t latE7 = 0;
+    int32_t lonE7 = 0;
+    const char *err = "";
+};
+// Tudo o que o restore substitui (~5 KB: só no heap).
 struct ConfigTables {
     ZoneTable zones;
     ProgramScheduler programs;
@@ -327,6 +346,9 @@ struct ConfigTables {
     RemoteButtonTable remotes;
     SensorNameTable sensorNames;
     WeatherRuleTable weather;
+    // Estas duas entram vazias: quem importa aplica o que saiu delas.
+    WeatherConfigParse weatherCfg; // !ok = o arquivo não traz
+    InputConfigTable inputs;
 };
 
 enum BackupSection : uint8_t {
@@ -338,11 +360,13 @@ enum BackupSection : uint8_t {
     SEC_REMOTE_BUTTONS,
     SEC_NOMES_SENSORES,
     SEC_REGRAS_CLIMA,
+    SEC_CLIMA,
+    SEC_ENTRADAS,
     SEC_COUNT
 };
 struct ImportCounts {
     uint8_t n[SEC_COUNT] = {0};
-    uint8_t kept = 0; // bit = BackupSection ausente do arquivo: a tabela atual fica
+    uint16_t kept = 0; // bit = BackupSection ausente do arquivo: a tabela atual fica
 };
 // Lê as tabelas do primeiro client do envelope. `t` entra com as tabelas atuais (cópia) e sai com o resultado: a
 // seção presente substitui a tabela, a ausente a mantém. NÃO toca PSK/estações.
@@ -354,6 +378,10 @@ size_t buildImportResult(const ImportCounts &c, char *buf, size_t cap);
 // Seções do backup sem outro builder. weatherRules usa o formato que parseWeatherRule lê.
 size_t buildSensorNames(const SensorNameTable &tbl, char *buf, size_t cap);
 size_t buildWeatherRules(const WeatherRuleTable &tbl, char *buf, size_t cap);
+// Lista de um item, no formato que parseWeatherConfig lê.
+size_t buildWeatherConfig(const WeatherConfig &cfg, char *buf, size_t cap);
+// [{"node":N,"modos":[m0,m1,m2,m3],"invertidas":mask}]
+size_t buildInputConfigs(const InputConfigTable &tbl, char *buf, size_t cap);
 
 // ── Supressão meteorológica (fase 11) ────────────────────────────────────────
 
@@ -376,13 +404,6 @@ struct WeatherRuleParse {
 };
 WeatherRuleParse parseWeatherRule(const char *body, size_t n);
 
-struct WeatherConfigParse {
-    bool ok = false;
-    uint8_t enabled = 0;
-    int32_t latE7 = 0;
-    int32_t lonE7 = 0;
-    const char *err = "";
-};
 WeatherConfigParse parseWeatherConfig(const char *body, size_t n);
 
 // ── Modo Remoto — web helpers ─────────────────────────────────────────────────

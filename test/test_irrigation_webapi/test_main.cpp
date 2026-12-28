@@ -2221,6 +2221,12 @@ static void fillTables(ConfigTables &t)
     strcpy(w.nome, "Chuva");
     strcpy(w.mensagem, "adiada");
     TEST_ASSERT_TRUE(t.weather.upsert(w));
+    t.weatherCfg.ok = true;
+    t.weatherCfg.enabled = 1;
+    t.weatherCfg.latE7 = -5000000; // between -1 and 0: the sign is easy to lose
+    t.weatherCfg.lonE7 = -476123456;
+    TEST_ASSERT_TRUE(t.inputs.add({0xF0000001, {1, 3, 0, 5}, 0x0A}));
+    TEST_ASSERT_TRUE(t.inputs.add({16, {0, 0, 0, 0}, 0}));
 }
 
 static std::string exportTables(const ConfigTables &t)
@@ -2239,6 +2245,12 @@ static std::string exportTables(const ConfigTables &t)
     section("remoteButtons", buildRemote(b, sizeof(b), t.remotes, t.zones));
     section("nomesSensores", buildSensorNames(t.sensorNames, b, sizeof(b)));
     section("regrasClima", buildWeatherRules(t.weather, b, sizeof(b)));
+    WeatherConfig wc;
+    wc.enabled = t.weatherCfg.enabled;
+    wc.latE7 = t.weatherCfg.latE7;
+    wc.lonE7 = t.weatherCfg.lonE7;
+    section("clima", buildWeatherConfig(wc, b, sizeof(b)));
+    section("entradas", buildInputConfigs(t.inputs, b, sizeof(b)));
     return envelope(s);
 }
 
@@ -2251,8 +2263,8 @@ static void test_import_restores_every_exported_table()
     char err[96];
     const std::string env = exportTables(src);
     TEST_ASSERT_TRUE_MESSAGE(runImport(env, dst, c, err), err);
-    TEST_ASSERT_EQUAL_UINT8(0, c.kept);
-    const uint8_t want[SEC_COUNT] = {2, 1, 1, 1, 1, 1, 1, 1};
+    TEST_ASSERT_EQUAL_UINT16(0, c.kept);
+    const uint8_t want[SEC_COUNT] = {2, 1, 1, 1, 1, 1, 1, 1, 1, 2};
     TEST_ASSERT_EQUAL_UINT8_ARRAY(want, c.n, SEC_COUNT);
     TEST_ASSERT_EQUAL_STRING(env.c_str(), exportTables(dst).c_str()); // same content, field by field
     TEST_ASSERT_EQUAL_UINT8(2, dst.levels.byId(2)->targetZoneId);
@@ -2260,6 +2272,27 @@ static void test_import_restores_every_exported_table()
     TEST_ASSERT_EQUAL_UINT16(505, dst.weather.byId(3)->limiarMmCenti);
     TEST_ASSERT_EQUAL_UINT8(0, dst.weather.byId(3)->enabled);
     TEST_ASSERT_EQUAL_STRING("bóia", dst.sensorNames.get(0xF0000001, 1));
+    TEST_ASSERT_EQUAL_INT32(-5000000, dst.weatherCfg.latE7);
+    TEST_ASSERT_EQUAL_INT32(-476123456, dst.weatherCfg.lonE7);
+    TEST_ASSERT_EQUAL_HEX32(0xF0000001, dst.inputs.e[0].node);
+    const uint8_t modes[4] = {1, 3, 0, 5};
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(modes, dst.inputs.e[0].modes, 4);
+    TEST_ASSERT_EQUAL_HEX8(0x0A, dst.inputs.e[0].activeLow);
+}
+
+// Older versions could leave the weather on without a location. The parser refuses that, and with it the whole backup.
+static void test_backup_of_weather_without_location_can_be_restored()
+{
+    WeatherConfig wc;
+    wc.enabled = 1;
+    char b[128];
+    TEST_ASSERT_GREATER_THAN(0, buildWeatherConfig(wc, b, sizeof(b)));
+    ConfigTables t;
+    ImportCounts c;
+    char err[96];
+    TEST_ASSERT_TRUE_MESSAGE(runImport(envelope("\"clima\":" + std::string(b)), t, c, err), err);
+    TEST_ASSERT_TRUE(t.weatherCfg.ok);
+    TEST_ASSERT_EQUAL_UINT8(0, t.weatherCfg.enabled);
 }
 
 static void test_import_replaces_instead_of_merging()
@@ -2305,7 +2338,8 @@ static void test_import_old_backup_keeps_absent_sections()
     TEST_ASSERT_FALSE(t.weather.byId(3)->coversGroup(1)); // the group is gone with the import
     char res[384];
     TEST_ASSERT_GREATER_THAN(0, buildImportResult(c, res, sizeof(res)));
-    TEST_ASSERT_TRUE(contains(res, "\"mantidos\":[\"niveis\",\"remoteButtons\",\"nomesSensores\",\"regrasClima\"]"));
+    TEST_ASSERT_TRUE(contains(res, "\"mantidos\":[\"niveis\",\"remoteButtons\",\"nomesSensores\",\"regrasClima\","
+                                   "\"clima\",\"entradas\"]"));
 }
 
 static void test_import_refuses_the_whole_file()
@@ -2334,6 +2368,12 @@ static void test_import_refuses_the_whole_file()
     for (int i = 0; i < 5; i++)
         five += std::string(i ? "," : "") + "{\"id\":" + std::to_string(i + 1) + ",\"sensorNode\":5,\"targetZoneId\":2}";
     refused(envelope(five + "]"), "niveis: item 5");
+    refused(envelope("\"clima\":[{\"enabled\":true}]"), "clima: item 1");
+    const std::string in = "{\"node\":16,\"modos\":[1,0,0,0],\"invertidas\":0}";
+    refused(envelope("\"entradas\":[" + in + "," + in + "]"), "entradas: item 2"); // repeated node
+    refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[6,0,0,0],\"invertidas\":0}]"), "entradas: item 1");
+    refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[1,0,0],\"invertidas\":0}]"), "entradas: item 1");
+    refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[1,0,0,0],\"invertidas\":16}]"), "entradas: item 1");
 }
 
 // A kept rule must not start driving another output because the file gave its zone id to something else.
@@ -2351,7 +2391,7 @@ static void test_import_refuses_moving_a_zone_used_by_a_kept_section()
 static void test_import_result_worst_case_fits()
 {
     ImportCounts c;
-    c.kept = 0xFF;
+    c.kept = 0xFFFF;
     for (auto &n : c.n)
         n = 255;
     char res[384];
@@ -2526,6 +2566,7 @@ void setup()
     RUN_TEST(test_webpolicy_mdns_names);
     RUN_TEST(test_webpolicy_known_host_only_for_api);
     RUN_TEST(test_import_restores_every_exported_table);
+    RUN_TEST(test_backup_of_weather_without_location_can_be_restored);
     RUN_TEST(test_import_replaces_instead_of_merging);
     RUN_TEST(test_import_old_backup_keeps_absent_sections);
     RUN_TEST(test_import_refuses_the_whole_file);

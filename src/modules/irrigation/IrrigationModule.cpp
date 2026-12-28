@@ -1041,6 +1041,7 @@ void IrrigationModule::activateSettings(const IrrigationSettings &merged)
     valves.forceCloseAll();
     // GPOs desligam ANTES da troca do pin map: set(false) sai nos pinos antigos (mesma razão das válvulas).
     gpos.allOff();
+    carryLocalLatches(settings.localInterlocks, merged.localInterlocks, localInterlockLatch);
     settings = merged;
     if (settings.numValves == 0)
         LOG_WARN("Irrigation: config sets zero valves");
@@ -1281,7 +1282,8 @@ int32_t IrrigationModule::runOnce()
                         (wifiPrimary && up && !bleReleasedThisBoot));
         if (tearNow) {
             LOG_INFO("Irrigation: tearing down BLE (free 2.4GHz for WiFi AP; sticky until reboot)");
-            config.bluetooth.enabled = false; // RAM only — flash mantém enabled=true p/ o próximo boot.
+            nodeDB->bluetoothSuspended = config.bluetooth.enabled; // qualquer gravação até o reboot mantém o valor da flash
+            config.bluetooth.enabled = false;                      // RAM only
 #if !MESHTASTIC_EXCLUDE_BLUETOOTH
             if (nimbleBluetooth)
                 nimbleBluetooth->deinit();
@@ -1968,7 +1970,8 @@ bool IrrigationModule::svcPortalWriteConfig(const IrrigationWeb::NodeConfigReq &
         svc->logService("set_config_gw_unsupported", req.node, gwTimeAdopted());
         return false;
     }
-    // DIRECT (§11.6): grava na estação com epoch+1; o gateway adota depois pela regra do maior epoch (§5.4, 8a).
+    // DIRECT (§11.6): grava na estação com epoch à frente (localEditEpoch); o gateway adota depois pela regra do maior epoch
+    // (§5.4, 8a).
     IrrigationSettings blob = req.config;
     RouteDecision d = decideConfigRoute(false, req.config.configEpoch);
     blob.configEpoch = d.epochToWrite;
@@ -2174,11 +2177,33 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
         return 0;
     }
     // Por último e só se couberem: um backup que já saía antes não pode deixar de sair por causa delas.
-    const char *climaB = nullptr, *nomesB = nullptr;
+    IrrigationService::BackupSource s{};
+    if (size_t n = IrrigationWeb::buildWeatherConfig(gateway.weatherConfig, next, left))
+        s.weatherConfigJson = keep(n);
+    {
+        IrrigationWeb::InputConfigTable inputs;
+        auto add = [&](uint32_t node, const IrrigationSettings &cfg) {
+            IrrigationWeb::InputConfigEntry x;
+            x.node = node;
+            for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
+                x.modes[i] = (uint8_t)cfg.digitalInMode[i];
+            x.activeLow = cfg.digitalInActiveLow & ((1u << IrrigationSettings::MAX_DIGITAL_IN) - 1u);
+            inputs.add(x);
+        };
+        add(nodeDB->getNodeNum(), settings);
+        for (size_t i = 0; i < gateway.stations.count(); i++) {
+            const StationEntry *st = gateway.stations.nodeAt(i);
+            IrrigationSettings cfg;
+            if (st && st->desiredEpoch != 0 && migrateIrrigationSettings(st->blob, sizeof(st->blob), cfg))
+                add(st->node, cfg);
+        }
+        if (size_t n = IrrigationWeb::buildInputConfigs(inputs, next, left))
+            s.inputsJson = keep(n);
+    }
     if (size_t n = IrrigationWeb::buildWeatherRules(gateway.weatherRules, next, left))
-        climaB = keep(n);
+        s.weatherRulesJson = keep(n);
     if (size_t n = IrrigationWeb::buildSensorNames(gateway.sensorNames, next, left))
-        nomesB = keep(n);
+        s.sensorNamesJson = keep(n);
     // PSK do canal primário → base64.
     const meshtastic_ChannelSettings &prim = channels.getPrimary();
     char pskB[48] = {0};
@@ -2187,7 +2212,6 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
     const char *chName = channels.getName(channels.getPrimaryIndex());
     char id[32];
     IrrigationService::farmId(nodeDB->getNodeNum(), id);
-    IrrigationService::BackupSource s{};
     s.id = id;
     s.nome = chName;
     s.canalNome = chName;
@@ -2201,24 +2225,22 @@ size_t IrrigationModule::gwBuildBackup(char *buf, size_t cap)
     s.programasJson = progB;
     s.intertravamentosJson = interB;
     s.gruposJson = grupB;
-    s.sensorNamesJson = nomesB;
-    s.weatherRulesJson = climaB;
     s.niveisJson = niveisB;
     s.remoteButtonsJson = remoteB;
     memcpy(buf, PREFIX, PRE);
     // Reserva o sufixo: cn + NUL cabem em cap - PRE - 2, logo o "]}" + NUL cabe sempre.
     const size_t room = cap - PRE - (sizeof(SUFFIX) - 1);
     size_t cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
-    if (!cn && s.sensorNamesJson) {
-        s.sensorNamesJson = nullptr;
-        cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
+    bool dropped = false;
+    for (const char **opt : {&s.sensorNamesJson, &s.weatherRulesJson, &s.inputsJson, &s.weatherConfigJson}) {
+        if (!cn && *opt) {
+            *opt = nullptr;
+            cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
+        }
+        dropped |= !*opt;
     }
-    if (!cn && s.weatherRulesJson) {
-        s.weatherRulesJson = nullptr;
-        cn = IrrigationService::buildClientBackup(s, buf + PRE, room);
-    }
-    if (cn && (!s.sensorNamesJson || !s.weatherRulesJson))
-        LOG_WARN("Irrigation GW: backup without sensor names/weather rules (no room)");
+    if (cn && dropped)
+        LOG_WARN("Irrigation GW: backup without some optional sections (no room)");
     free(work);
     if (!cn)
         return 0;
@@ -3288,8 +3310,12 @@ static const char *const ERR_CLOSE_NOT_SENT = "não foi possível fechar a saíd
 // --- Fase 6b Task 18: gwApply* para intertravamentos/sensores (remove const_cast dos endpoints) ---
 bool IrrigationModule::gwApplyInterlockUpsert(const InterlockRule &r)
 {
+    const InterlockRule *cur = gateway.interlocks.byId(r.id);
+    const bool sameTrigger = cur && sameInterlockTrigger(*cur, r);
     if (!gateway.interlocks.upsert(r))
         return false;
+    if (!sameTrigger)
+        gateway.interlockEngine.rearm(gateway.interlocks, r.id);
     saveInterlocks();
     gwRebuildLocalInterlocks();
     return true;
@@ -4026,7 +4052,7 @@ size_t IrrigationModule::gwBuildAlerts(char *buf, size_t cap)
 
 // ---------------------------------------------------------------------------
 // Sistema restore — importa tabelas de config de um envelope de backup (§5.5).
-// NÃO toca PSK/canal, NÃO reinicializa, NÃO bump de epoch de estação.
+// NÃO toca PSK/canal nem reinicializa. Das estações só muda o modo das entradas (e as réplicas das regras).
 // ---------------------------------------------------------------------------
 
 bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, size_t respCap)
@@ -4085,6 +4111,8 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     gateway.remoteButtons = t->remotes;
     gateway.sensorNames = t->sensorNames;
     gateway.weatherRules = t->weather;
+    const IrrigationWeb::WeatherConfigParse wcfg = t->weatherCfg;
+    const IrrigationWeb::InputConfigTable inputs = t->inputs;
     t.reset();                                   // as gravações abaixo também usam o heap
     gateway.interlockEngine = InterlockEngine{}; // o estado é por posição na tabela, que mudou
     gateway.openGate.dropQueued();
@@ -4099,7 +4127,13 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     ok &= saveLevels();
     ok &= saveSensorNames();
     ok &= saveWeatherRules();
+    if (wcfg.ok)
+        ok &= gwWeatherSetConfig(wcfg.enabled, wcfg.latE7, wcfg.lonE7);
     gwRebuildLocalInterlocks();
+    // Depois da tabela de botões, de onde sai a rota de fallback que segue na config de cada estação.
+    c.n[IrrigationWeb::SEC_ENTRADAS] = 0;
+    for (uint8_t i = 0; i < inputs.n; i++) // estação que este gateway não conhece fica de fora da contagem
+        c.n[IrrigationWeb::SEC_ENTRADAS] += gwPushStationInputConfig(inputs.e[i].node, inputs.e[i].modes, inputs.e[i].activeLow);
     gwRefreshFallbackRoutes(true);
     // §8.9: audita importação de configuração — CONFIG_EPOCH é a ação existente mais próxima
     // de "substituição em bloco das tabelas de config via painel".
@@ -4278,7 +4312,16 @@ bool IrrigationModule::portalSetCoords(const IrrigationWeb::PortalCoords &c)
     settings.latE7 = c.latE7;
     settings.lonE7 = c.lonE7;
     // Coordenada é local (§8.8): NÃO incrementa config_epoch.
-    return saveIrrigationSettings(settings);
+    return savePortalSettings(settings);
+}
+
+// Um arquivo gravado antes de o nó ter papel faria o próximo boot pular o assistente (§6): até lá a mudança fica em
+// RAM, e portalProvision grava tudo junto.
+bool IrrigationModule::savePortalSettings(const IrrigationSettings &s)
+{
+    if (factoryResetDone)
+        return false; // desfaria a marca do reset
+    return safeMode || saveIrrigationSettings(s);
 }
 
 bool IrrigationModule::portalRestoreConfig(const char *json, size_t len, uint32_t &newEpochOut)
@@ -4287,9 +4330,9 @@ bool IrrigationModule::portalRestoreConfig(const char *json, size_t len, uint32_
     IrrigationWeb::ParseResult r = IrrigationWeb::parseStationConfig(json, len, merged);
     if (!r.ok)
         return false;
-    newEpochOut = settings.configEpoch + 1;
+    newEpochOut = localEditEpoch(settings.configEpoch);
     merged = mergeRemoteConfig(merged, newEpochOut); // força role/boundGateway, seta epoch, clampa
-    if (!saveIrrigationSettings(merged))
+    if (!savePortalSettings(merged))
         return false;
     activateSettings(merged);
     // Reporta o novo epoch ao gateway (= "o gateway é avisado").

@@ -489,7 +489,7 @@ const ALERT_INFO = {
   6: ['Estação voltou ao ar', 'green'],
   7: ['Reinícios anormais', 'amber'],
   8: ['Comando sem confirmação', 'red'],
-  9: ['Configuração adotada do serviço', 'green'],
+  9: ['Configuração alterada na estação e adotada aqui', 'amber'],
   10: ['Boia sem sinal — bomba desligada', 'red'],
 };
 // Alerta 11 (grupo hidráulico): arg = código | zona << 8 | grupo << 16 (HydraulicGroupEngine::AlertCode).
@@ -1658,9 +1658,9 @@ async function downloadBackup() {
     a.click();
     a.remove();
     URL.revokeObjectURL(a.href);
-    // O gateway omite estas duas quando o arquivo já não cabe no buffer dele.
+    // O gateway omite estas quando o arquivo já não cabe no buffer dele.
     const c = ((JSON.parse(text).clients || [])[0] || {}).config || {};
-    const out = Object.keys(RESTORE).filter((k) => ['regrasClima', 'nomesSensores'].includes(k) && !c[k]).map((k) => RESTORE[k]);
+    const out = Object.keys(RESTORE).filter((k) => ['regrasClima', 'nomesSensores', 'clima', 'entradas'].includes(k) && !c[k]).map((k) => RESTORE[k]);
     toast(out.length ? `Backup baixado, mas sem ${out.join(' e ')}: não couberam no arquivo.` : 'Backup baixado.', !!out.length);
   } catch (e) {
     toast('Falha ao gerar o backup: ' + netMsg(e), true);
@@ -1673,6 +1673,7 @@ const netMsg = (e) => (e.name === 'TypeError' || e.name === 'AbortError' ? 'sem 
 const RESTORE = {
   zonas: 'zonas', programas: 'programas', intertravamentos: 'intertravamentos', grupos: 'grupos', niveis: 'controles de nível',
   remoteButtons: 'botões', regrasClima: 'regras de clima', nomesSensores: 'nomes de sensores',
+  clima: 'localização do clima', entradas: 'modos das entradas',
 };
 function restoredMsg(b) {
   const kept = arr(b.mantidos);
@@ -1699,12 +1700,12 @@ async function restoreBackup(file) {
 function paintSistema() {
   put(`<div class="card">
       <h2 class="name">Backup</h2>
-      <p class="sub">Salva a configuração completa: chave da rede, estações, zonas, programas, intertravamentos, grupos, controles de nível, botões, regras de clima e nomes de sensores. Guarde o arquivo em local seguro, porque ele contém a chave da rede.</p>
+      <p class="sub">Salva a configuração completa: chave da rede, estações, zonas, programas, intertravamentos, grupos, controles de nível, botões e modos das entradas, clima e nomes de sensores. Guarde o arquivo em local seguro, porque ele contém a chave da rede.</p>
       <button class="btn solid big" data-dl>Baixar backup (.json)</button>
     </div>
     <div class="card">
       <h2 class="name">Restaurar</h2>
-      <p class="sub">Substitui zonas, programas, intertravamentos, grupos, controles de nível, botões, regras de clima e nomes de sensores pelos do arquivo. O que o arquivo não trouxer fica como está. Se algo no arquivo for inválido, nada muda. A chave da rede e as estações não mudam, e o gateway não reinicia.</p>
+      <p class="sub">Substitui zonas, programas, intertravamentos, grupos, controles de nível, botões e modos das entradas, clima e nomes de sensores pelos do arquivo. O que o arquivo não trouxer fica como está. Se algo no arquivo for inválido, nada muda. A chave da rede e a lista de estações não mudam, e o gateway não reinicia. Uma estação cujas entradas mudem recebe a configuração por rádio.</p>
       <div class="file-pick-row"><span class="file-pick-name" role="status">Nenhum arquivo</span><button class="file-pick-btn" data-pick="restoreFile">Escolher .json</button></div>
       <input type="file" id="restoreFile" accept=".json,application/json" hidden>
       <button class="btn outline big" data-restore>Restaurar backup</button>

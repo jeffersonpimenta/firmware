@@ -1192,6 +1192,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         LOG_INFO("Set config: Bluetooth");
         config.has_bluetooth = true;
         config.bluetooth = c.payload_variant.bluetooth;
+        nodeDB->bluetoothSuspended = false; // an explicit choice wins over the RAM-only suspension
         break;
     case meshtastic_Config_security_tag: {
         LOG_INFO("Set config: Security");

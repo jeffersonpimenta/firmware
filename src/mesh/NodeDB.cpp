@@ -3549,7 +3549,10 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
         config.has_bluetooth = true;
         config.has_security = true;
 
+        const bool bluetoothEnabled = config.bluetooth.enabled;
+        config.bluetooth.enabled |= bluetoothSuspended;
         success &= saveProto(configFileName, meshtastic_LocalConfig_size, &meshtastic_LocalConfig_msg, &config);
+        config.bluetooth.enabled = bluetoothEnabled;
     }
 
     if (saveWhat & SEGMENT_MODULECONFIG) {

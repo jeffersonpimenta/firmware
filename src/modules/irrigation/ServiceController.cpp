@@ -1,6 +1,7 @@
 #include "modules/irrigation/ServiceController.h"
-#include "Arduino.h"                              // millis()
-#include "modules/irrigation/IrrigationWebApi.h" // JsonWriter
+#include "Arduino.h"                               // millis()
+#include "modules/irrigation/IrrigationSettings.h" // localEditEpoch
+#include "modules/irrigation/IrrigationWebApi.h"   // JsonWriter
 #include <cstring>
 
 using namespace IrrigationService;
@@ -25,7 +26,7 @@ RouteDecision decideConfigRoute(bool gatewayReachable, uint32_t currentEpoch)
 {
     if (gatewayReachable)
         return {ConfigRoute::VIA_GATEWAY, 0};
-    return {ConfigRoute::DIRECT, currentEpoch + 1};
+    return {ConfigRoute::DIRECT, localEditEpoch(currentEpoch)};
 }
 
 void ScanResults::add(const ScanEntry &x)

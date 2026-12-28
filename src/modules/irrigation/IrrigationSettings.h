@@ -218,6 +218,15 @@ inline void keepLocalCoords(IrrigationSettings &incoming, const IrrigationSettin
     }
 }
 
+// Epoch de uma config gravada direto na estação (portal dela ou nó de serviço). O gateway numera as dele de 1 em 1 sem
+// ouvir a estação: com +1 os dois lados podiam chegar ao mesmo número com configs diferentes e passar por sincronizados.
+// O salto deixa a estação à frente, e o gateway adota a config dela com alerta.
+constexpr uint32_t LOCAL_EDIT_EPOCH_STEP = 1000;
+inline uint32_t localEditEpoch(uint32_t current)
+{
+    return current + LOCAL_EDIT_EPOCH_STEP;
+}
+
 // Greenfield v9 (magic IRR2): aceita apenas blob com MAGIC==IRR2 e size==sizeof(IrrigationSettings).
 // Qualquer blob com magic antigo (IRR1, v1..v8) e retorna false (out fica intacto, caller usa defaults).
 bool migrateIrrigationSettings(const uint8_t *raw, size_t n, IrrigationSettings &out);

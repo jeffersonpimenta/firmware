@@ -1,6 +1,7 @@
 #include "modules/irrigation/InterlockEngine.h"
 #include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/InterlockTable.h"
+#include <string.h>
 static_assert(InterlockTable::MAX == INTERLOCK_MAX, "engine array size deve casar com InterlockTable::MAX");
 
 bool evalCondition(uint8_t condicao, bool active, int32_t valueCenti,
@@ -55,6 +56,21 @@ uint8_t InterlockEngine::evaluate(const InterlockTable &tbl, const SensorSnapsho
                                  r->valorCenti, r->histereseCenti, latched[i]);
     }
     return cap;
+}
+
+void InterlockEngine::rearm(const InterlockTable &tbl, uint8_t ruleId)
+{
+    for (size_t i = 0; i < INTERLOCK_MAX; i++) {
+        const InterlockRule *r = tbl.ruleAtSlot(i);
+        if (r && r->id == ruleId)
+            latched[i] = false; // `fired` fica até o próximo evaluate: não libera a zona antes de reavaliar
+    }
+}
+
+bool sameInterlockTrigger(const InterlockRule &a, const InterlockRule &b)
+{
+    return a.tipo == b.tipo && a.node == b.node && a.sensorIdx == b.sensorIdx && a.condicao == b.condicao &&
+           a.valorCenti == b.valorCenti && a.histereseCenti == b.histereseCenti;
 }
 
 ZoneVerdict InterlockEngine::zoneVerdict(uint8_t zoneId) const {
@@ -112,4 +128,20 @@ LocalReplicaOut evalLocalInterlocks(const IrrigationSettings::LocalInterlock *ru
         }
     }
     return out;
+}
+
+void carryLocalLatches(const IrrigationSettings::LocalInterlock *before, const IrrigationSettings::LocalInterlock *after,
+                       bool *latched)
+{
+    constexpr size_t N = IrrigationSettings::MAX_LOCAL_INTERLOCKS;
+    bool next[N] = {false};
+    for (size_t i = 0; i < N; i++) {
+        const auto &a = after[i];
+        for (size_t k = 0; k < N && !next[i]; k++) {
+            const auto &b = before[k];
+            next[i] = latched[k] && a.sensorIdx == b.sensorIdx && a.condicao == b.condicao && a.valorCenti == b.valorCenti &&
+                      a.histereseCenti == b.histereseCenti;
+        }
+    }
+    memcpy(latched, next, sizeof(next));
 }

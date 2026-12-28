@@ -75,6 +75,8 @@ struct BackupSource {
     const char *gruposJson = "[]";
     const char *sensorNamesJson = nullptr;   // "[{node,sensor,nome}]"; nullptr omits the section
     const char *weatherRulesJson = nullptr;  // "[{id,nome,...}]"; nullptr omits the section
+    const char *weatherConfigJson = nullptr; // "[{enabled,lat,lon}]"; nullptr omits the section
+    const char *inputsJson = nullptr;        // "[{node,modos,invertidas}]"; nullptr omits the section
     const char *niveisJson = nullptr;        // "[{...}]" ou nullptr/omitido → "[]"
     const char *remoteButtonsJson = nullptr; // "[{id,enabled,targetZoneId,triggers:[…]}]" ou nullptr → "[]"
     const char *seqJson = ""; // "" to omit

@@ -59,6 +59,9 @@ class InterlockEngine {
     // e aí só valem as regras de "todas as zonas".
     ZoneVerdict outputVerdict(const ZoneTable &zones, uint32_t node, uint8_t tipo, uint8_t index, uint8_t &zoneId) const;
 
+    // Regra nova ou com outro disparo no slot: esquece o disparo retido da anterior. Chamar após o upsert.
+    void rearm(const InterlockTable &tbl, uint8_t ruleId);
+
   private:
     bool latched[INTERLOCK_MAX] = {false};
     bool fired[INTERLOCK_MAX] = {false};       // resultado do último evaluate por índice de regra ocupada
@@ -66,6 +69,9 @@ class InterlockEngine {
     static const SensorSnapshot *findSnap(const SensorSnapshot *s, size_t n, uint32_t node, uint8_t idx);
     static bool ruleCoversZone(const InterlockRule &r, uint8_t zoneId);
 };
+
+// true = mesma leitura e mesmo limiar: o disparo retido por uma vale para a outra.
+bool sameInterlockTrigger(const InterlockRule &a, const InterlockRule &b);
 
 struct LocalReplicaOut {
     uint8_t fecharValvMask = 0;   // válvulas a fechar+bloquear
@@ -79,3 +85,8 @@ struct LocalReplicaOut {
 LocalReplicaOut evalLocalInterlocks(const IrrigationSettings::LocalInterlock *rules, size_t nRules,
                                     const IrrigationProto::SensorReading *readings, size_t nReadings,
                                     bool *latched);
+
+// Config nova na estação: cada regra leva o disparo da regra antiga de mesmo disparo, onde quer que estivesse; sem uma
+// igual começa desarmada. Os três arrays têm MAX_LOCAL_INTERLOCKS posições.
+void carryLocalLatches(const IrrigationSettings::LocalInterlock *before, const IrrigationSettings::LocalInterlock *after,
+                       bool *latched);

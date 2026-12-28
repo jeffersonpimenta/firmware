@@ -765,6 +765,8 @@ window.fetch = async function (url, opts) {
             remoteButtons: [],
             nomesSensores: [],
             regrasClima: STATE.weather.rules,
+            clima: [{ enabled: true, lat: -23.5, lon: -47.6 }],
+            entradas: [],
           },
         },
       ],
@@ -1251,7 +1253,7 @@ function handlePost(path, body) {
     // Mantém fallback para client direto caso config esteja ausente (formato legado).
     const cfg = (client.config && typeof client.config === 'object') ? client.config : client;
     // Seção presente substitui (mesmo vazia); ausente fica como está e volta em "mantidos". Botões e nomes só contam.
-    const keys = ['zonas', 'programas', 'intertravamentos', 'grupos', 'niveis', 'remoteButtons', 'nomesSensores', 'regrasClima'];
+    const keys = ['zonas', 'programas', 'intertravamentos', 'grupos', 'niveis', 'remoteButtons', 'nomesSensores', 'regrasClima', 'clima', 'entradas'];
     const bad = keys.find((k) => k in cfg && !Array.isArray(cfg[k]));
     if (bad) return mockResponse({ ok: false, errors: [bad + ': não é uma lista'] }, 400);
     const has = (k) => k in cfg;

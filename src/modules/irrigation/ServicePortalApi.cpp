@@ -76,17 +76,25 @@ void parseInputModeArray(const char *json, size_t n, const char *key, InputMode 
     IrrigationService::jsonForEachArray(arr, &c, fillInputModeCb);
 }
 
+// O índice do sensor é a identidade dele nas regras: vai em "idx", para que tirar um da lista não desloque os outros.
 struct SensorCtx {
     IrrigationSettings::SensorSlot *dst;
     size_t i;
+    uint8_t seen; // bit = slot já preenchido
+    bool ok;
 };
 bool sensorCb(void *ctx, Slice elem)
 {
     SensorCtx *c = static_cast<SensorCtx *>(ctx);
-    if (c->i >= IrrigationSettings::MAX_SENSORS)
-        return false;
-    IrrigationSettings::SensorSlot &se = c->dst[c->i++];
     int64_t v;
+    int64_t idx = (int64_t)c->i++; // backup antigo, sem "idx": vale a posição
+    if (IrrigationService::jsonInt(elem, "idx", v))
+        idx = v;
+    c->ok = idx >= 0 && idx < IrrigationSettings::MAX_SENSORS && !((c->seen >> idx) & 1u);
+    if (!c->ok)
+        return false;
+    c->seen |= (uint8_t)(1u << idx);
+    IrrigationSettings::SensorSlot &se = c->dst[idx];
     if (IrrigationService::jsonInt(elem, "pino", v)) se.pino = (int8_t)v;
     if (IrrigationService::jsonInt(elem, "tipo", v)) se.tipo = (uint8_t)v;
     if (IrrigationService::jsonInt(elem, "flags", v)) se.flags = (uint8_t)v;
@@ -103,11 +111,13 @@ bool sensorCb(void *ctx, Slice elem)
 struct InterlockCtx {
     IrrigationSettings::LocalInterlock *dst;
     size_t i;
+    bool ok;
 };
 bool interlockCb(void *ctx, Slice elem)
 {
     InterlockCtx *c = static_cast<InterlockCtx *>(ctx);
-    if (c->i >= IrrigationSettings::MAX_LOCAL_INTERLOCKS)
+    c->ok = c->i < IrrigationSettings::MAX_LOCAL_INTERLOCKS;
+    if (!c->ok)
         return false;
     IrrigationSettings::LocalInterlock &il = c->dst[c->i++];
     int64_t v;
@@ -257,6 +267,7 @@ size_t buildStationConfig(const IrrigationSettings &s, char *buf, size_t cap)
     for (uint8_t i = 0; i < IrrigationSettings::MAX_SENSORS; i++) {
         const IrrigationSettings::SensorSlot &se = s.sensores[i];
         w.beginObject();
+        w.keyNum("idx", i);
         w.keyNum("pino", se.pino);
         w.keyNum("tipo", se.tipo);
         w.keyNum("flags", se.flags);
@@ -321,12 +332,19 @@ ParseResult parseStationConfig(const char *json, size_t len, IrrigationSettings 
     // Sensores + intertravamentos.
     Slice arr;
     if (IrrigationService::jsonMember(json, len, "sensores", arr)) {
-        SensorCtx sc{out.sensores, 0};
-        IrrigationService::jsonForEachArray(arr, &sc, sensorCb);
+        // A lista é a tabela inteira: o que não vier nela foi removido.
+        for (auto &se : out.sensores)
+            se = IrrigationSettings::SensorSlot{};
+        SensorCtx sc{out.sensores, 0, 0, true};
+        if (!IrrigationService::jsonForEachArray(arr, &sc, sensorCb) || !sc.ok)
+            r.fail("sensores: lista inválida, idx repetido ou mais de 4");
     }
     if (IrrigationService::jsonMember(json, len, "localInterlocks", arr)) {
-        InterlockCtx ic{out.localInterlocks, 0};
-        IrrigationService::jsonForEachArray(arr, &ic, interlockCb);
+        for (auto &il : out.localInterlocks)
+            il = IrrigationSettings::LocalInterlock{};
+        InterlockCtx ic{out.localInterlocks, 0, true};
+        if (!IrrigationService::jsonForEachArray(arr, &ic, interlockCb) || !ic.ok)
+            r.fail("localInterlocks: lista inválida ou mais de 4");
     }
     return r; // magic/version/role/boundGateway/configEpoch intocados (preservados)
 }

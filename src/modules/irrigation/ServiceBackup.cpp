@@ -483,6 +483,14 @@ size_t buildClientBackup(const BackupSource &s, char *buf, size_t cap)
         w.key("regrasClima");
         w.raw(s.weatherRulesJson);
     }
+    if (s.weatherConfigJson) {
+        w.key("clima");
+        w.raw(s.weatherConfigJson);
+    }
+    if (s.inputsJson) {
+        w.key("entradas");
+        w.raw(s.inputsJson);
+    }
     w.endObject();
     w.endObject();
     return w.done();

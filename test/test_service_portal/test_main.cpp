@@ -213,6 +213,39 @@ static void test_config_write_keeps_what_the_form_does_not_show()
     TEST_ASSERT_EQUAL_MEMORY(&read, &req.config, sizeof(read));
 }
 
+// A sensor or interlock deleted in the editor used to stay in its old slot. Rules refer to a sensor by index, so the
+// ones that remain must not move either.
+static void test_config_write_removes_deleted_sensors_and_interlocks()
+{
+    IrrigationSettings read;
+    read.sensores[0] = {34, 1, 0, 30, 0, 100, 4000, 0, 1000, 1, 0};
+    read.sensores[1] = {35, 0, 1, 0, 200, 0, 4095, 0, 0, 0, 0};
+    read.localInterlocks[0] = {0, 2, 1, 0x01, 1500, 50, 0x00, 0};
+    read.localInterlocks[1] = {1, 0, 1, 0x02, 0, 0, 0x00, 0};
+
+    IrrigationSettings out = read;
+    const char *js = "{\"sensores\":[{\"idx\":1,\"pino\":35,\"tipo\":0,\"flags\":1,\"debounceMs\":200}],"
+                     "\"localInterlocks\":[{\"sensorIdx\":1,\"condicao\":0,\"acao\":1,\"saidasValvMask\":2}]}";
+    TEST_ASSERT_TRUE(parseStationConfig(js, strlen(js), out).ok);
+    TEST_ASSERT_EQUAL_INT8(-1, out.sensores[0].pino);
+    TEST_ASSERT_EQUAL_MEMORY(&read.sensores[1], &out.sensores[1], sizeof(out.sensores[1]));
+    TEST_ASSERT_EQUAL_MEMORY(&read.localInterlocks[1], &out.localInterlocks[0], sizeof(out.localInterlocks[0]));
+    TEST_ASSERT_EQUAL_UINT8(0, out.localInterlocks[1].saidasValvMask);
+
+    out = read;
+    js = "{\"sensores\":[{\"pino\":35}]}"; // files saved before "idx" existed go by position
+    TEST_ASSERT_TRUE(parseStationConfig(js, strlen(js), out).ok);
+    TEST_ASSERT_EQUAL_INT8(35, out.sensores[0].pino);
+    TEST_ASSERT_EQUAL_INT8(-1, out.sensores[1].pino);
+    TEST_ASSERT_EQUAL_UINT8(0x01, out.localInterlocks[0].saidasValvMask); // section absent: kept
+
+    for (const char *bad : {"{\"sensores\":[{\"idx\":1},{\"idx\":1}]}", "{\"sensores\":[{\"idx\":4}]}",
+                            "{\"sensores\":[{\"idx\":-1}]}", "{\"sensores\":{}}", "{\"localInterlocks\":[{},{},{},{},{}]}"}) {
+        out = read;
+        TEST_ASSERT_FALSE_MESSAGE(parseStationConfig(bad, strlen(bad), out).ok, bad);
+    }
+}
+
 static void test_parseNodeAction()
 {
     NodeAction a{};
@@ -420,6 +453,7 @@ void setup()
     RUN_TEST(test_node_restore_preserves_bond_and_bumps_epoch);
     RUN_TEST(test_parseNodeConfigReq);
     RUN_TEST(test_config_write_keeps_what_the_form_does_not_show);
+    RUN_TEST(test_config_write_removes_deleted_sensors_and_interlocks);
     RUN_TEST(test_parseNodeAction);
     RUN_TEST(test_buildServiceLog);
     RUN_TEST(test_config_read_polls_do_not_resend);

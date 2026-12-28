@@ -317,6 +317,9 @@ class NodeDB
 
   public:
     std::vector<meshtastic_NodeInfoLite> *meshNodes;
+    /// Bluetooth is off in RAM only, to free the radio and heap for WiFi until reboot: saves keep it enabled on flash.
+    bool bluetoothSuspended = false;
+
     bool updateGUI = false; // we think the gui should definitely be redrawn, screen will clear this once handled
     meshtastic_NodeInfoLite *updateGUIforNode = NULL; // if currently showing this node, we think you should update the GUI
     Observable<const meshtastic::NodeStatus *> newStatus;
