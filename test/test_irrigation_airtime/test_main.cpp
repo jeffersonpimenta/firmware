@@ -86,6 +86,34 @@ static void test_hbJitterOffset_deterministic_in_window()
     TEST_ASSERT_EQUAL_UINT32(0, hbJitterOffsetMs(0x11111111, 5, 0)); // janela 0
 }
 
+// Bug F: a heartbeat dropped on a busy channel was booked as sent, and the sensor change it carried was lost.
+static void test_heartbeat_retry_backs_off_and_stays_bounded()
+{
+    HeartbeatRetry r;
+    uint32_t now = 1000;
+    TEST_ASSERT_TRUE(r.ready(now));
+    const uint32_t steps[] = {15000, 30000, 60000, 60000};
+    for (uint32_t step : steps) {
+        r.onDropped(now, 0x1234);
+        TEST_ASSERT_FALSE(r.ready(now + step - 1));
+        TEST_ASSERT_TRUE(r.ready(now + step + step / 2));
+        now += step + step / 2;
+    }
+    r.onSent();
+    TEST_ASSERT_TRUE(r.ready(now));
+    r.onDropped(now, 0x1234);
+    TEST_ASSERT_TRUE(r.ready(now + 22500)); // back to the shortest step
+}
+
+static void test_heartbeat_retry_hold_survives_millis_wrap()
+{
+    HeartbeatRetry r;
+    r.hold(0xFFFFFF00u, 5000);
+    TEST_ASSERT_FALSE(r.ready(0xFFFFFFFFu));
+    TEST_ASSERT_FALSE(r.ready(4000));
+    TEST_ASSERT_TRUE(r.ready(5000));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -97,6 +125,8 @@ void setup()
     RUN_TEST(test_hbBackoffFactor_bands);
     RUN_TEST(test_hbWindowMs_caps_at_30s);
     RUN_TEST(test_hbJitterOffset_deterministic_in_window);
+    RUN_TEST(test_heartbeat_retry_backs_off_and_stays_bounded);
+    RUN_TEST(test_heartbeat_retry_hold_survives_millis_wrap);
     UNITY_END();
 }
 

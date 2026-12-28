@@ -1,4 +1,5 @@
 #include "modules/irrigation/InterlockEngine.h"
+#include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/InterlockTable.h"
 static_assert(InterlockTable::MAX == INTERLOCK_MAX, "engine array size deve casar com InterlockTable::MAX");
 
@@ -68,6 +69,23 @@ ZoneVerdict InterlockEngine::zoneVerdict(uint8_t zoneId) const {
         if (r->acao == ACAO_FECHAR_E_BLOQUEAR) v.deveFechar = true;
     }
     return v;
+}
+
+ZoneVerdict InterlockEngine::outputVerdict(const ZoneTable &zones, uint32_t node, uint8_t tipo, uint8_t index,
+                                           uint8_t &zoneId) const
+{
+    zoneId = 0;
+    for (size_t i = 0; i < zones.count(); i++) {
+        const Zone *z = zones.zoneAt(i);
+        if (z->node != node || z->tipo != tipo || z->index != index)
+            continue;
+        const ZoneVerdict v = zoneVerdict(z->id);
+        if (zoneId == 0 || v.bloqueada)
+            zoneId = z->id;
+        if (v.bloqueada)
+            return v;
+    }
+    return zoneId ? ZoneVerdict{} : zoneVerdict(0);
 }
 
 LocalReplicaOut evalLocalInterlocks(const IrrigationSettings::LocalInterlock *rules, size_t nRules,

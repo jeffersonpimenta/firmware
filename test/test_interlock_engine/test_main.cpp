@@ -1,5 +1,6 @@
 #include "Arduino.h"
 #include "TestUtil.h"
+#include "modules/irrigation/GatewayTables.h"
 #include "modules/irrigation/InterlockEngine.h"
 #include "modules/irrigation/InterlockTable.h"
 #include <unity.h>
@@ -232,6 +233,45 @@ static void test_stale_deadline_follows_station_settings()
     TEST_ASSERT_EQUAL_UINT32(180u * 60000u, sensorStaleAfterMs(35, 60)); // slow heartbeat is not silence
 }
 
+static Zone out_zone(uint8_t id, uint32_t node, uint8_t tipo, uint8_t index)
+{
+    Zone z;
+    z.id = id;
+    z.node = node;
+    z.tipo = tipo;
+    z.index = index;
+    return z;
+}
+
+// Bug D: a pulse names an output, not a zone, so the rules of the zone behind it were never consulted.
+static void test_output_verdict_finds_the_blocked_zone_behind_an_output()
+{
+    InterlockTable tbl;
+    tbl.upsert(stale_rule(ACAO_FECHAR_E_BLOQUEAR)); // blocks zone 4
+    InterlockEngine eng;
+    SensorSnapshot s{0xAA, 0, true, false, 100}; // below the 150 threshold
+    eng.evaluate(tbl, &s, 1);
+    ZoneTable zones;
+    zones.upsert(out_zone(3, 0xB, 0, 1)); // shares the valve with zone 4
+    zones.upsert(out_zone(4, 0xB, 0, 1));
+    uint8_t zoneId = 0;
+    TEST_ASSERT_TRUE(eng.outputVerdict(zones, 0xB, 0, 1, zoneId).bloqueada);
+    TEST_ASSERT_EQUAL_UINT8(4, zoneId);
+    TEST_ASSERT_FALSE(eng.outputVerdict(zones, 0xB, 1, 1, zoneId).bloqueada); // same index, but a GPO
+    TEST_ASSERT_EQUAL_UINT8(0, zoneId);
+    TEST_ASSERT_FALSE(eng.outputVerdict(zones, 0xC, 0, 1, zoneId).bloqueada);
+}
+
+static void test_output_verdict_reports_the_zone_when_free()
+{
+    InterlockEngine eng;
+    ZoneTable zones;
+    zones.upsert(out_zone(7, 0xB, 1, 0));
+    uint8_t zoneId = 0;
+    TEST_ASSERT_FALSE(eng.outputVerdict(zones, 0xB, 1, 0, zoneId).bloqueada);
+    TEST_ASSERT_EQUAL_UINT8(7, zoneId);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -253,6 +293,8 @@ void setup()
     RUN_TEST(test_engine_stale_sensor_respects_block_only_action);
     RUN_TEST(test_engine_recovers_when_reading_is_fresh_again);
     RUN_TEST(test_stale_deadline_follows_station_settings);
+    RUN_TEST(test_output_verdict_finds_the_blocked_zone_behind_an_output);
+    RUN_TEST(test_output_verdict_reports_the_zone_when_free);
     exit(UNITY_END());
 }
 void loop() {}

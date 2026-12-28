@@ -159,6 +159,50 @@ static void test_cancel_frees_slot_and_drops_only_its_queued_open()
     TEST_ASSERT_EQUAL_UINT8(0, g.nextAdmittable().zoneId);
 }
 
+// Bug E: only opens made by the scheduler were counted.
+static void test_sync_counts_outputs_opened_by_any_origin()
+{
+    OpenGate g;
+    g.setCap(2);
+    const uint8_t live[] = {4, 9};
+    g.sync(live, 2);
+    TEST_ASSERT_EQUAL_UINT32(2, g.openCount());
+    TEST_ASSERT_FALSE(g.admits(5));
+    TEST_ASSERT_TRUE(g.admits(4)); // renewal of an open zone
+    TEST_ASSERT_EQUAL(OpenGate::Decision::HOLD, g.request(5, 60));
+    g.sync(live, 1); // 9 closed on its own timer, with no release()
+    TEST_ASSERT_TRUE(g.admits(5));
+    TEST_ASSERT_EQUAL_UINT8(5, g.nextAdmittable().zoneId); // sync() kept the queue
+}
+
+static void test_admits_neither_registers_nor_queues()
+{
+    OpenGate g;
+    g.setCap(1);
+    TEST_ASSERT_TRUE(g.admits(1));
+    TEST_ASSERT_EQUAL_UINT32(0, g.openCount());
+    g.request(1, 60);
+    TEST_ASSERT_FALSE(g.admits(2));
+    TEST_ASSERT_FALSE(g.isQueued(2)); // a refused manual open must not happen later
+}
+
+static void test_outputs_shared_by_two_zones_count_once()
+{
+    ZoneTable t;
+    const uint8_t index[] = {0, 0, 1, 2}; // zones 1 and 2 drive the same valve
+    for (uint8_t i = 0; i < 4; i++) {
+        Zone z;
+        z.id = (uint8_t)(i + 1);
+        z.node = 0xA;
+        z.index = index[i];
+        TEST_ASSERT_TRUE(t.upsert(z));
+    }
+    uint8_t ids[ZoneTable::MAX];
+    TEST_ASSERT_EQUAL_UINT(2, collectOpenOutputs(t, ids, [](const Zone &z) { return z.id != 4; }));
+    TEST_ASSERT_EQUAL_UINT8(1, ids[0]);
+    TEST_ASSERT_EQUAL_UINT8(3, ids[1]);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -175,6 +219,9 @@ void setup()
     RUN_TEST(test_valve_stays_open_when_its_pump_did_not_stop);
     RUN_TEST(test_reopened_zone_leaves_the_close_queue);
     RUN_TEST(test_cancel_frees_slot_and_drops_only_its_queued_open);
+    RUN_TEST(test_sync_counts_outputs_opened_by_any_origin);
+    RUN_TEST(test_admits_neither_registers_nor_queues);
+    RUN_TEST(test_outputs_shared_by_two_zones_count_once);
     exit(UNITY_END());
 }
 void loop() {}

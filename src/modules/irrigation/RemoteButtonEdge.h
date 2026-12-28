@@ -44,6 +44,14 @@ inline uint8_t resolveRemoteAction(uint8_t action, bool isOpen)
     return isOpen ? 0u : 1u; // RT_ACTION_TOGGLE: inverte
 }
 
+// Resposta do gateway a um gatilho. NACK também cancela o fallback da estação: uma recusa não pode ser contornada.
+inline uint8_t remoteTriggerReason(bool assigned, bool fired)
+{
+    if (fired)
+        return IrrigationProto::REASON_NONE;
+    return assigned ? IrrigationProto::REASON_INTERLOCKED : IrrigationProto::REASON_INVALID_ID;
+}
+
 // Rota de fallback P2P compilada pelo gateway para uma entrada-botão.
 struct FallbackRoute {
     uint32_t node = 0;   // 0 = sem fallback (zona grupo / alvo fw antigo / zona ausente)

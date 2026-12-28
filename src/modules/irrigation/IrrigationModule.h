@@ -9,6 +9,7 @@
 #include "modules/irrigation/FlashWriter.h"
 #include "modules/irrigation/FragmentReassembler.h"
 #include "modules/irrigation/GpoController.h"
+#include "modules/irrigation/IrrigationAirtime.h"
 #include "modules/irrigation/IrrigationGateway.h"
 #include "modules/irrigation/IrrigationProtocol.h"
 #include "modules/irrigation/IrrigationSettings.h"
@@ -153,7 +154,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwRunGroupCommand(uint8_t id, bool open, uint16_t durationS);    // controle manual do grupo
     // Controle de nível por boia (Task 5): avaliação, executor e CRUD.
     void gwLevelTick(uint32_t nowMs);
-    void gwDriveZone(uint8_t zoneId, bool open, uint16_t durS);
+    bool gwDriveZone(uint8_t zoneId, bool open, uint16_t durS);      // false = abertura recusada (auditada) ou não enviada
     bool gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap); // aloca id se 0; salva
     bool gwApplyLevelDelete(uint8_t id);
     bool gwApplySensorName(uint32_t node, uint8_t sensorIdx, const char *name); // set + saveSensorNames()
@@ -323,6 +324,14 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void handleGwEvento(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     void handleGwSetConfig(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h);
     uint32_t gwSensorStaleMs(uint32_t node) const; // validade da leitura de sensor de uma estação
+    uint16_t gwStationHbMinutes(uint32_t node) const;
+    void gwReleaseLevelRule(const LevelRule &old); // regra excluída ou trocada: fecha o que ela mantinha aberto
+    // Limite de simultaneidade (OpenGate): vale para toda abertura fora de grupo; renovação nunca é recusada.
+    bool gwOutputInUse(const Zone &z) const; // saída aberta, ou com ABRIR a caminho
+    void gwSyncOpenGate();
+    bool gwHasOpenSlot(const Zone &z);
+    // Abertura direta numa saída (pulso, portal): true = proibida por intertravamento ou limite, e já auditada.
+    bool gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t index, AuditOrigin origin);
     void gwTick(); // chamado no runOnce do GATEWAY 1×/s
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;
@@ -338,6 +347,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // P2P-fallback: preenche os campos de rota de fallback de `cfg` (config de UMA estação
     // `stationNode`) a partir das botoeiras/zonas/grupos do gateway, no push de SET_CONFIG.
     void gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSettings &cfg);
+    void gwRefreshFallbackRoutes(bool pushNow); // após mexer em zona, grupo ou associação
     void commitPairing();
     void factoryReset();
     void logFarmKey(); // dumps primary PSK as base64 to serial (spec §11.2)
@@ -348,6 +358,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void configureSensorPins();
     void configureInputPins();
     void stationInputFired(uint8_t i, uint8_t action); // avisa o gateway e arma o fallback P2P
+    bool sendRemoteTrigger(uint8_t i, uint8_t action, uint32_t seq);
     bool loadAllowlist();
     bool saveAllowlist();
     bool loadGatewayState();
@@ -368,7 +379,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     IrrigationSettings mergeRemoteConfig(const IrrigationSettings &fresh, uint32_t newEpoch) const;
     void activateSettings(const IrrigationSettings &merged);
     void sendAck(uint32_t to, uint32_t ackedSeq, uint8_t status, uint8_t reason);
-    void sendHeartbeat();
+    bool sendHeartbeat(); // false = não saiu: nada conta como reportado
+    static constexpr uint32_t HB_SETTLE_MS = 5000;
+    void requestSettledHeartbeat(); // após trocar a config: espera o debounce, senão iria sem os sensores
     // Pacote de dados já endereçado; nullptr (com LOG_WARN) se o pool esgotou: quem chama desiste do envio.
     meshtastic_MeshPacket *newPacket(NodeNum to);
     void logMemory(); // 1×/h: no longo prazo, um mínimo que só cai denuncia vazamento
@@ -440,7 +453,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool apWasUp = false;             // nível anterior de portal.apShouldBeUp() p/ detectar a borda OPEN->CLOSED.
     bool bleWindowActive = false;     // janela BLE sob demanda ativa neste boot (WiFi off, BLE on)
     uint32_t bleWindowDeadlineMs = 0; // fim da janela BLE -> reboot de retorno
-    bool bootHeartbeatPending = true;
+    bool bootHeartbeatPending = true; // boot ou config nova: heartbeat assim que possível
+    IrrigationAirtime::HeartbeatRetry hbRetry;
     // Controle de LOG_WARN de RTC (1×/h para não spam)
     uint32_t lastRtcWarnMs = 0;
     uint32_t lastMemLogMs = 0;
@@ -490,6 +504,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     ZoneFeedback _zoneFeedback; // zona acionada por entrada local do gateway, à espera do ACK
     void resolveZoneFeedback(uint8_t zoneId, bool ok);
     RemoteFallbackTracker _fallback{REMOTE_FALLBACK_DEFAULT_MS};
+    RemoteAnswerCache _remoteAnswers; // gateway
     // casamento ACK direto → feedback de comando: seq do comando direto P2P emitido por entrada.
     struct PendingDirect { uint32_t seq = 0; bool armed = false; };
     PendingDirect _pendingDirect[IrrigationSettings::MAX_DIGITAL_IN];

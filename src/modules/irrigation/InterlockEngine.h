@@ -22,6 +22,7 @@ constexpr size_t INTERLOCK_MAX = 16; // = InterlockTable::MAX (travado por stati
 // Forward decls: InterlockTable.h inclui este header (enums), então NÃO incluímos
 // InterlockTable.h aqui — evita include circular. Definição completa só no .cpp.
 class InterlockTable;
+class ZoneTable;
 struct InterlockRule;
 
 // Snapshot de uma leitura de sensor de uma estação.
@@ -54,6 +55,9 @@ class InterlockEngine {
     uint8_t evaluate(const InterlockTable &tbl, const SensorSnapshot *snaps, size_t nSnaps);
     // Veredito p/ uma zona, após evaluate().
     ZoneVerdict zoneVerdict(uint8_t zoneId) const;
+    // Veredito p/ uma saída física (pulso, portal). zoneId = zona que a usa (a bloqueada, se houver); 0 = nenhuma,
+    // e aí só valem as regras de "todas as zonas".
+    ZoneVerdict outputVerdict(const ZoneTable &zones, uint32_t node, uint8_t tipo, uint8_t index, uint8_t &zoneId) const;
 
   private:
     bool latched[INTERLOCK_MAX] = {false};

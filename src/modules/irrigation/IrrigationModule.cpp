@@ -381,6 +381,9 @@ IrrigationModule::IrrigationModule()
         loadWeather();               // config + regras de supressão climática
         loadRemoteButtons();         // Modo Remoto (Task 6): associações botoeira→saída
         gwRebuildLocalInterlocks();  // Fase 6b Task 14b: monta réplicas locais v5 e empurra via epoch
+        // Corrige rotas P2P velhas; o próximo heartbeat de cada estação dispara o envio.
+        gwRefreshFallbackRoutes(false);
+
         // Fase 6b Task 16: inicializa o log de auditoria persistente em flash do gateway.
 #ifdef FSCom
         {
@@ -539,13 +542,17 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
             // Estação: trata ACK de comando direto P2P (fallback) para acionar LED de confirmação.
             IrrigationProto::Ack ack;
             if (decodeAck(mp.decoded.payload.bytes, mp.decoded.payload.size, ack)) {
+                // Resposta do gateway ao gatilho: executado ou recusado, ele assumiu e o comando direto não sai.
+                if (settings.boundGateway != 0 && mp.from == settings.boundGateway &&
+                    _fallback.answer(ack.ackedSeq) != RemoteFallbackTracker::NONE)
+                    beginCmdFeedback(ack.status == ACK_OK ? LedPatternController::Mode::CMD_OK
+                                                          : LedPatternController::Mode::CMD_FAIL);
                 for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
                     if (_pendingDirect[i].armed && _pendingDirect[i].seq == ack.ackedSeq) {
                         bool ok = (ack.status == IrrigationProto::ACK_OK);
                         // Feedback de comando no LED de status: ACK do fallback P2P.
                         beginCmdFeedback(ok ? LedPatternController::Mode::CMD_OK : LedPatternController::Mode::CMD_FAIL);
                         _pendingDirect[i].armed = false;
-                        _fallback.clear(i);
                     }
                 }
             } else {
@@ -887,7 +894,7 @@ bool IrrigationModule::txPacket(meshtastic_MeshPacket *p)
     return true;
 }
 
-void IrrigationModule::sendHeartbeat()
+bool IrrigationModule::sendHeartbeat()
 {
     Heartbeat hb = {};
     hb.valveStates = valves.stateBitmap();
@@ -912,15 +919,23 @@ void IrrigationModule::sendHeartbeat()
 
     meshtastic_MeshPacket *p = newPacket(settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST);
     if (!p)
-        return; // sem noteReported(): a mudança de sensor segue pendente p/ o próximo tick
+        return false; // sem noteReported(): a mudança de sensor segue pendente
     p->decoded.payload.size = encodeHeartbeat(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, hb);
     if (!p->decoded.payload.size) {
         packetPool.release(p);
-        return;
+        return false;
     }
-    txPacket(p);
+    if (!txPacket(p))
+        return false; // canal cheio: nada foi reportado
     sampler.noteReported(millis());
     LOG_DEBUG("Irrigation heartbeat sent, valves=0x%x vbat=%u cV", hb.valveStates, hb.vbatCentiV);
+    return true;
+}
+
+void IrrigationModule::requestSettledHeartbeat()
+{
+    bootHeartbeatPending = true;
+    hbRetry.hold(millis(), HB_SETTLE_MS);
 }
 
 uint16_t IrrigationModule::batteryCentiV() const
@@ -1091,6 +1106,7 @@ void IrrigationModule::handleSetConfig(const meshtastic_MeshPacket &mp, const He
         return;
     }
     activateSettings(merged);
+    requestSettledHeartbeat(); // sem isto, a boia que mudar agora só seria relatada no próximo heartbeat periódico
     bool wasSafe = safeMode;
     safeMode = false;
     LOG_INFO("Irrigation: config applied epoch=%u from 0x%08x", newEpoch, mp.from);
@@ -1182,25 +1198,30 @@ void IrrigationModule::pollInputs()
     }
 }
 
+bool IrrigationModule::sendRemoteTrigger(uint8_t i, uint8_t action, uint32_t seq)
+{
+    meshtastic_MeshPacket *p = settings.boundGateway ? newPacket(settings.boundGateway) : nullptr;
+    if (!p)
+        return false;
+    IrrigationProto::RemoteTrigger rt{i, action};
+    p->decoded.payload.size =
+        (uint16_t)IrrigationProto::encodeRemoteTrigger(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), seq, rt);
+    if (!p->decoded.payload.size) {
+        packetPool.release(p);
+        return false;
+    }
+    return txPacket(p);
+}
+
 void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
 {
     _inputLastAction[i] = action;
-    if (settings.boundGateway != 0) {
-        // Sem pacote: o fallback P2P armado abaixo ainda cobre o acionamento.
-        if (meshtastic_MeshPacket *p = newPacket(settings.boundGateway)) {
-            IrrigationProto::RemoteTrigger rt{i, action};
-            p->decoded.payload.size = (uint16_t)IrrigationProto::encodeRemoteTrigger(
-                p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, rt);
-            if (p->decoded.payload.size)
-                txPacket(p);
-            else
-                packetPool.release(p);
-        }
-    }
-    if (settings.btnFallbackNode[i] != 0) {
-        _fallback.setWindow(settings.remoteFallbackMs ? settings.remoteFallbackMs : REMOTE_FALLBACK_DEFAULT_MS);
-        _fallback.arm(i, millis());
-    }
+    _pendingDirect[i].armed = false; // o ACK de um comando direto anterior não fala deste acionamento
+    const uint32_t seq = ++txSeq;
+    const bool sent = sendRemoteTrigger(i, action, seq);
+    // Não saiu (sem gateway ou sem pacote): seq 0, e o fallback P2P cobre o acionamento no fim do prazo.
+    _fallback.setWindow(settings.remoteFallbackMs ? settings.remoteFallbackMs : REMOTE_FALLBACK_DEFAULT_MS);
+    _fallback.arm(i, millis(), sent ? seq : 0);
 }
 
 void IrrigationModule::logMemory()
@@ -1371,15 +1392,6 @@ int32_t IrrigationModule::runOnce()
         refreshLedMode();
         return 1000; // Task 6: cadência de 1 s (substitui 60 s/1 s condicional anterior)
     }
-    if (sampler.earlyHeartbeatDue(millis()))
-        sendHeartbeat(); // mudança significativa de sensor: reporte antecipado (rate-limited no sampler)
-
-    if (bootHeartbeatPending && millis() > 10000) {
-        bootHeartbeatPending = false;
-        lastHeartbeatMs = millis();
-        sendHeartbeat();
-    }
-
     {
         uint32_t baseMs = (uint32_t)settings.hbMinutes * 60u * 1000u;
         float chUtil = airTime ? airTime->channelUtilizationPercent() : 0.0f;
@@ -1393,13 +1405,21 @@ int32_t IrrigationModule::runOnce()
             hbJitterMs = IrrigationAirtime::hbJitterOffsetMs(nodeDB->getNodeNum(), settings.configEpoch, win);
         }
 
-        if (!Throttle::isWithinTimespanMs(lastHeartbeatMs, effectiveMs + hbJitterMs)) {
-            lastHeartbeatMs = millis();
-            sendHeartbeat();
+        // Mudança significativa de sensor (rate-limited no sampler), boot/config nova, ou período vencido.
+        const bool due = sampler.earlyHeartbeatDue(millis()) || (bootHeartbeatPending && Throttle::hasElapsed(0, 10000)) ||
+                         Throttle::hasElapsed(lastHeartbeatMs, effectiveMs + hbJitterMs);
+        if (due && hbRetry.ready(millis())) {
+            if (sendHeartbeat()) {
+                bootHeartbeatPending = false;
+                lastHeartbeatMs = millis();
+                hbRetry.onSent();
+            } else {
+                hbRetry.onDropped(millis(), nodeDB->getNodeNum()); // segue devido: tenta de novo após a espera
+            }
         }
     }
 
-    // P2P fallback: gatilhos sem REMOTE_LED a tempo → comando direto ao nó alvo.
+    // P2P fallback: gatilhos sem resposta do gateway a tempo → comando direto ao nó alvo.
     {
         uint8_t exp[IrrigationSettings::MAX_DIGITAL_IN];
         size_t k = _fallback.takeExpired(millis(), exp, IrrigationSettings::MAX_DIGITAL_IN);
@@ -1444,6 +1464,10 @@ int32_t IrrigationModule::runOnce()
                 packetPool.release(p);
             }
         }
+        // Gatilho ou resposta perdidos: repete com o mesmo seq, que o gateway nunca executa duas vezes.
+        uint32_t seq = 0;
+        for (uint8_t i; (i = _fallback.takeResend(millis(), seq)) != RemoteFallbackTracker::NONE;)
+            sendRemoteTrigger(i, _inputLastAction[i], seq);
     }
 
     refreshLedMode();
@@ -2601,31 +2625,69 @@ WeatherVerdict IrrigationModule::weatherVerdictForZone(uint8_t zoneId)
 
 // Abre/fecha uma zona pelo caminho canônico: grupo hidráulico se for zona-membro,
 // senão comando direto de válvula/GPO. Espelha o bloco OPEN/CLOSE do scheduler.
-void IrrigationModule::gwDriveZone(uint8_t zoneId, bool open, uint16_t durS)
+bool IrrigationModule::gwDriveZone(uint8_t zoneId, bool open, uint16_t durS)
 {
     const Zone *z = gateway.zones.byId(zoneId);
     if (!z)
-        return;
+        return false;
     const StationEntry *st = gateway.stations.byNode(z->node);
     uint8_t attempts = (st && st->retries > 0) ? st->retries : 3;
     if (open) {
-        if (routeZoneToGroup(zoneId, true, durS)) // grupo cuida da coreografia da bomba
-            return;
-        // Zona livre (bomba fora de grupo): o caminho direto NÃO passa por routeZoneToGroup,
-        // então repete aqui o veto de intertravamento que todo open canônico aplica — senão o
-        // controle de nível reabriria uma bomba fechada+bloqueada por segurança (review I1).
+        // Veto antes de tudo: senão o controle de nível reabriria uma bomba fechada+bloqueada por segurança (review I1).
         if (gateway.interlockEngine.zoneVerdict(zoneId).bloqueada) {
             auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, z->node);
-            return;
+            return false;
         }
-        gwSendValveCmd(z->node, z->index, z->tipo, 1, durS, z->id, attempts);
-    } else {
-        if (routeZoneToGroup(zoneId, false, 0))
-            return;
-        gateway.openGate.release(zoneId);
-        if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1)) // sem pacote livre: a fila insiste
-            gateway.closeQueue.push(zoneId, !isLocalTarget(z->node, nodeDB->getNodeNum()));
+        if (routeZoneToGroup(zoneId, true, durS)) // grupo cuida da coreografia da bomba
+            return true;
+        if (!gwHasOpenSlot(*z)) { // sem fila: a regra tenta de novo na próxima renovação (60 s)
+            auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, z->node);
+            return false;
+        }
+        return gwSendValveCmd(z->node, z->index, z->tipo, 1, durS, z->id, attempts) != 0;
     }
+    if (routeZoneToGroup(zoneId, false, 0))
+        return true;
+    gateway.openGate.cancel(zoneId);
+    if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1)) // sem pacote livre: a fila insiste
+        gateway.closeQueue.push(zoneId, !isLocalTarget(z->node, nodeDB->getNodeNum()));
+    return true;
+}
+
+bool IrrigationModule::gwOutputInUse(const Zone &z) const
+{
+    uint8_t zone = 0, action = 0;
+    if (gateway.tracker.pendingFor(z.node, z.index, z.tipo, zone, action))
+        return action == 1; // vale a ordem no ar: abrindo conta, fechando não
+    return gwZoneLive(z).open;
+}
+
+void IrrigationModule::gwSyncOpenGate()
+{
+    uint8_t ids[ZoneTable::MAX];
+    // A bomba de um grupo acompanha as válvulas dele: não ocupa vaga.
+    const size_t n =
+        collectOpenOutputs(gateway.zones, ids, [this](const Zone &z) { return !gwGroupOfPump(z.id) && gwOutputInUse(z); });
+    gateway.openGate.sync(ids, n);
+}
+
+bool IrrigationModule::gwHasOpenSlot(const Zone &z)
+{
+    if (gwGroupOfPump(z.id) || gwOutputInUse(z)) // já aberta, talvez por outra zona da mesma saída: é renovação
+        return true;
+    gwSyncOpenGate();
+    return gateway.openGate.admits(z.id);
+}
+
+bool IrrigationModule::gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t index, AuditOrigin origin)
+{
+    uint8_t zoneId = 0;
+    const ZoneVerdict v = gateway.interlockEngine.outputVerdict(gateway.zones, node, tipo, index, zoneId);
+    const Zone *z = gateway.zones.byId(zoneId);
+    if (!v.bloqueada && (!z || gwHasOpenSlot(*z)))
+        return false;
+    auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
+    return true;
 }
 
 void IrrigationModule::gwStopProgramZone(uint8_t zoneId)
@@ -2667,7 +2729,7 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
                     in.active = (t->sensors[k].valueCenti != 0);
                     break;
                 }
-            in.fresh = ((uint32_t)(nowMs - t->atMs) <= (uint32_t)r->staleTimeoutS * 1000u);
+            in.fresh = ((uint32_t)(nowMs - t->atMs) <= levelStaleMs(r->staleTimeoutS, gwStationHbMinutes(r->sensorNode)));
         } else if (r->sensorNode == nodeDB->getNodeNum()) {
             IrrigationProto::SensorReading own[IrrigationSettings::MAX_SENSORS];
             size_t nOwn = sampler.readings(own);
@@ -2689,8 +2751,8 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
         switch (it.act) {
         case LevelIntent::Act::START:
         case LevelIntent::Act::RENEW:
-            gwDriveZone(it.zoneId, true, it.durS);
-            if (it.act == LevelIntent::Act::START) {
+            // A recusa já foi auditada; se a renovação conseguir abrir depois, é ali que o ABRIR entra no log.
+            if (gwDriveZone(it.zoneId, true, it.durS) && gateway.levelEngine.noteDriven(it.ruleId)) {
                 const Zone *z = gateway.zones.byId(it.zoneId);
                 auditEvent(AuditOrigin::NIVEL, AuditAction::ABRIR, it.zoneId, AuditResult::OK, z ? z->node : 0);
             }
@@ -2734,18 +2796,35 @@ bool IrrigationModule::gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap
             return false;
         }
     }
+    const LevelRule *cur = gateway.levels.byId(r.id);
+    const LevelRule old = cur ? *cur : LevelRule{};
     if (!gateway.levels.upsert(r)) {
         snprintf(err, errCap, "tabela de niveis cheia");
         return false;
     }
+    if (old.id != 0 && levelRuleRewired(old, r))
+        gwReleaseLevelRule(old);
     saveLevels();
     return true;
 }
 
+void IrrigationModule::gwReleaseLevelRule(const LevelRule &old)
+{
+    if (!gateway.levelEngine.release(gateway.levels, old, millis()))
+        return;
+    gwDriveZone(old.targetZoneId, false, 0);
+    const Zone *z = gateway.zones.byId(old.targetZoneId);
+    auditEvent(AuditOrigin::NIVEL, AuditAction::FECHAR, old.targetZoneId, AuditResult::OK, z ? z->node : 0);
+}
+
 bool IrrigationModule::gwApplyLevelDelete(uint8_t id)
 {
-    if (!gateway.levels.removeById(id))
+    const LevelRule *cur = gateway.levels.byId(id);
+    if (!cur)
         return false;
+    const LevelRule old = *cur;
+    gateway.levels.removeById(id);
+    gwReleaseLevelRule(old);
     saveLevels();
     return true;
 }
@@ -3156,6 +3235,7 @@ bool IrrigationModule::gwApplyGroupUpsert(HydraulicGroup &g, char *err, size_t e
             gateway.closeQueue.push(z->id, true);
     }
     saveGroups();
+    gwRefreshFallbackRoutes(true); // membro de grupo não tem rota P2P direta
     return true;
 }
 
@@ -3171,6 +3251,7 @@ bool IrrigationModule::gwApplyGroupDelete(uint8_t id, char *err, size_t errCap)
     }
     gateway.groupEngine.forget(id);
     saveGroups();
+    gwRefreshFallbackRoutes(true);
     return true;
 }
 
@@ -3300,6 +3381,7 @@ bool IrrigationModule::gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap
     saveGatewayState();
     if (moved)
         gwRebuildLocalInterlocks(); // a réplica na estação é por saída, não por zona
+    gwRefreshFallbackRoutes(true);  // idem a rota P2P das botoeiras (saída e duração)
     return true;
 }
 bool IrrigationModule::gwApplyZoneDelete(uint8_t id, char *err, size_t errCap)
@@ -3407,12 +3489,16 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         // Fase 7b: zona de grupo vai pelo motor (bomba + coreografia), não válvula direta.
         if (routeZoneToGroup(z->id, true, dur))
             return true;
+        if (!gwHasOpenSlot(*z)) { // recusa em vez de fila: abrir muito depois, sem ninguém olhando, é pior
+            auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
+            return false;
+        }
         return gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
     }
     if (c.kind == K::CLOSE) {
         if (routeZoneToGroup(z->id, false, 0))
             return true;
-        gateway.openGate.release(z->id); // balanceia a contagem de simultaneidade (no-op se não estava aberta)
+        gateway.openGate.cancel(z->id); // libera a vaga e desiste da abertura que ainda a esperava
         return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1) != 0;
     }
     return false;
@@ -3596,6 +3682,8 @@ bool IrrigationModule::gwStationPulse(const IrrigationWeb::StationPulseReq &r)
                 return false;
         }
     }
+    if (gwRefuseOutputOpen(r.node, r.tipo, r.index, AuditOrigin::PAINEL))
+        return false;
     uint8_t attempts = e->retries > 0 ? e->retries : 3;
     return gwSendValveCmd(r.node, r.index, r.tipo, 1 /*abrir*/, r.durationS, 0 /*sem zona*/, attempts) != 0;
 }
@@ -3843,6 +3931,7 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     saveGroups();        // tabela de grupos hidráulicos (arquivo separado)
     saveRemoteButtons(); // associações botoeira→zona (§5.5 Modo Remoto)
     gwRebuildLocalInterlocks();
+    gwRefreshFallbackRoutes(true);
     // §8.9: audita importação de configuração — CONFIG_EPOCH é a ação existente mais próxima
     // de "substituição em bloco das tabelas de config via painel".
     auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, AuditResult::OK);
@@ -3854,6 +3943,9 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
 
 bool IrrigationModule::portalPulse(const IrrigationWeb::PortalPulseReq &p)
 {
+    // No gateway não há réplica local das regras: a saída própria passa pelo mesmo veto das zonas.
+    if (gwIsGateway() && gwRefuseOutputOpen(nodeDB->getNodeNum(), 0, p.valveId, AuditOrigin::PORTAL_CAMPO))
+        return false;
     // Teste de pulso local: abre a válvula com fechamento automático pelo timer fail-safe.
     bool ok = valves.open(p.valveId, p.durationS, settings.maxOpenConfigS, millis()) == ValveController::Result::OK;
     // §8.9: audita pulso solicitado pelo portal de campo.
@@ -3921,13 +4013,17 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::ABRIR, c.zoneId, AuditResult::OK);
                 return true;
             }
+            if (!gwHasOpenSlot(*z)) {
+                auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
+                return false;
+            }
             sent = gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
         } else {
             if (routeZoneToGroup(z->id, false, 0)) {
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::FECHAR, c.zoneId, AuditResult::OK);
                 return true;
             }
-            gateway.openGate.release(z->id); // balanceia a contagem de simultaneidade (no-op se não estava aberta)
+            gateway.openGate.cancel(z->id); // libera a vaga e desiste da abertura que ainda a esperava
             sent = gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1) != 0;
         }
         // §8.9: audita comando de rede via portal (gateway aplica localmente).
@@ -3990,6 +4086,8 @@ bool IrrigationModule::portalGpo(const IrrigationWeb::PortalGpoReq &r)
         auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::CMD_REJEITADO, REASON_BAD_PAYLOAD, AuditResult::NACK);
         return false;
     }
+    if (r.action == 1 && gwIsGateway() && gwRefuseOutputOpen(nodeDB->getNodeNum(), 1, r.gpoId, AuditOrigin::PORTAL_CAMPO))
+        return false;
     GpoController::Result res = gpos.command(r.gpoId, r.action, r.durationS, millis());
     bool ok = (res == GpoController::Result::OK);
     auditEvent(AuditOrigin::PORTAL_CAMPO, r.action ? AuditAction::GPO_ON : AuditAction::GPO_OFF, r.gpoId,
@@ -4022,7 +4120,11 @@ bool IrrigationModule::portalRestoreConfig(const char *json, size_t len, uint32_
     if (!saveIrrigationSettings(merged))
         return false;
     activateSettings(merged);
-    sendHeartbeat(); // reporta o novo epoch ao gateway (= "o gateway é avisado")
+    // Reporta o novo epoch ao gateway (= "o gateway é avisado").
+    if ((IrrigationRole)settings.role == IrrigationRole::ESTACAO)
+        requestSettledHeartbeat();
+    else
+        sendHeartbeat();
     auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::CONFIG_EPOCH, 0, AuditResult::OK);
     return true;
 }
@@ -4071,6 +4173,15 @@ static uint16_t stationMaxOpenS(const StationEntry *st)
     return cfg.maxOpenConfigS;
 }
 
+uint16_t IrrigationModule::gwStationHbMinutes(uint32_t node) const
+{
+    const StationEntry *st = gateway.stations.byNode(node);
+    IrrigationSettings cfg; // sem config adotada: valores de fábrica
+    if (st && st->desiredEpoch != 0)
+        migrateIrrigationSettings(st->blob, sizeof(st->blob), cfg);
+    return cfg.hbMinutes;
+}
+
 // Decisão §2: loop principal do gateway — scheduler, espelho, retries, silêncio.
 void IrrigationModule::gwTick()
 {
@@ -4104,6 +4215,7 @@ void IrrigationModule::gwTick()
         // Avalia regras; cap == 0 = sem limite de simultaneidade.
         uint8_t cap = gateway.interlockEngine.evaluate(gateway.interlocks, snaps, ns);
         gateway.openGate.setCap(cap);
+        gwSyncOpenGate(); // conta o que está aberto de fato, por qualquer origem
 
         // fechar_e_bloquear: fecha zona na BORDA DE SUBIDA (evita spam rádio por tick).
         // interlockClosedMask é um bitmap de 256 bits indexado por zoneId.
@@ -4195,12 +4307,16 @@ void IrrigationModule::gwTick()
                     auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, a.zoneId,
                                AuditResult::NACK, z->node);
                     // Não abre; se a regra persistir, continuará bloqueado no próximo tick.
-                } else if (gateway.openGate.request(a.zoneId, dur) == OpenGate::Decision::ADMIT) {
+                } else if (gwHasOpenSlot(*z)) {
                     gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, a.zoneId, attempts, AuditOrigin::CRONOGRAMA);
+                } else {
+                    gateway.openGate.request(a.zoneId, dur); // sem vaga: espera na fila até o fim da etapa
                 }
-                // HOLD: enfileirado com dur clampeado; dreno abaixo libera quando houver capacidade.
             } else { // CLOSE
-                gateway.openGate.release(a.zoneId);
+                // A etapa acabou à espera de vaga: não regou, e não pode abrir fora do horário.
+                if (gateway.openGate.isQueued(a.zoneId))
+                    auditEvent(AuditOrigin::CRONOGRAMA, AuditAction::CMD_REJEITADO, a.zoneId, AuditResult::NACK, z->node);
+                gateway.openGate.cancel(a.zoneId);
                 gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, a.zoneId, 1);
             }
         }
@@ -4226,6 +4342,7 @@ void IrrigationModule::gwTick()
     // --- Fase 6b: drena a fila de simultaneidade enquanto houver capacidade ---
     {
         OpenGate::Pending p;
+        gwSyncOpenGate(); // inclui o que o nível e o cronograma abriram neste tick
         while ((p = gateway.openGate.nextAdmittable()).zoneId != 0) {
             const Zone *qz = gateway.zones.byId(p.zoneId);
             if (!qz)
@@ -4381,6 +4498,32 @@ void IrrigationModule::gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSe
         cfg.btnFallbackKind = (uint8_t)((cfg.btnFallbackKind & ~(0x3u << (2 * i))) | ((r.kind & 0x3u) << (2 * i)));
     }
     cfg.remoteFallbackMs = 0; // usa o default compilado (REMOTE_FALLBACK_DEFAULT_MS)
+}
+
+// Recompila as rotas P2P e sobe o epoch só das estações em que mudaram: cada envio fecha as saídas da estação.
+void IrrigationModule::gwRefreshFallbackRoutes(bool pushNow)
+{
+    uint32_t changed[StationRegistry::MAX];
+    size_t n = 0;
+    for (size_t i = 0; i < gateway.stations.count(); i++) {
+        StationEntry *e = gateway.stations.mutableByNode(gateway.stations.nodeAt(i)->node);
+        IrrigationSettings cfg;
+        if (e->desiredEpoch == 0 || !migrateIrrigationSettings(e->blob, sizeof(e->blob), cfg))
+            continue;
+        gwOverlayFallbackRoute(e->node, cfg);
+        if (memcmp(e->blob, &cfg, sizeof(e->blob)) == 0)
+            continue;
+        memcpy(e->blob, &cfg, sizeof(e->blob));
+        e->desiredEpoch += 1;
+        changed[n++] = e->node;
+    }
+    if (n == 0)
+        return;
+    saveGatewayState();
+    for (size_t i = 0; pushNow && i < n; i++) {
+        const StationTelemetry *tel = gateway.telemetry.byNode(changed[i]);
+        gwReconcileEpoch(changed[i], tel ? tel->configEpoch : 0);
+    }
 }
 
 // Decisão §3: reconciliação de epoch com cooldown de 30 s.
@@ -4665,6 +4808,7 @@ void IrrigationModule::handleGwSetConfig(const meshtastic_MeshPacket &mp, const 
         gateway.stations.adoptConfig(mp.from, reasm.blob(), reasm.blobLen(), reasm.epoch());
         saveGatewayState(); // persiste após mutação (decisão §5)
         gwRebuildLocalInterlocks(); // Fase 6b Task 14c: re-injeta regras locais após adoptConfig sobrescrever o blob
+        gwRefreshFallbackRoutes(true); // idem as rotas P2P (o nó de serviço as grava vazias)
 
         Alert a;
         a.type = AlertType::CONFIG_ADOPTED;
@@ -4934,18 +5078,28 @@ void IrrigationModule::handleRemoteLed(const meshtastic_MeshPacket &mp, const Ir
 
 void IrrigationModule::handleRemoteTrigger(const meshtastic_MeshPacket &mp, const IrrigationProto::Header &h)
 {
-    if (!seqTable.checkAndUpdate(mp.from, h.seq)) {
-        LOG_WARN("Irrigation GW: replayed remote-trigger seq %u from 0x%08x", h.seq, mp.from);
+    // Todo gatilho tem resposta, recusa inclusive: sem ela a estação manda o comando direto à válvula.
+    if (!senderAuthorized(mp.from, h.flags)) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_UNAUTHORIZED);
         return;
     }
-    if (!senderAuthorized(mp.from, h.flags))
+    uint8_t reason = REASON_NONE;
+    if (!seqTable.checkAndUpdate(mp.from, h.seq)) {
+        LOG_WARN("Irrigation GW: replayed remote-trigger seq %u from 0x%08x", h.seq, mp.from);
+        if (_remoteAnswers.find(mp.from, h.seq, millis(), reason)) // a resposta se perdeu: repete, sem acionar
+            sendAck(mp.from, h.seq, reason == REASON_NONE ? ACK_OK : ACK_NACK, reason);
         return;
+    }
     IrrigationProto::RemoteTrigger rt;
     if (!decodeRemoteTrigger(mp.decoded.payload.bytes, mp.decoded.payload.size, rt))
-        return;
-    if (!rateLimiter.allowCommand(gwRemoteWouldOpen(mp.from, rt.inputIdx, rt.action), millis()))
-        return;
-    gwFireRemote(mp.from, rt.inputIdx, rt.action);
+        reason = REASON_BAD_PAYLOAD;
+    else if (!rateLimiter.allowCommand(gwRemoteWouldOpen(mp.from, rt.inputIdx, rt.action), millis()))
+        reason = REASON_RATE_LIMIT;
+    else
+        reason = remoteTriggerReason(gateway.remoteButtons.hasTrigger(mp.from, rt.inputIdx),
+                                     gwFireRemote(mp.from, rt.inputIdx, rt.action) != 0);
+    _remoteAnswers.put(mp.from, h.seq, reason, millis());
+    sendAck(mp.from, h.seq, reason == REASON_NONE ? ACK_OK : ACK_NACK, reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -4955,8 +5109,13 @@ void IrrigationModule::handleRemoteTrigger(const meshtastic_MeshPacket &mp, cons
 bool IrrigationModule::gwRunCommandOpen(uint8_t zoneId)
 {
     const Zone *z = gateway.zones.byId(zoneId);
-    if (!z || safeMode || gateway.interlockEngine.zoneVerdict(z->id).bloqueada)
+    if (!z || safeMode)
         return false;
+    // Zona de grupo não disputa vaga: quem a admite é o motor.
+    if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada || (!gateway.groups.byZone(z->id) && !gwHasOpenSlot(*z))) {
+        auditEvent(AuditOrigin::MODO_REMOTO, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
+        return false;
+    }
     uint16_t dur = z->padraoMin > 0 ? (uint16_t)(z->padraoMin * 60) : DEFAULT_MANUAL_OPEN_S;
     if (z->maxMin > 0 && dur > (uint16_t)(z->maxMin * 60))
         dur = (uint16_t)(z->maxMin * 60);
@@ -4974,7 +5133,7 @@ bool IrrigationModule::gwRunCommandClose(uint8_t zoneId)
         return false;
     if (routeZoneToGroup(z->id, false, 0))
         return true;
-    gateway.openGate.release(z->id);
+    gateway.openGate.cancel(z->id);
     return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1, AuditOrigin::MODO_REMOTO) != 0;
 }
 
@@ -5164,6 +5323,9 @@ void IrrigationModule::gwRecomputeNodeBtnConfig(uint32_t node)
             return;
         cfg.digitalInBtnMask = btnMask;
         cfg.digitalInLedIdx = ledIdx;
+        gwOverlayFallbackRoute(node, cfg);
+        if (memcmp(e->blob, &cfg, sizeof(e->blob)) == 0)
+            return; // nada mudou: não reenviar
         memcpy(e->blob, &cfg, sizeof(e->blob));
         e->desiredEpoch += 1;
         saveGatewayState();
@@ -5196,6 +5358,9 @@ bool IrrigationModule::gwPushStationInputConfig(uint32_t node,
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
         cfg.digitalInMode[i] = (InputMode)modes[i];
     cfg.digitalInActiveLow = activeLow;
+    gwOverlayFallbackRoute(node, cfg);
+    if (memcmp(e->blob, &cfg, sizeof(e->blob)) == 0)
+        return true; // nada mudou: não reenviar
     memcpy(e->blob, &cfg, sizeof(e->blob));
     e->desiredEpoch += 1;
     saveGatewayState();
@@ -5255,45 +5420,17 @@ bool IrrigationModule::gwApplyAcionamentoEntrada(uint32_t node, uint8_t i, uint8
     else
         activeLow &= (uint8_t)~(uint8_t)(1u << i);
 
-    // Empurra a nova config de entrada via gwPushStationInputConfig.
-    if (!gwPushStationInputConfig(node, modes, activeLow))
+    // Tabela ANTES do envio: a rota de fallback que segue na config é compilada a partir dela.
+    const RemoteButtonTable before = gateway.remoteButtons;
+    if (!gateway.remoteButtons.setInputTarget(node, i, targetZoneId))
+        return false; // tabela cheia: nem a tabela nem a estação mudaram
+    if (!gwPushStationInputConfig(node, modes, activeLow)) {
+        gateway.remoteButtons = before;
         return false;
-
-    // Atualiza RemoteButtonTable: upsert (targetZoneId != 0) ou remove (targetZoneId == 0).
-    if (targetZoneId != 0) {
-        // Verifica se ja existe associacao para (node, i); atualiza ou cria.
-        const RemoteAssoc *found[RemoteButtonTable::MAX];
-        size_t nf = gateway.remoteButtons.findByTrigger(node, i, found, RemoteButtonTable::MAX);
-        if (nf > 0) {
-            // Muta o primeiro encontrado com o novo targetZoneId.
-            RemoteAssoc updated = *found[0];
-            updated.targetZoneId = targetZoneId;
-            gateway.remoteButtons.upsert(updated);
-        } else {
-            // Cria nova associacao.
-            RemoteAssoc a{};
-            a.id = gwAllocRemoteId();
-            if (a.id == 0) return false; // tabela cheia
-            a.enabled = 1;
-            a.targetZoneId = targetZoneId;
-            a.triggers[0] = {node, i, 255};
-            gateway.remoteButtons.upsert(a);
-        }
-        saveRemoteButtons();
-        gwPushRemoteLed();
-    } else {
-        // Limpar: remove associacoes cujo unico gatilho seja (node, i).
-        const RemoteAssoc *found[RemoteButtonTable::MAX];
-        size_t nf = gateway.remoteButtons.findByTrigger(node, i, found, RemoteButtonTable::MAX);
-        for (size_t fi = 0; fi < nf; fi++) {
-            uint8_t aid = found[fi]->id;
-            gateway.remoteButtons.removeById(aid);
-        }
-        if (nf > 0) {
-            saveRemoteButtons();
-            gwPushRemoteLed();
-        }
     }
+    saveRemoteButtons();
+    gwRefreshFallbackRoutes(true); // outras estações que partilhavam a associação
+    gwPushRemoteLed();
     return true;
 }
 
@@ -5323,6 +5460,7 @@ bool IrrigationModule::gwApplyRemoteUpsert(const IrrigationWeb::RemoteUpsertReq 
         return false;
     saveRemoteButtons();
     gwPushStationBtnConfig(a);
+    gwRefreshFallbackRoutes(true); // nós que saíram desta associação
     gwPushRemoteLed();
     return true;
 }

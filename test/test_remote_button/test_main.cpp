@@ -53,6 +53,13 @@ static void test_compileFallbackRoute_gpo_kind()
     TEST_ASSERT_EQUAL_UINT8(1, r.kind); // GPO
 }
 
+static void test_every_trigger_outcome_has_an_answer()
+{
+    TEST_ASSERT_EQUAL_UINT8(IrrigationProto::REASON_NONE, remoteTriggerReason(true, true));
+    TEST_ASSERT_EQUAL_UINT8(IrrigationProto::REASON_INTERLOCKED, remoteTriggerReason(true, false));
+    TEST_ASSERT_EQUAL_UINT8(IrrigationProto::REASON_INVALID_ID, remoteTriggerReason(false, false));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -62,6 +69,7 @@ void setup()
     RUN_TEST(test_compileFallbackRoute_group_is_empty);
     RUN_TEST(test_compileFallbackRoute_old_fw_is_empty);
     RUN_TEST(test_compileFallbackRoute_gpo_kind);
+    RUN_TEST(test_every_trigger_outcome_has_an_answer);
     exit(UNITY_END());
 }
 

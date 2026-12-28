@@ -1,8 +1,10 @@
 #pragma once
+#include "modules/irrigation/GatewayTables.h" // ZoneTable
 #include <stddef.h>
 #include <stdint.h>
 
-// Contagem global de saídas abertas + fila FIFO de aberturas pendentes.
+// Contagem global de saídas abertas + fila FIFO de aberturas pendentes. sync() a acerta com o estado real, para
+// valer qualquer origem; só o cronograma usa a fila, as aberturas manuais são recusadas (admits() == false).
 // A fila carrega {zoneId, durationS} para o glue reabrir com a duração do passo
 // que enfileirou. Não sabe de intertravamentos: o glue combina o veredito do
 // InterlockEngine (zona bloqueada) com a decisão de capacidade daqui.
@@ -17,11 +19,13 @@ class OpenGate {
     Decision request(uint8_t zoneId, uint16_t durationS); // registra abertura; enfileira se cheia
     void release(uint8_t zoneId);      // zona fechou
     void cancel(uint8_t zoneId);       // release + desiste da abertura em espera, se houver
+    void sync(const uint8_t *zoneIds, size_t n); // o que está aberto ou abrindo agora; não mexe na fila
+    bool admits(uint8_t zoneId) const { return isOpen(zoneId) || hasCapacity(); } // não registra nem enfileira
     Pending nextAdmittable();          // {0,0} = nada a admitir agora; senão desenfileira 1
     size_t openCount() const;
     void dropQueued(); // desiste das aberturas em espera
     bool isQueued(uint8_t zoneId) const;
-    bool isOpen(uint8_t zoneId) const; // true se a zona está registrada como aberta
+    bool isOpen(uint8_t zoneId) const; // (zoneId != 0) true se a zona está registrada como aberta
 
   private:
     uint8_t open[MAX_OPEN] = {0};
@@ -31,6 +35,23 @@ class OpenGate {
     bool hasCapacity() const { return capOpen == 0 || openCount() < capOpen; }
     bool markOpen(uint8_t zoneId);
 };
+
+// Zonas a contar em sync(): cada saída física uma vez só, mesmo que duas zonas a usem. counts(zona) -> bool.
+template <class Counts> size_t collectOpenOutputs(const ZoneTable &zones, uint8_t (&ids)[ZoneTable::MAX], Counts counts)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < zones.count(); i++) {
+        const Zone *z = zones.zoneAt(i);
+        bool seen = false;
+        for (size_t k = 0; k < n && !seen; k++) {
+            const Zone *o = zones.byId(ids[k]);
+            seen = o->node == z->node && o->tipo == z->tipo && o->index == z->index;
+        }
+        if (!seen && counts(*z))
+            ids[n++] = z->id;
+    }
+    return n;
+}
 
 // Fechamentos do "fechar tudo", espaçados para não encher a fila de TX (16) nem o canal.
 class CloseQueue

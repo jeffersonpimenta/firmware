@@ -43,6 +43,11 @@ void OpenGate::cancel(uint8_t zoneId)
         qSize++;
     }
 }
+void OpenGate::sync(const uint8_t *zoneIds, size_t n)
+{
+    for (size_t i = 0; i < MAX_OPEN; i++)
+        open[i] = i < n ? zoneIds[i] : 0;
+}
 OpenGate::Pending OpenGate::nextAdmittable() {
     if (qSize == 0 || !hasCapacity()) return {};
     Pending p = queue[qHead]; qHead = (qHead + 1) % MAX_QUEUE; qSize--;

@@ -129,6 +129,124 @@ static void test_holdOff_rests_before_filling_again()
     TEST_ASSERT_EQUAL(Act::START, step(e, t, freshInput(true), stop + rest).act);
 }
 
+static const LevelInput LOW_LEVEL{true, true, true}; // present, active, fresh
+
+// Rule on and its zone opened by the executor.
+static void startFilling(LevelControlEngine &e, LevelControlTable &t, uint32_t nowMs)
+{
+    TEST_ASSERT_EQUAL(Act::START, step(e, t, LOW_LEVEL, nowMs).act);
+    TEST_ASSERT_TRUE(e.noteDriven(1));
+}
+
+// Bug C: deleting or rewiring a rule that was filling left the pump on with nobody watching the float.
+static void test_deleted_rule_closes_what_it_opened()
+{
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelControlEngine e;
+    startFilling(e, t, 60000);
+    t.removeById(1);
+    TEST_ASSERT_TRUE(e.release(t, rule1(), 61000));
+    TEST_ASSERT_FALSE(e.release(t, rule1(), 62000)); // closed once
+}
+
+static void test_rewired_rule_closes_old_target_and_rests_before_restarting()
+{
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelControlEngine e;
+    startFilling(e, t, 60000);
+    LevelRule r = rule1();
+    r.targetZoneId = 6;
+    t.upsert(r);
+    TEST_ASSERT_TRUE(e.release(t, rule1(), 61000));
+    TEST_ASSERT_EQUAL(Act::NONE, step(e, t, LOW_LEVEL, 62000).act); // minOffS
+    LevelIntent it = step(e, t, LOW_LEVEL, 91000);
+    TEST_ASSERT_EQUAL(Act::START, it.act);
+    TEST_ASSERT_EQUAL_UINT8(6, it.zoneId);
+}
+
+static void test_release_spares_a_target_the_rule_did_not_open()
+{
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelControlEngine e;
+    TEST_ASSERT_FALSE(e.release(t, rule1(), 1000)); // never evaluated
+    TEST_ASSERT_EQUAL(Act::START, step(e, t, LOW_LEVEL, 60000).act);
+    TEST_ASSERT_FALSE(e.release(t, rule1(), 61000)); // START was refused: noteDriven never came
+}
+
+static void test_shared_target_stays_open_while_another_rule_drives_it()
+{
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelRule other = rule1();
+    other.id = 2;
+    other.sensorIdx = 1;
+    t.upsert(other);
+    LevelControlEngine e;
+    const LevelInput both[2] = {LOW_LEVEL, LOW_LEVEL};
+    LevelIntent out[LevelControlTable::MAX];
+    TEST_ASSERT_EQUAL_UINT(2, e.evaluate(t, both, 2, 60000, out, LevelControlTable::MAX));
+    TEST_ASSERT_TRUE(e.noteDriven(1));
+    TEST_ASSERT_TRUE(e.noteDriven(2));
+    t.removeById(1);
+    TEST_ASSERT_FALSE(e.release(t, rule1(), 61000));
+    t.removeById(2);
+    TEST_ASSERT_TRUE(e.release(t, other, 62000)); // the last rule closes it
+}
+
+static void test_noteDriven_reports_only_the_first_open_of_a_cycle()
+{
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelControlEngine e;
+    TEST_ASSERT_FALSE(e.noteDriven(1));
+    startFilling(e, t, 60000);
+    TEST_ASSERT_FALSE(e.noteDriven(1));
+    const LevelInput full{true, false, true};
+    TEST_ASSERT_EQUAL(Act::STOP, step(e, t, full, 100000).act);
+    TEST_ASSERT_FALSE(e.noteDriven(1));
+    startFilling(e, t, 140000);
+}
+
+static void test_only_float_polarity_or_target_rewire_a_rule()
+{
+    LevelRule r = rule1();
+    r.minOnS = 99;
+    r.staleTimeoutS = 600;
+    TEST_ASSERT_FALSE(levelRuleRewired(rule1(), r));
+    r = rule1();
+    r.sensorNode = 0xbb;
+    TEST_ASSERT_TRUE(levelRuleRewired(rule1(), r));
+    r = rule1();
+    r.sensorIdx = 1;
+    TEST_ASSERT_TRUE(levelRuleRewired(rule1(), r));
+    r = rule1();
+    r.ligaQuandoAtivo = false;
+    TEST_ASSERT_TRUE(levelRuleRewired(rule1(), r));
+    r = rule1();
+    r.targetZoneId = 6;
+    TEST_ASSERT_TRUE(levelRuleRewired(rule1(), r));
+}
+
+// Bug G: 90 s or 600 s of silence is normal for a station that reports every 10 minutes.
+static void test_float_deadline_tolerates_one_lost_heartbeat()
+{
+    TEST_ASSERT_EQUAL_UINT32(22u * 60000u, levelStaleMs(90, 10));
+    TEST_ASSERT_EQUAL_UINT32(22u * 60000u, levelStaleMs(600, 10));
+    TEST_ASSERT_EQUAL_UINT32(4u * 60000u, levelStaleMs(90, 1));
+    TEST_ASSERT_EQUAL_UINT32(1800u * 1000u, levelStaleMs(1800, 10)); // a longer explicit value wins
+}
+
+static void test_float_deadline_never_exceeds_one_hour_on_its_own()
+{
+    TEST_ASSERT_EQUAL_UINT32(58u * 60000u, levelStaleMs(90, 28));
+    TEST_ASSERT_EQUAL_UINT32(LEVEL_STALE_AUTO_MAX_MS, levelStaleMs(90, 29));
+    TEST_ASSERT_EQUAL_UINT32(LEVEL_STALE_AUTO_MAX_MS, levelStaleMs(90, 65535));
+    TEST_ASSERT_EQUAL_UINT32(7200u * 1000u, levelStaleMs(7200, 60));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -140,6 +258,14 @@ void setup()
     RUN_TEST(test_absent_snapshot_treated_as_stale);
     RUN_TEST(test_polarity_inverted);
     RUN_TEST(test_holdOff_rests_before_filling_again);
+    RUN_TEST(test_deleted_rule_closes_what_it_opened);
+    RUN_TEST(test_rewired_rule_closes_old_target_and_rests_before_restarting);
+    RUN_TEST(test_release_spares_a_target_the_rule_did_not_open);
+    RUN_TEST(test_shared_target_stays_open_while_another_rule_drives_it);
+    RUN_TEST(test_noteDriven_reports_only_the_first_open_of_a_cycle);
+    RUN_TEST(test_only_float_polarity_or_target_rewire_a_rule);
+    RUN_TEST(test_float_deadline_tolerates_one_lost_heartbeat);
+    RUN_TEST(test_float_deadline_never_exceeds_one_hour_on_its_own);
     exit(UNITY_END());
 }
 void loop() {}

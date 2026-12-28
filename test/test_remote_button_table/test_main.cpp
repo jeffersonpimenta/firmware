@@ -92,6 +92,58 @@ static void test_resolve_remote_action()
     TEST_ASSERT_EQUAL_UINT8(1, resolveRemoteAction(RT_ACTION_TOGGLE, false)); // closed->open
 }
 
+static void test_setInputTarget_creates_then_retargets()
+{
+    RemoteButtonTable t;
+    t.upsert(mkAssoc(1, 5, 0xAA, 0));
+    TEST_ASSERT_TRUE(t.setInputTarget(0xBB, 2, 7));
+    TEST_ASSERT_EQUAL_UINT(2, t.count());
+    TEST_ASSERT_EQUAL_UINT8(7, t.byId(2)->targetZoneId); // lowest free id
+    TEST_ASSERT_EQUAL_UINT8(1, t.byId(2)->enabled);
+    TEST_ASSERT_EQUAL_UINT8(255, t.byId(2)->triggers[0].ledSlot);
+    TEST_ASSERT_TRUE(t.setInputTarget(0xBB, 2, 9));
+    TEST_ASSERT_EQUAL_UINT(2, t.count());
+    TEST_ASSERT_EQUAL_UINT8(9, t.byId(2)->targetZoneId);
+    TEST_ASSERT_EQUAL_UINT8(5, t.byId(1)->targetZoneId);
+}
+
+static void test_setInputTarget_zero_removes_only_that_input()
+{
+    RemoteButtonTable t;
+    t.upsert(mkAssoc(1, 5, 0xAA, 0));
+    t.upsert(mkAssoc(2, 6, 0xAA, 0));
+    t.upsert(mkAssoc(3, 7, 0xAA, 1));
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAA, 0, 0));
+    TEST_ASSERT_EQUAL_UINT(1, t.count());
+    TEST_ASSERT_NOT_NULL(t.byId(3));
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAA, 0, 0)); // nothing left to remove is not an error
+}
+
+// Bug B: a full table was only noticed after the station had been sent its new config.
+static void test_setInputTarget_full_table_changes_nothing()
+{
+    RemoteButtonTable t;
+    for (uint8_t id = 1; id <= RemoteButtonTable::MAX; id++)
+        t.upsert(mkAssoc(id, 5, 0xAA + id, 0));
+    TEST_ASSERT_FALSE(t.setInputTarget(0x99, 0, 7));
+    TEST_ASSERT_EQUAL_UINT(RemoteButtonTable::MAX, t.count());
+    TEST_ASSERT_FALSE(t.hasTrigger(0x99, 0));
+    TEST_ASSERT_TRUE(t.setInputTarget(0xAB, 0, 7)); // retargeting an existing input needs no free slot
+}
+
+static void test_hasTrigger_ignores_disabled_associations()
+{
+    RemoteButtonTable t;
+    RemoteAssoc a = mkAssoc(1, 5, 0xAA, 2);
+    a.enabled = 0;
+    t.upsert(a);
+    TEST_ASSERT_FALSE(t.hasTrigger(0xAA, 2));
+    a.enabled = 1;
+    t.upsert(a);
+    TEST_ASSERT_TRUE(t.hasTrigger(0xAA, 2));
+    TEST_ASSERT_FALSE(t.hasTrigger(0xAA, 1));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -100,6 +152,10 @@ void setup()
     RUN_TEST(test_full_and_idzero_rejected);
     RUN_TEST(test_serialize_round_trip);
     RUN_TEST(test_resolve_remote_action);
+    RUN_TEST(test_setInputTarget_creates_then_retargets);
+    RUN_TEST(test_setInputTarget_zero_removes_only_that_input);
+    RUN_TEST(test_setInputTarget_full_table_changes_nothing);
+    RUN_TEST(test_hasTrigger_ignores_disabled_associations);
     exit(UNITY_END());
 }
 

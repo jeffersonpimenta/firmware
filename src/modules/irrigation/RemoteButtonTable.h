@@ -28,6 +28,9 @@ class RemoteButtonTable {
     size_t count() const;
     // Preenche out[] com associações cujo gatilho == (node,inputIdx); retorna quantas.
     size_t findByTrigger(uint32_t node, uint8_t inputIdx, const RemoteAssoc **out, size_t outCap) const;
+    bool hasTrigger(uint32_t node, uint8_t inputIdx) const; // alguma associação ativa usa esta entrada
+    // Aponta a entrada (node,inputIdx) para uma zona; 0 = remove. false = cheia, e nada mudou.
+    bool setInputTarget(uint32_t node, uint8_t inputIdx, uint8_t targetZoneId);
     size_t serialize(uint8_t *buf, size_t cap) const;
     bool deserialize(const uint8_t *buf, size_t n); // falha => tabela vazia
 

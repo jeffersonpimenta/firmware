@@ -46,6 +46,7 @@ size_t LevelControlEngine::evaluate(const LevelControlTable &tbl, const LevelInp
                 if (no < maxOut)
                     out[no++] = LevelIntent{r->id, r->targetZoneId, LevelIntent::Act::START, OPEN_CEILING_S};
                 s.on = true;
+                s.driven = false;
                 s.held = false;
                 s.lastOnMs = nowMs;
                 s.lastRenewMs = nowMs;
@@ -64,6 +65,47 @@ size_t LevelControlEngine::evaluate(const LevelControlTable &tbl, const LevelInp
         }
     }
     return no;
+}
+
+bool LevelControlEngine::drives(uint8_t ruleId) const
+{
+    for (const auto &s : rt)
+        if (s.id == ruleId)
+            return s.on && s.driven;
+    return false;
+}
+
+bool LevelControlEngine::noteDriven(uint8_t ruleId)
+{
+    for (auto &s : rt)
+        if (ruleId != 0 && s.id == ruleId && s.on && !s.driven) {
+            s.driven = true;
+            return true;
+        }
+    return false;
+}
+
+bool LevelControlEngine::release(const LevelControlTable &tbl, const LevelRule &old, uint32_t nowMs)
+{
+    bool close = old.id != 0 && drives(old.id);
+    for (size_t i = 0; i < tbl.count(); i++) {
+        const LevelRule *r = tbl.ruleAt(i);
+        if (r->id != old.id && r->targetZoneId == old.targetZoneId && drives(r->id))
+            close = false;
+    }
+    for (auto &s : rt) {
+        if (old.id == 0 || s.id != old.id)
+            continue;
+        if (!tbl.byId(old.id)) {
+            s = Rt{};
+        } else {
+            if (s.on)
+                s.lastOffMs = nowMs; // minOffS também vale entre a regra antiga e a nova
+            s.on = false;
+            s.staleAlerted = false;
+        }
+    }
+    return close;
 }
 
 void LevelControlEngine::holdOff(uint32_t nowMs)

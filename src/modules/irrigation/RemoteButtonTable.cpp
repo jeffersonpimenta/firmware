@@ -69,6 +69,39 @@ size_t RemoteButtonTable::findByTrigger(uint32_t node, uint8_t inputIdx, const R
     return k;
 }
 
+bool RemoteButtonTable::hasTrigger(uint32_t node, uint8_t inputIdx) const
+{
+    const RemoteAssoc *hits[MAX];
+    const size_t k = findByTrigger(node, inputIdx, hits, MAX);
+    for (size_t i = 0; i < k; i++)
+        if (hits[i]->enabled)
+            return true;
+    return false;
+}
+
+bool RemoteButtonTable::setInputTarget(uint32_t node, uint8_t inputIdx, uint8_t targetZoneId)
+{
+    const RemoteAssoc *hits[MAX];
+    const size_t k = findByTrigger(node, inputIdx, hits, MAX);
+    if (targetZoneId == 0) {
+        for (size_t i = 0; i < k; i++)
+            removeById(hits[i]->id);
+        return true;
+    }
+    RemoteAssoc a;
+    if (k > 0) {
+        a = *hits[0];
+    } else {
+        for (uint8_t cand = 1; cand <= MAX && a.id == 0; cand++)
+            if (!byId(cand))
+                a.id = cand;
+        a.triggers[0].node = node;
+        a.triggers[0].inputIdx = inputIdx;
+    }
+    a.targetZoneId = targetZoneId;
+    return upsert(a);
+}
+
 size_t RemoteButtonTable::serialize(uint8_t *buf, size_t cap) const
 {
     uint8_t cnt = (uint8_t)count();
