@@ -302,6 +302,9 @@ size_t buildWifiConnect(const WifiConnectCtx &ctx, char *buf, size_t cap)
     case WifiConnectState::Connecting: s = "connecting"; break;
     case WifiConnectState::Success:    s = "success";    break;
     case WifiConnectState::Error:      s = "error";      break;
+    case WifiConnectState::Restart:
+        s = "restart";
+        break;
     default:                           s = "idle";       break;
     }
     JsonWriter w(buf, cap);
@@ -321,7 +324,7 @@ void wifiConnectProgress(const WifiAttempt &a, WifiConnectCtx &out)
     else if (a.begun && a.connected && a.ssidMatches)
         out.state = WifiConnectState::Success;
     else if (!a.canReconnect)
-        error = "Rede salva. Reinicie o gateway para conectar.";
+        out.state = WifiConnectState::Restart;
     else if (a.failure)
         error = a.failure;
     else if (a.timedOut)

@@ -474,8 +474,11 @@ static void test_wifiConnectProgress_always_ends()
     a = runningAttempt();
     a.canReconnect = false; // nothing will retry before a reboot
     WifiConnectCtx c = progressOf(a);
-    TEST_ASSERT_TRUE(c.state == WifiConnectState::Error);
-    TEST_ASSERT_EQUAL_STRING("Rede salva. Reinicie o gateway para conectar.", c.error); // fits error[48]
+    TEST_ASSERT_TRUE(c.state == WifiConnectState::Restart); // saved, not a failure
+    TEST_ASSERT_EQUAL_STRING("", c.error);
+    char buf[160];
+    TEST_ASSERT_TRUE(buildWifiConnect(c, buf, sizeof(buf)) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"state\":\"restart\""));
 }
 static void test_wifiAttemptFailure_ignores_previous_attempt()
 {

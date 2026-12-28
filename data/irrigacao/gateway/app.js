@@ -1800,12 +1800,16 @@ function wfLater(fn, g) {
   wfTimer = setTimeout(() => (document.hidden ? wfLater(fn, g) : fn(g)), 1500);
 }
 
-// x: { scan, nets, conn, busy } — scan: buscando; conn: SSID conectado; busy: SSID em conexão.
+// x: { scan, nets, conn, busy, saved } — scan: buscando; conn: SSID conectado; busy: SSID em conexão; saved: SSID à espera de reinício.
 function wfRender(x) {
   const bars = (rssi) => `<span class="wf-bars" role="img" aria-label="${rssi >= -65 ? 'sinal bom' : rssi >= -80 ? 'sinal regular' : 'sinal fraco'}">${[-200, -80, -65].map((m, i) => `<span class="wf-bar b${i + 1}${rssi >= m ? ' on' : ''}"></span>`).join('')}</span>`;
   const wait = (t) => `<div class="card wf-ctr"><div class="wf-spin"></div>${t}</div>`;
   let body = '';
   if (x.busy) body = wait('Conectando a ' + esc(x.busy) + '…');
+  else if (x.saved) {
+    body = `<div class="card wf-ctr" data-askhere>Rede ${esc(x.saved)} salva. Falta reiniciar o gateway para ele se conectar.
+      <div class="btnrow"><button class="btn solid sm" data-wfreboot>Reiniciar agora</button></div></div>`;
+  }
   else if (!wfEnabled) body = '<div class="empty">Ative o Wi-Fi para buscar redes próximas.</div>';
   else if (x.scan) body = wait('Buscando redes próximas…');
   else {
@@ -1823,6 +1827,10 @@ function wfRender(x) {
   put(togRow('data-wftog data-askhere', `Wi-Fi do gateway<span class="sub">${wfEnabled ? (x.conn ? 'conectado a ' + esc(x.conn) : 'ativado') : 'desativado'}</span>`, wfEnabled) + body);
   on('[data-wftog]', (b) => (wfEnabled ? ask(b, 'Desativar o Wi-Fi? Se você acessa o painel pela rede local, a conexão cai.', 'Desativar', () => wfToggle(false)) : wfToggle(true)));
   on('[data-wfscan]', wfScan);
+  on('[data-wfreboot]', (b) => ask(b, 'Reiniciar o gateway? A bomba e as válvulas abertas são fechadas antes. O painel volta no endereço da rede ' + x.saved + '.', 'Reiniciar', async () => {
+    const r = await rawFetch('/api/node/node/reboot', { method: 'POST' }).catch(() => null);
+    toast(r && r.ok ? 'Reiniciando o gateway. Aguarde até 2 minutos.' : 'O gateway não reiniciou. Tente de novo.', !(r && r.ok));
+  }));
   on('[data-wfnet]', (el) => {
     const n = x.nets[num(el.dataset.wfnet)];
     if (n.ssid === x.conn) {
@@ -1884,6 +1892,8 @@ async function wfPollConnect(g, ssid, back) {
   if (r.ok && s === 'success') {
     toast('Conectado a ' + ssid + '.');
     wfScan();
+  } else if (r.ok && s === 'restart') {
+    wfRender({ saved: ssid });
   } else {
     toast('Falha ao conectar: ' + (r.ok ? r.body.error || 'verifique a senha e tente de novo' : wfErr(r)), true);
     wfRender(back);

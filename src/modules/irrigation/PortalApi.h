@@ -134,7 +134,13 @@ struct WifiConnectReq {
 };
 ParseResult parseWifiConnect(const char *json, size_t len, WifiConnectReq &out);
 
-enum class WifiConnectState : uint8_t { Idle = 0, Connecting = 1, Success = 2, Error = 3 };
+enum class WifiConnectState : uint8_t {
+    Idle = 0,
+    Connecting = 1,
+    Success = 2,
+    Error = 3,
+    Restart = 4
+}; // Restart: rede salva, só conecta após reiniciar
 struct WifiConnectCtx {
     WifiConnectState state = WifiConnectState::Idle;
     char ssid[33] = {0};
