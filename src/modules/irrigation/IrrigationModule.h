@@ -473,6 +473,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
         bool due = false;         // há config à espera de poder sair ou ser pedida
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
+    uint32_t lostWritesSeen = 0; // gateway: gravações perdidas que já viraram alerta
     TxSequence txSeq;
     void reserveTxSeq(); // salva o próximo bloco quando o atual está acabando
     // ACK sintético do drive local: confirmado no próximo gwTick para não reentrar no

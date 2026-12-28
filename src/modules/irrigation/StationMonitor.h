@@ -15,7 +15,8 @@ enum class AlertType : uint8_t {
     CMD_FAIL,
     CONFIG_ADOPTED,
     NIVEL_BOIA_MUDA, // = 10 — boia muda além do timeout (fail-safe desligou a bomba)
-    GRUPO            // = 11 — problema num grupo hidráulico; node = 0, arg = HydraulicGroupEngine::alertArg
+    GRUPO,           // = 11 — problema num grupo hidráulico; node = 0, arg = HydraulicGroupEngine::alertArg
+    GRAVACAO         // = 12 — algo não foi salvo na flash e some se a placa reiniciar; node = 0
 };
 
 struct Alert {

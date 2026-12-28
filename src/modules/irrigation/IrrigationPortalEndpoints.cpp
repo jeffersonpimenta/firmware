@@ -446,7 +446,7 @@ static void hNodeRestore(HTTPRequest *req, HTTPResponse *res)
         return;
     uint32_t epoch = 0;
     if (!irrigationModule->portalRestoreConfig(sb.data(), nb, epoch)) {
-        sendJson(res, "{\"ok\":false,\"errors\":[\"backup invalido\"]}", 400);
+        sendJson(res, "{\"ok\":false,\"errors\":[\"backup invalido ou memoria cheia\"]}", 400);
         return;
     }
     char out[64];

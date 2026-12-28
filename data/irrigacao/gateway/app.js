@@ -492,6 +492,7 @@ const ALERT_INFO = {
   8: ['Comando sem confirmação', 'red'],
   9: ['Configuração alterada na estação e adotada aqui', 'amber'],
   10: ['Boia sem sinal — bomba desligada', 'red'],
+  12: ['Alteração não foi salva', 'red', 'Memória cheia ou com defeito. Some se o gateway reiniciar'],
 };
 // Alerta 11 (grupo hidráulico): arg = código | zona << 8 | grupo << 16 (HydraulicGroupEngine::AlertCode).
 function groupAlert(arg, zones, groups) {

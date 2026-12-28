@@ -163,6 +163,7 @@ static void test_pushUnique_skips_identical_pending_alert()
     c.ackAll();
     TEST_ASSERT_TRUE(c.pushUnique({AlertType::GRUPO, 0, 0x010205, 300})); // acknowledged, happened again
     TEST_ASSERT_EQUAL_UINT8(11, (uint8_t)AlertType::GRUPO);               // number known by the panel
+    TEST_ASSERT_EQUAL_UINT8(12, (uint8_t)AlertType::GRAVACAO);            // idem
 }
 
 // The limits typed in the panel used to be ignored: the alerts followed the constants.

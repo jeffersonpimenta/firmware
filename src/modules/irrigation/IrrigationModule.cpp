@@ -4682,6 +4682,10 @@ void IrrigationModule::gwTick()
         confirmLocalCommand(pendingLocalAck[i]);
     pendingLocalAckCount = 0;
     gateway.zoneTimers.tick(millis());
+    if (const uint32_t lost = flashWriter.lostWrites(); lost != lostWritesSeen) {
+        lostWritesSeen = lost; // a resposta ao painel saiu antes da gravação: só o alerta conta que ela falhou
+        gateway.alerts.pushUnique({AlertType::GRAVACAO, 0, 0, millis()});
+    }
     if (!restartSeq.active())
         gwAutomationTick();
     gwActuationTick();
