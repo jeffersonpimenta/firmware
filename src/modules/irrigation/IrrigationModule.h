@@ -334,6 +334,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwHasOpenSlot(const Zone &z);
     // Abertura direta numa saída (pulso, portal): true = proibida por intertravamento ou limite, e já auditada.
     bool gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t index, AuditOrigin origin);
+    // Mesmo veto para uma saída deste nó, em qualquer papel. `from` = quem manda por rádio; 0 = ordem local.
+    bool refuseOwnOutputOpen(uint8_t tipo, uint8_t index, uint32_t from, AuditOrigin origin, uint32_t seq = 0);
     // Bomba de um grupo, ou válvula de um grupo em ciclo: só o motor de grupos pode abrir esta saída.
     bool gwGroupOwnsOutput(uint32_t node, uint8_t tipo, uint8_t index) const;
     // Fechar a bomba de um grupo em ciclo = parar o grupo na ordem segura. false = não é o caso.
@@ -353,6 +355,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // P2P-fallback: preenche os campos de rota de fallback de `cfg` (config de UMA estação
     // `stationNode`) a partir das botoeiras/zonas/grupos do gateway, no push de SET_CONFIG.
     void gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSettings &cfg);
+    void gwOverlayGroupPumps(uint32_t stationNode, IrrigationSettings &cfg); // marca as saídas que são bomba de grupo
     void gwRefreshFallbackRoutes(bool pushNow); // após mexer em zona, grupo ou associação
     void commitPairing();
     void factoryReset();

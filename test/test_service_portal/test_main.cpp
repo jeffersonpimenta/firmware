@@ -198,6 +198,7 @@ static void test_config_write_keeps_what_the_form_does_not_show()
     read.pinsRemoteLed[0] = 12;
     read.digitalInBtnMask = 0x0F;
     read.digitalInLedIdx = 0xE4;
+    setGroupPumpMasks(read, 0x02, 0x01); // stored in the sensor slots, which this write resets
     // Every field the editor sends (data/irrigacao/node/app.js), only the heartbeat changed.
     const char *js = "{\"node\":\"!e5f6a7b8\",\"route\":\"direct\",\"config\":{\"pinsHbridgeA\":[-1,-1,-1,-1,-1,-1,-1,-1],"
                      "\"pinsHbridgeB\":[-1,-1,-1,-1,-1,-1,-1,-1],\"pinsDigitalIn\":[-1,-1,-1,-1],\"pinsGpo\":[-1,-1],"

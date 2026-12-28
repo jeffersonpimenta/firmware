@@ -648,6 +648,12 @@ void IrrigationModule::handleCmdValvula(const meshtastic_MeshPacket &mp, const H
         return;
     }
 
+    // Nó de serviço e fallback P2P também chegam aqui: ligar bomba de grupo é só do gateway vinculado.
+    if (cmd.action == 1 && refuseOwnOutputOpen(0, cmd.valveId, mp.from, AuditOrigin::PAINEL, h.seq)) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_INTERLOCKED);
+        return;
+    }
+
     ValveController::Result r;
     if (cmd.action == 1)
         r = valves.open(cmd.valveId, cmd.durationS, settings.maxOpenConfigS, millis());
@@ -711,6 +717,11 @@ void IrrigationModule::handleCmdGpo(const meshtastic_MeshPacket &mp, const Heade
     if (safeMode && cmd.action == 1) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_SAFE_MODE);
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_SAFE_MODE, AuditResult::NACK, mp.from, h.seq);
+        return;
+    }
+
+    if (cmd.action != 0 && refuseOwnOutputOpen(1, cmd.gpoId, mp.from, AuditOrigin::PAINEL, h.seq)) {
+        sendAck(mp.from, h.seq, ACK_NACK, REASON_INTERLOCKED);
         return;
     }
 
@@ -1114,6 +1125,8 @@ void IrrigationModule::handleSetConfig(const meshtastic_MeshPacket &mp, const He
     reasm.reset();
 
     IrrigationSettings merged = mergeRemoteConfig(fresh, newEpoch);
+    if (settings.boundGateway != 0 && mp.from != settings.boundGateway) // só o gateway diz quais saídas são bomba
+        setGroupPumpMasks(merged, groupPumpMask(settings, 0), groupPumpMask(settings, 1));
     if (!saveIrrigationSettings(merged)) {
         sendAck(mp.from, h.seq, ACK_NACK, REASON_COMMIT_FAIL);
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, REASON_COMMIT_FAIL, AuditResult::NACK, mp.from, h.seq);
@@ -2343,18 +2356,20 @@ void IrrigationModule::onButtonEvent(ButtonGestureDetector::Event ev)
             sendEvento(EV_MANUAL_CLOSE);
             // §8.9: fechamento manual por botão físico.
             auditEvent(AuditOrigin::BOTAO_FISICO, AuditAction::FECHAR, 0, AuditResult::OK);
-        } else if (valves.open(0, DEFAULT_MANUAL_OPEN_S, settings.maxOpenConfigS, millis()) ==
-                   ValveController::Result::OK) {
+        } else if (groupPumpOpenAllowed(settings, 0, 0, 0) &&
+                   valves.open(0, DEFAULT_MANUAL_OPEN_S, settings.maxOpenConfigS, millis()) ==
+                       ValveController::Result::OK) {
             sendEvento(EV_MANUAL_OPEN, DEFAULT_MANUAL_OPEN_S);
             // §8.9: abertura manual por botão físico.
             auditEvent(AuditOrigin::BOTAO_FISICO, AuditAction::ABRIR, 0, AuditResult::OK);
         } else {
-            // §8.9: abertura manual rejeitada (bateria baixa ou configuração).
+            // §8.9: abertura manual rejeitada (bateria baixa, configuração ou bomba de grupo).
             auditEvent(AuditOrigin::BOTAO_FISICO, AuditAction::ABRIR, 0, AuditResult::NACK);
         }
         break;
     case Ev::LONG_3S:
-        if (valves.open(0, 10, settings.maxOpenConfigS, millis()) == ValveController::Result::OK) {
+        if (groupPumpOpenAllowed(settings, 0, 0, 0) &&
+            valves.open(0, 10, settings.maxOpenConfigS, millis()) == ValveController::Result::OK) {
             sendEvento(EV_TEST_PULSE);
             // §8.9: pulso de teste por botão físico.
             auditEvent(AuditOrigin::BOTAO_FISICO, AuditAction::PULSO, 0, AuditResult::OK);
@@ -2780,6 +2795,17 @@ bool IrrigationModule::gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t i
     if (!v.bloqueada && !gwGroupOwnsOutput(node, tipo, index) && (!z || gwHasOpenSlot(*z)))
         return false;
     auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
+    return true;
+}
+
+bool IrrigationModule::refuseOwnOutputOpen(uint8_t tipo, uint8_t index, uint32_t from, AuditOrigin origin, uint32_t seq)
+{
+    if (gwIsGateway())
+        return gwRefuseOutputOpen(nodeDB->getNodeNum(), tipo, index, origin);
+    if (groupPumpOpenAllowed(settings, tipo, index, from))
+        return false;
+    LOG_WARN("Irrigation: output %u (type %u) is a group pump, open from 0x%08x refused", index, tipo, from);
+    auditEvent(origin, AuditAction::CMD_REJEITADO, REASON_INTERLOCKED, AuditResult::NACK, from, seq);
     return true;
 }
 
@@ -4150,7 +4176,7 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
 bool IrrigationModule::portalPulse(const IrrigationWeb::PortalPulseReq &p)
 {
     // No gateway não há réplica local das regras: a saída própria passa pelo mesmo veto das zonas.
-    if (gwIsGateway() && gwRefuseOutputOpen(nodeDB->getNodeNum(), 0, p.valveId, AuditOrigin::PORTAL_CAMPO))
+    if (refuseOwnOutputOpen(0, p.valveId, 0, AuditOrigin::PORTAL_CAMPO))
         return false;
     // Teste de pulso local: abre a válvula com fechamento automático pelo timer fail-safe.
     bool ok = valves.open(p.valveId, p.durationS, settings.maxOpenConfigS, millis()) == ValveController::Result::OK;
@@ -4292,7 +4318,7 @@ bool IrrigationModule::portalGpo(const IrrigationWeb::PortalGpoReq &r)
         auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::CMD_REJEITADO, REASON_BAD_PAYLOAD, AuditResult::NACK);
         return false;
     }
-    if (r.action == 1 && gwIsGateway() && gwRefuseOutputOpen(nodeDB->getNodeNum(), 1, r.gpoId, AuditOrigin::PORTAL_CAMPO))
+    if (r.action == 1 && refuseOwnOutputOpen(1, r.gpoId, 0, AuditOrigin::PORTAL_CAMPO))
         return false;
     GpoController::Result res = gpos.command(r.gpoId, r.action, r.durationS, millis());
     bool ok = (res == GpoController::Result::OK);
@@ -4726,6 +4752,20 @@ void IrrigationModule::gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSe
         cfg.btnFallbackKind = (uint8_t)((cfg.btnFallbackKind & ~(0x3u << (2 * i))) | ((r.kind & 0x3u) << (2 * i)));
     }
     cfg.remoteFallbackMs = 0; // usa o default compilado (REMOTE_FALLBACK_DEFAULT_MS)
+    gwOverlayGroupPumps(stationNode, cfg);
+}
+
+// Segue no mesmo passo das rotas P2P porque muda com as mesmas edições: grupo, zona, importação e config adotada.
+void IrrigationModule::gwOverlayGroupPumps(uint32_t stationNode, IrrigationSettings &cfg)
+{
+    uint8_t valvMask = 0, gpoMask = 0;
+    for (size_t i = 0; i < gateway.zones.count(); i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        if (!z || z->node != stationNode || z->index >= 8 || !gwGroupOfPump(z->id))
+            continue;
+        (z->tipo == 1 ? gpoMask : valvMask) |= (uint8_t)(1u << z->index);
+    }
+    setGroupPumpMasks(cfg, valvMask, gpoMask);
 }
 
 // Recompila as rotas P2P e sobe o epoch só das estações em que mudaram: cada envio fecha as saídas da estação.

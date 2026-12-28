@@ -111,7 +111,7 @@ static void hNodePulse(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->portalPulse(p)) {
-        sendJson(res, "{\"errors\":[\"pulso rejeitado\"]}", 400);
+        sendJson(res, "{\"errors\":[\"pulso rejeitado (bateria, bloqueio ou bomba de grupo)\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -241,7 +241,7 @@ static void hGpo(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->portalGpo(g)) {
-        sendJson(res, "{\"errors\":[\"gpo rejeitado (modo seguro, id invalido ou biestavel sem confirmacao)\"]}", 400);
+        sendJson(res, "{\"errors\":[\"gpo rejeitado (modo seguro, bloqueio, bomba de grupo, id invalido ou biestavel sem confirmacao)\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
