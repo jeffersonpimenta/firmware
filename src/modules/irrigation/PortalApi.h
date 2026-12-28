@@ -28,6 +28,9 @@ struct NodeStateCtx {
     uint32_t uptimeS = 0; // segundos desde o boot (millis()/1000)
     uint32_t nowEpoch = 0; // getValidTime local (0 = sem relógio) — display-only (fase 8b)
     bool hasTime = false;
+    int32_t gwHeardS = -1; // há quanto tempo ouviu o gateway; -1 = ainda não ouviu desde o boot
+    int8_t gwSnrQuarterDb = 0;
+    bool hasBle = false; // firmware com Bluetooth: sem ele o portal não oferece a janela nem a atualização
 };
 size_t buildNodeState(const NodeStateCtx &ctx, char *buf, size_t cap);
 

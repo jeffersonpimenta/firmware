@@ -166,7 +166,7 @@ async function pickedJson(inputId, maxBytes) {
 }
 
 // ── Consulta periódica do estado ────────────────────────────────────────────
-let node = null, nodeAt = 0, linkLost = false, inflight = null, zeroAsked = false;
+let node = null, nodeAt = 0, linkFails = 0, linkLost = false, inflight = null, zeroAsked = false;
 
 function poll() {
   if (!inflight) inflight = doPoll().finally(() => (inflight = null));
@@ -178,9 +178,9 @@ async function freshPoll() {
   return poll();
 }
 async function doPoll() {
-  const { ok, body } = await api("/api/node/node");
+  const { ok, body } = await api("/api/node/node", undefined, "GET", 5000);
   if (!ok || body.role === undefined) {
-    linkLost = true;
+    linkLost = ++linkFails > 1; // uma resposta perdida é comum no Wi-Fi do nó: tenta de novo antes de avisar
     renderBanner();
     return false;
   }
@@ -189,6 +189,7 @@ async function doPoll() {
   const first = !node || node.role !== body.role;
   node = body;
   nodeAt = Date.now();
+  linkFails = 0;
   linkLost = zeroAsked = false;
   renderBanner();
   if (first) applyRole();
@@ -207,7 +208,7 @@ async function loop() {
     }
   } finally {
     looping = false;
-    if (!document.hidden && !wizardShown) loopTimer = setTimeout(loop, 3000);
+    if (!document.hidden && !wizardShown) loopTimer = setTimeout(loop, linkFails ? 500 : 3000);
   }
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) loop(); });
@@ -244,60 +245,109 @@ function valveText(i) {
   return r === null ? "aberta" : r === 0 ? "fechando…" : "aberta · fecha em " + fmtLeft(r);
 }
 
+// Sinal do gateway em palavras, com os mesmos limites do painel (quartos de dB).
+const snrWord = (q) => (q >= 24 ? ["Bom", "green"] : q >= 8 ? ["Regular", "amber"] : ["Fraco", "red"]);
+const icon = (path, cls) => `<span class="nic ${cls || ""}"><svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg></span>`;
+const IC = {
+  drop: '<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>',
+  plug: '<path d="M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v3"/>',
+  gauge: '<path d="M4 18a8 8 0 1 1 16 0M12 18l4-6"/>',
+  sig: '<path d="M4 20v-4M10 20v-8M16 20V8M21 20V4"/>',
+};
+const empty = (path, title, text) => `<div class="card void">${icon(path, "gray")}<b>${esc(title)}</b><span class="muted">${esc(text)}</span></div>`;
+
+function stripHtml(s) {
+  const item = (dot, text) => `<span>${dot ? `<i class="dot ${dot}"></i>` : ""}${esc(text)}</span>`;
+  const out = [];
+  if (!s.boundGateway) out.push(item("amber", s.role === ROLE_REPETIDOR ? "Só repete o sinal" : "Não pareado"));
+  else if (!(s.gwHeardS >= 0)) out.push(item("amber", "Gateway ainda não ouvido"));
+  else {
+    const age = s.gwHeardS + Math.round((Date.now() - nodeAt) / 1000);
+    out.push(item(age < 1800 ? "green" : "amber", "Gateway há " + (age < 60 ? "instantes" : fmtUptime(age))));
+    out.push(item("", "Sinal " + snrWord(s.gwSnrQuarterDb)[0].toLowerCase()));
+  }
+  if (s.vbatCentiV) out.push(item("", dec(s.vbatCentiV / 100, 1) + " V"));
+  return out.join("");
+}
+
 function renderState() {
   const s = node, svc = s.role === ROLE_SERVICO;
   $("hdrName").textContent = s.name || (svc ? "Dispositivo de Serviço" : "(sem nome)");
-  $("hdrSub").textContent = svc ? "Serviço · vários clientes" : (ROLES[s.role] || "Nó") + " · canal privado";
-  const left = s.apSecondsLeft ? Math.max(0, Math.round(s.apSecondsLeft - (Date.now() - nodeAt) / 1000)) : 0;
-  $("apLeft").textContent = "Portal fecha em " + fmtLeft(left);
-  show("apLeft", left > 0);
+  $("hdrRole").textContent = ROLES[s.role] || "Nó";
+  show("hdrRole", true);
+  setHtml($("hdrStrip"), svc ? "<span>Vários clientes</span>" : stripHtml(s));
   if (svc) return;
   renderNode(s);
-  if (s.role !== ROLE_REPETIDOR) { renderGpos(s); renderPulse(); }
+  if (s.role !== ROLE_REPETIDOR) { renderValves(); renderGpos(s); renderPulse(); }
 }
 
 const stat = (lbl, val, sub) => `<div class="fp-stat"><div class="lbl">${lbl}</div><div class="val">${esc(val)}</div>${sub ? `<div class="muted">${esc(sub)}</div>` : ""}</div>`;
 function renderNode(s) {
   const rep = s.role === ROLE_REPETIDOR;
-  const dot = s.boundGateway ? "green" : "amber";
-  const clock = s.hasTime && s.nowEpoch ? fmtDate(s.nowEpoch).split(" ") : null;
-  let valves = "";
-  for (let i = 0; i < (s.numValves || 0); i++)
-    valves += `<span class="fp-pill ${isOpen(i) ? "on" : ""}">Válvula ${i + 1} · ${valveText(i)}</span>`;
-  setHtml($("nodeState"), `
-    ${s.safeMode ? '<div class="tamper">⚠ Modo seguro: o nó não abre válvulas</div>' : ""}
-    <div class="fp-hd"><span class="ttl">Este nó</span><span class="chip ${rep ? "neutral" : "green"}">${esc(ROLES[s.role] || s.role)}</span></div>
-    <div class="fp-grid3 mt12">
-      ${stat("Bateria", fmtV(s.vbatCentiV))}
-      ${rep ? stat("Painel solar", fmtV(s.vpanelCentiV)) : clock ? stat("Relógio", clock[1], clock[0]) : stat("Relógio", "—", "sem relógio")}
-      ${stat("Ligado há", fmtUptime(s.uptimeS || 0))}
-    </div>
-    <div class="fp-sync mt12">
-      <span>Gateway ${s.boundGateway ? `<span class="fp-mono">${nodeHex(s.boundGateway)}</span>` : ""}</span>
-      <span class="syn ${dot}"><span class="dot ${dot}"></span>${s.boundGateway ? "Vinculado" : "Não pareado"}</span>
-    </div>
-    ${rep ? "" : `<div class="mt12"><div class="fp-lbl">Válvulas</div><div class="fp-pills">${valves || muted("nenhuma válvula configurada")}</div></div>`}`);
+  setHtml($("nodeState"), (s.safeMode ? '<div class="tamper">⚠ Modo seguro: o nó não abre válvulas</div>' : "") +
+    (rep ? `<div class="card fp-grid3">${stat("Bateria", fmtV(s.vbatCentiV))}${stat("Painel solar", fmtV(s.vpanelCentiV))}${stat("Ligado há", fmtUptime(s.uptimeS || 0))}</div>` : ""));
+  const left = s.apSecondsLeft ? Math.max(0, Math.round(s.apSecondsLeft - (Date.now() - nodeAt) / 1000)) : 0;
+  $("nodeFoot").textContent = [s.hasTime && s.nowEpoch ? fmtDate(s.nowEpoch) : "Sem relógio", rep ? "" : "ligado há " + fmtUptime(s.uptimeS || 0),
+    left ? `este Wi-Fi fecha em ${fmtLeft(left)} sem uso` : ""].filter(Boolean).join(" · ");
 }
 
-// ── Saídas auxiliares ───────────────────────────────────────────────────────
+// ── Válvulas ────────────────────────────────────────────────────────────────
+const OPEN_MIN = 10; // o botão Abrir desta tela
+const valveBusy = {}, valveSpan = {}; // valveSpan: maior tempo visto nesta abertura, para a barra
+function renderValves() {
+  const n = node.numValves || 0;
+  let html = "";
+  for (let i = 0; i < n; i++) {
+    const open = isOpen(i), r = open ? remain(i) : null, busy = valveBusy[i];
+    valveSpan[i] = open ? Math.max(valveSpan[i] || 0, r || 0) : 0;
+    html += `<div class="card vcard${open ? " on" : ""}"><div class="vrow">${icon(IC.drop, open ? "" : "gray")}
+      <div class="vinfo"><b>Válvula ${i + 1}</b><span class="muted">${!open ? `Fechada · abre por ${OPEN_MIN} min` : r ? "Aberta · fecha sozinha em" : "Aberta"}</span></div>
+      <button type="button" class="btn ${open ? "danger" : "solid"} sm" data-valve="${i}" ${busy || (!open && node.safeMode) ? "disabled" : ""} aria-label="${open ? "Fechar" : "Abrir"} válvula ${i + 1}">${busy || (open ? "Fechar" : "Abrir")}</button></div>
+      ${r ? `<div class="bigval">${fmtLeft(r)}</div><div class="vbar"><i style="width:${Math.round((100 * r) / (valveSpan[i] || r))}%"></i></div>` : ""}</div>`;
+  }
+  show("valvesCard", true);
+  setHtml($("valvesList"), html || empty(IC.drop, "Nenhuma válvula configurada", "Configure as saídas desta estação pelo painel do gateway."));
+}
+// Só o estado lido do nó diz se abriu ou fechou; a resposta do comando não basta. Devolve o que deu errado, ou "".
+async function moveValve(v, closing, durationS) {
+  const nome = "válvula " + (v + 1);
+  const r = await api("/api/node/node/" + (closing ? "close" : "pulse"), closing ? { valveId: v } : { valveId: v, durationS });
+  const read = await freshPoll();
+  if (!r.ok) return `Falha ao ${closing ? "fechar" : "abrir"} a ${nome}: ${errText(r)}.` + (closing && isOpen(v) ? " Ela continua aberta." : "");
+  if (!read) return `Comando enviado, mas o nó não respondeu: não dá para confirmar se a ${nome} ${closing ? "fechou" : "abriu"}.`;
+  if (isOpen(v) === closing) return closing ? `O nó aceitou o comando, mas a ${nome} ainda consta aberta.` : `O nó aceitou o comando, mas a ${nome} consta fechada.`;
+  return "";
+}
+onClick("valvesList", "[data-valve]", async (b) => {
+  const v = +b.dataset.valve, closing = isOpen(v);
+  if (valveBusy[v]) return;
+  valveBusy[v] = closing ? "Fechando…" : "Abrindo…";
+  renderValves();
+  const bad = await moveValve(v, closing, OPEN_MIN * 60);
+  delete valveBusy[v];
+  toast(bad || `Válvula ${v + 1} ${closing ? "fechada" : "aberta"}.`, !!bad);
+  renderValves();
+});
+
+// ── Relés ───────────────────────────────────────────────────────────────────
 function renderGpos(s) {
   show("gposCard", s.numGpos > 0);
   let html = "";
   for (let i = 0; i < (s.numGpos || 0); i++) {
     const on = (s.gpoStates >> i) & 1;
-    html += `<div class="fp-kv center"><span class="k">Saída ${i + 1} · <b>${on ? "Ligada" : "Desligada"}</b></span>
-      <button type="button" data-gpo="${i}" data-on="${on ? 0 : 1}" aria-label="${on ? "Desligar" : "Ligar"} saída ${i + 1}">${on ? "Desligar" : "Ligar"}</button></div>`;
+    html += `<div class="card vcard${on ? " on" : ""}"><div class="vrow">${icon(IC.plug, on ? "" : "gray")}<div class="vinfo"><b>Relé ${i + 1}</b><span class="muted">${on ? "Ligado" : "Desligado"}</span></div>
+      <button type="button" class="btn ${on ? "danger" : "ghost"} sm" data-gpo="${i}" data-on="${on ? 0 : 1}" aria-label="${on ? "Desligar" : "Ligar"} relé ${i + 1}">${on ? "Desligar" : "Ligar"}</button></div></div>`;
   }
   setHtml($("gposList"), html);
 }
 onClick("gposList", "[data-gpo]", (b) => {
   const gpo = +b.dataset.gpo, action = +b.dataset.on;
   const go = async () => {
-    await cmd(null, `Saída ${gpo + 1} ${action ? "ligada" : "desligada"}.`, `Falha ao ${action ? "ligar" : "desligar"} a saída ${gpo + 1}`,
+    await cmd(null, `Relé ${gpo + 1} ${action ? "ligado" : "desligado"}.`, `Falha ao ${action ? "ligar" : "desligar"} o relé ${gpo + 1}`,
       "/api/node/gpo", { gpo, action, durationS: 0, confirm: !!action });
     freshPoll();
   };
-  if (action) confirmBox("gpoConfirm", `A saída ${gpo + 1} fica ligada até ser desligada: não desliga sozinha. Ligar agora?`, "Ligar", go);
+  if (action) confirmBox("gpoConfirm", `O relé ${gpo + 1} fica ligado até ser desligado: não desliga sozinho. Ligar agora?`, "Ligar", go);
   else go();
 });
 
@@ -307,9 +357,9 @@ async function loadSensors() {
   const el = $("sensorsList");
   if (!ok) { if (!el._loaded) loadFailed(el); return; }
   loaded(el, (body.sensors || []).map((s) => {
-    const val = s.tipo === 1 ? `${dec(s.valor / 100, 2)} ${s.unidade === "C" ? "°C" : s.unidade}` : s.valor ? "ativo" : "inativo";
-    return `<div class="fp-kv"><span class="k">Sensor ${+s.id + 1}</span><span class="v">${esc(val)}</span></div>`;
-  }).join("") || muted("nenhum sensor configurado"));
+    const val = s.tipo === 1 ? `${dec(s.valor / 100, 2)} ${s.unidade === "C" ? "°C" : s.unidade}` : s.valor ? "Ativo" : "Inativo";
+    return `<div class="card vcard"><div class="vrow">${icon(IC.gauge)}<div class="vinfo"><b>Sensor ${+s.id + 1}</b><span class="muted">${s.tipo === 1 ? "Medida" : "Liga/desliga"}</span></div><b class="sval">${esc(val)}</b></div></div>`;
+  }).join("") || empty(IC.gauge, "Nenhum sensor ligado", "Ligue no conector SENSOR da placa e ative pelo painel do gateway."));
 }
 
 function auditTarget(r) {
@@ -343,7 +393,7 @@ let pulseValve = 0, pulseBusy = "";
 function renderPulse() {
   const n = node.numValves || 0;
   if (pulseValve >= n) pulseValve = 0;
-  show("pulseForm", n > 0);
+  show("mPulse", n > 0);
   if (!n) return;
   let h = "";
   for (let i = 0; i < n; i++)
@@ -366,27 +416,31 @@ onClick("pulsePills", "[data-pv]", (b) => {
 $("pulseForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!node || pulseBusy) return;
-  const v = pulseValve, closing = isOpen(v), nome = "válvula " + (v + 1);
+  const v = pulseValve, closing = isOpen(v);
   if (!closing && !valid($("pulseForm"))) return;
   $("pulseMsg").textContent = "";
   pulseBusy = closing ? "Fechando…" : "Abrindo…";
   renderPulse();
-  const r = await api("/api/node/node/" + (closing ? "close" : "pulse"), closing ? { valveId: v } : { valveId: v, durationS: +$("pulseDur").value });
-  // Só o estado lido do nó diz se abriu ou fechou; a resposta do comando não basta.
-  const read = await freshPoll();
-  let bad = "";
-  if (!r.ok) bad = `Falha ao ${closing ? "fechar" : "abrir"} a ${nome}: ${errText(r)}.` + (closing && isOpen(v) ? " Ela continua aberta." : "");
-  else if (!read) bad = `Comando enviado, mas o nó não respondeu: não dá para confirmar se a ${nome} ${closing ? "fechou" : "abriu"}.`;
-  else if (isOpen(v) === closing) bad = closing ? `O nó aceitou o comando, mas a ${nome} ainda consta aberta.` : `O nó aceitou o comando, mas a ${nome} consta fechada.`;
+  const bad = await moveValve(v, closing, +$("pulseDur").value);
   pulseBusy = "";
   $("pulseMsg").textContent = bad;
   toast(bad || `Válvula ${v + 1} ${closing ? "fechada" : "aberta"}.`, !!bad);
   renderPulse();
-  loadLog();
 });
 
-// ── Rede: comandar zona pelo gateway ────────────────────────────────────────
-let zones = null, netZone = 0, netOpen = true;
+// ── Zonas: pedir ao gateway ─────────────────────────────────────────────────
+// Escolha em botões; devolve uma função que lê o valor.
+function choice(id, options, start, onChange) {
+  let value = start;
+  const draw = () => setHtml($(id), options.map(([v, text]) =>
+    `<button type="button" class="fp-pill ${v === value ? "sel" : ""}" aria-pressed="${v === value}" data-v="${v}">${text}</button>`).join(""));
+  onClick(id, "[data-v]", (b) => { value = +b.dataset.v; draw(); if (onChange) onChange(value); });
+  draw();
+  return () => value;
+}
+let zones = null, netZone = 0;
+const netMins = choice("netMins", [[5, "5 min"], [15, "15 min"], [30, "30 min"], [0, "Outro"]], 15, (v) => { show("netDurWrap", !v); renderZones(); });
+const netMinutes = () => netMins() || +$("netDur").value;
 async function loadRoster() {
   const { ok, body } = await api("/api/node/net/roster");
   if (ok && Array.isArray(body)) zones = body;
@@ -398,36 +452,32 @@ async function loadRoster() {
   $("netZoneNum").disabled = has;
   renderZones();
 }
+const netTarget = () => (zones && zones.length ? netZone : +$("netZoneNum").value);
+const netName = (id) => ((zones || []).find((z) => z.id === id) || {}).name || (id ? "zona " + id : "");
 function renderZones() {
-  setHtml($("netPills"), (zones || []).map((z) => `<button type="button" class="fp-pill ${z.id === netZone ? "sel" : ""}" aria-pressed="${z.id === netZone}" data-nz="${esc(z.id)}">${esc(z.name || "Zona " + z.id)}</button>`).join(""));
+  setHtml($("netPills"), (zones || []).map((z) => `<button type="button" class="card zpick ${z.id === netZone ? "on" : ""}" aria-pressed="${z.id === netZone}" data-nz="${esc(z.id)}">
+    <b>${esc(z.name || "Zona " + z.id)}</b><i class="zdot"></i></button>`).join(""));
+  const name = netName(netTarget()), min = netMinutes();
+  $("netGo").textContent = `Abrir ${name}${min > 0 ? ` por ${min} min` : ""}`;
+  $("netClose").textContent = "Fechar " + name;
 }
 onClick("netPills", "[data-nz]", (b) => { netZone = +b.dataset.nz; renderZones(); });
+["netDur", "netZoneNum"].forEach((id) => $(id).addEventListener("input", renderZones));
 $("netRetry").onclick = loadRoster;
-
-// Segmento Abrir/Fechar: devolve o estado e esconde a duração ao fechar.
-function openSeg(segId, durId, onChange) {
-  onClick(segId, "button", (b) => {
-    const open = b.dataset.act === "open";
-    $(segId).querySelectorAll("button").forEach((x) => {
-      x.classList.toggle("sel", x === b);
-      x.setAttribute("aria-pressed", x === b);
-    });
-    show(durId, open);
-    $(durId).querySelector("input").disabled = !open;
-    onChange(open);
-  });
-}
-openSeg("netSeg", "netDurWrap", (o) => (netOpen = o));
-$("netForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
+async function askZone(btn, open) {
+  $("netDur").disabled = !open || netMins() > 0;
   if (!valid($("netForm"))) return;
-  const zoneId = zones && zones.length ? netZone : +$("netZoneNum").value;
-  const z = (zones || []).find((x) => x.id === zoneId);
-  await cmd($("netGo"), `Pedido para ${netOpen ? "abrir" : "fechar"} ${(z && z.name) || "a zona " + zoneId} enviado ao gateway.`, "Pedido não enviado",
-    "/api/node/net/command", netOpen ? { kind: "open", zoneId, durationS: +$("netDur").value } : { kind: "close", zoneId });
-});
+  const zoneId = netTarget();
+  await cmd(btn, `Pedido para ${open ? "abrir" : "fechar"} ${netName(zoneId)} enviado ao gateway.`, "Pedido não enviado",
+    "/api/node/net/command", open ? { kind: "open", zoneId, durationS: netMinutes() * 60 } : { kind: "close", zoneId });
+  $("netDur").disabled = false;
+}
+$("netForm").addEventListener("submit", (e) => { e.preventDefault(); askZone($("netGo"), true); });
+$("netClose").onclick = (e) => askZone(e.currentTarget, false);
 
 // ── Cobertura ───────────────────────────────────────────────────────────────
+const svInterval = choice("svInterval", [[5, "5 s"], [15, "15 s"], [30, "30 s"]], 15);
+const svTimeout = choice("svTimeout", [[5, "5 min"], [15, "15 min"], [60, "60 min"]], 5);
 const surveyUrl = () => (node && node.role === ROLE_SERVICO ? "/api/node/service/survey" : "/api/node/survey");
 $("surveyForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -435,8 +485,8 @@ $("surveyForm").addEventListener("submit", async (e) => {
   $("svLat").setCustomValidity(!lat && lon ? "Preencha latitude e longitude, ou deixe as duas vazias." : "");
   $("svLon").setCustomValidity(lat && !lon ? "Preencha latitude e longitude, ou deixe as duas vazias." : "");
   if (!valid($("surveyForm"))) return;
-  const min = +$("svTimeout").value;
-  const payload = { intervalS: +$("svInterval").value, timeoutS: Math.round(min * 60) };
+  const min = svTimeout();
+  const payload = { intervalS: svInterval(), timeoutS: min * 60 };
   if (lat) { payload.lat = Math.round(lat * 1e7); payload.lon = Math.round(lon * 1e7); }
   await cmd($("svGo"), `Teste de cobertura iniciado. Termina sozinho em ${min} min.`, "O teste não começou", surveyUrl() + "/start", payload);
 });
@@ -451,7 +501,8 @@ function applyRole() {
   const tabs = TABS[node.role] || ["node", "net", "survey", "mais"];
   document.body.dataset.role = node.role;
   tabBtns.forEach((b) => b.classList.toggle("hidden", !tabs.includes(b.dataset.tab)));
-  ["sensorsCard", "logCard", "pulseForm"].forEach((id) => $(id).classList.toggle("hidden-role", node.role === ROLE_REPETIDOR));
+  ["valvesCard", "gposCard", "sensorsCard", "mLog", "mPulse"].forEach((id) => $(id).classList.toggle("hidden-role", node.role === ROLE_REPETIDOR));
+  ["mFw", "mBle"].forEach((id) => show(id, node.hasBle !== false));
   openTab(tabs.includes(curTab) ? curTab : tabs[0]);
 }
 function openTab(tab) {
@@ -462,7 +513,6 @@ function openTab(tab) {
   });
   document.querySelectorAll(".panel").forEach((t) => t.classList.toggle("hidden", t.id !== "tab-" + (tab === "fw" ? "mais" : tab)));
   document.querySelector(".portal-main").scrollTop = 0;
-  if (tab === "node" && node.role !== ROLE_REPETIDOR) loadLog();
   if (tab === "net" && !(zones && zones.length)) loadRoster();
   if (tab === "mais") backToMais();
   if (tab === "fw") showMaisSub("firmware");
@@ -472,7 +522,7 @@ function openTab(tab) {
 }
 tabBtns.forEach((b) => b.addEventListener("click", () => openTab(b.dataset.tab)));
 
-const SUBS = { enlace: () => loadLink(), coords: () => loadCoords(), firmware: () => loadFirmware() };
+const SUBS = { enlace: () => loadLink(), coords: () => loadCoords(), firmware: () => loadFirmware(), historico: () => loadLog() };
 function showMaisSub(key) {
   curSub = key;
   show("mais-list", false);
@@ -493,6 +543,10 @@ function backToMais() {
 }
 onClick("mais-list", "[data-open]", (b) => showMaisSub(b.dataset.open));
 onClick("mais-sub", ".subback", backToMais);
+document.querySelectorAll("[data-info]").forEach((b) => b.addEventListener("click", () => {
+  const open = $(b.dataset.info).classList.toggle("hidden") === false;
+  b.setAttribute("aria-expanded", open);
+}));
 
 // ── Mais: enlace, coordenadas, firmware ─────────────────────────────────────
 async function loadLink() {
@@ -500,16 +554,19 @@ async function loadLink() {
   const { ok, body } = await api("/api/node/link");
   if (!ok) { if (!el._loaded) loadFailed(el); return; }
   const hist = body.history || [], lo = Math.min(...hist), hi = Math.max(...hist);
-  $("enlSnr").textContent = hist.length ? dec(body.snrQuarterDb / 4, 1) + " dB" : "—";
-  $("enlRssi").textContent = hist.length ? body.rssiDbm + " dBm" : "—";
+  const [word, color] = snrWord(body.snrQuarterDb);
+  $("enlQ").textContent = hist.length ? { Bom: "Boa", Regular: "Regular", Fraco: "Fraca" }[word] : "Ainda não ouvido";
+  $("enlQ").className = "bigval " + (hist.length ? color : "none");
+  $("enlVals").textContent = hist.length ? `Clareza ${dec(body.snrQuarterDb / 4, 1)} dB · Força ${body.rssiDbm} dBm` : "O nó mostra a qualidade assim que ouvir o gateway.";
   // SNR do LoRa costuma ser negativo: a altura é relativa à faixa medida, não a zero.
   setHtml($("enlSpark"), hist.map((v) => `<i style="height:${hi > lo ? Math.round(12 + (88 * (v - lo)) / (hi - lo)) : 50}%"></i>`).join(""));
-  $("enlRange").textContent = hist.length ? `SNR das últimas ${hist.length} leituras · de ${dec(lo / 4, 1)} a ${dec(hi / 4, 1)} dB` : "Nenhuma leitura ainda";
-  loaded(el, (body.neighbors || []).map((n) => {
-    const q = n.snrQuarterDb >= 24 ? "green" : n.snrQuarterDb >= 8 ? "amber" : "red";
-    return `<div class="fp-node"><div class="hd"><span class="id">${nodeHex(n.node)}</span><span class="fp-snr ${q}">${dec(n.snrQuarterDb / 4, 1)} dB</span></div>
-      <div class="meta">${esc(n.name || "sem nome")} · ${n.hops ? esc(n.hops) + (n.hops === 1 ? " salto" : " saltos") : "direto"}</div></div>`;
-  }).join("") || muted("nenhum vizinho ouvido"));
+  // O histórico já vem em altura de barra (0 a 100), não em dB.
+  $("enlRange").textContent = hist.length ? `Últimas ${hist.length} escutas do gateway` : "";
+  const rows = (body.neighbors || []).map((n) => {
+    const [w, c] = snrWord(n.snrQuarterDb);
+    return `<div class="vrow">${icon(IC.sig)}<div class="vinfo"><b>${esc(n.name || nodeHex(n.node))}</b><span class="muted">${n.hops ? esc(n.hops) + (n.hops === 1 ? " salto" : " saltos") : "Direto"} · ${dec(n.snrQuarterDb / 4, 1)} dB</span></div><b class="q ${c}">${w}</b></div>`;
+  }).join("");
+  loaded(el, rows ? `<div class="card rows">${rows}</div>` : empty(IC.sig, "Nenhum vizinho ouvido", "Os nós próximos aparecem aqui quando transmitem."));
 }
 
 let coordsDirty = false;

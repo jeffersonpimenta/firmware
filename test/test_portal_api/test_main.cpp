@@ -30,7 +30,9 @@ static void test_buildNodeState_json()
     c.vbatCentiV = 1250;
     c.flags = 0;
     c.apSecondsLeft = 540;
-    char buf[512];
+    c.gwHeardS = 90;
+    c.gwSnrQuarterDb = -14;
+    char buf[640];
     size_t n = buildNodeState(c, buf, sizeof(buf));
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"role\":0"));
@@ -40,6 +42,9 @@ static void test_buildNodeState_json()
     TEST_ASSERT_TRUE(contains(buf, "\"valveStates\":1"));
     TEST_ASSERT_TRUE(contains(buf, "\"vbatCentiV\":1250"));
     TEST_ASSERT_TRUE(contains(buf, "\"apSecondsLeft\":540"));
+    TEST_ASSERT_TRUE(contains(buf, "\"gwHeardS\":90"));
+    TEST_ASSERT_TRUE(contains(buf, "\"gwSnrQuarterDb\":-14"));
+    TEST_ASSERT_TRUE(contains(buf, "\"hasBle\":false"));
 }
 
 static void test_buildNodeState_truncationReturnsZero()

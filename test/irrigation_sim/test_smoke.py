@@ -348,3 +348,36 @@ def test_load_of_the_board_soak(make_farm):
         farm.run(20)
     assert not bad
     assert any(out == "gpo0" and on for _, _, out, on in farm.history), "the pump never ran"
+
+
+def test_refused_and_unanswered_are_two_alerts(make_farm):
+    """Refused for low battery (reason 1), then zone 1 without an answer: the second alert used to vanish into the first."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    farm.zone(gw, 1, st, 0)
+    farm.run(60)
+    st.battery(1000)
+    farm.run(5)
+    gw.http("POST", "/api/gateway/command", {"kind": "open", "zoneId": 1, "durationS": 600})
+    farm.run(20)
+    assert not st.valve_open[0]
+    st.battery(1280)
+    farm.run(20)
+    farm.out_of_range.add(("st1", "gw"))
+    gw.ok("POST", "/api/gateway/command", {"kind": "open", "zoneId": 1, "durationS": 600})
+    farm.run(60)
+    args = {a["arg"] for a in gw.ok("GET", "/api/gateway/alerts") if a["type"] == 8}
+    assert args == {1 | 1 << 8, 1}, args
+
+
+def test_a_board_in_use_does_not_change_role(make_farm):
+    """A page that lost its style sheet showed the first-boot role buttons on a paired station."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    before = st.ok("GET", "/api/node/node")
+    boots = st.boots
+    assert st.http("POST", "/api/node/provision", {"role": 1, "farmName": "x"})[0] == 400
+    farm.run(30)
+    after = st.ok("GET", "/api/node/node")
+    assert (st.boots, after["role"], after["boundGateway"]) == (boots, before["role"], gw.num)
+    assert 0 <= after["gwHeardS"] < 3600, after

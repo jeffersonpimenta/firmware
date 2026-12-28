@@ -310,6 +310,7 @@ const MOCK_DATA = {
     uptimeS: 1234567,
     nowEpoch: Math.floor(Date.now() / 1000),
     hasTime: true,
+    gwHeardS: 120, gwSnrQuarterDb: 26, hasBle: false,
   },
   portalSensors: {
     sensors: [

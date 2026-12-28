@@ -18,6 +18,7 @@
 #include "PowerStatus.h"
 #include "SPILock.h"
 #include "Throttle.h"
+#include "UptimeClock.h"
 #include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include "gps/RTC.h"
@@ -4282,12 +4283,18 @@ void IrrigationModule::portalFillNodeState(IrrigationWeb::NodeStateCtx &out) con
     out.uptimeS = millis() / 1000;
     out.nowEpoch = getValidTime(RTCQualityDevice, false); // UTC real; o portal aplica o fuso ao formatar
     out.hasTime = out.nowEpoch != 0;
+    out.gwHeardS = linkHistCount ? (int32_t)((uint32_t)(Time::getMillisMonotonic() / 1000) - linkAtS) : -1;
+    out.gwSnrQuarterDb = linkSnrQ;
+#if HAS_BLUETOOTH && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    out.hasBle = true;
+#endif
 }
 
 void IrrigationModule::noteGatewayLink(int8_t snrQ, int16_t rssi)
 {
     linkSnrQ = snrQ;
     linkRssi = rssi;
+    linkAtS = (uint32_t)(Time::getMillisMonotonic() / 1000);
     // normaliza SNR (~ -10..+10 dB → 0..80 quarter-dB deslocado) p/ 0..100 (altura de barra)
     int v = snrQ + 40;
     if (v < 0) v = 0;
@@ -4328,6 +4335,8 @@ bool IrrigationModule::portalProvision(const IrrigationWeb::ProvisionReq &r)
 {
     if (r.role > (uint8_t)IrrigationRole::SERVICO)
         return false;
+    if (provisioned) // trocar de papel exige reset de fábrica; repetir o mesmo pedido (resposta perdida) não é erro
+        return r.role == settings.role;
     settings.role = r.role;
     if (r.role == (uint8_t)IrrigationRole::GATEWAY) {
         meshtastic_Channel ch = channels.getByIndex(channels.getPrimaryIndex());

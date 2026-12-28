@@ -30,6 +30,9 @@ size_t buildNodeState(const NodeStateCtx &ctx, char *buf, size_t cap)
     w.keyNum("uptimeS", (int64_t)ctx.uptimeS);
     w.keyNum("nowEpoch", (int64_t)ctx.nowEpoch);
     w.keyBool("hasTime", ctx.hasTime);
+    w.keyNum("gwHeardS", ctx.gwHeardS);
+    w.keyNum("gwSnrQuarterDb", ctx.gwSnrQuarterDb);
+    w.keyBool("hasBle", ctx.hasBle);
     w.endObject();
     return w.done();
 }

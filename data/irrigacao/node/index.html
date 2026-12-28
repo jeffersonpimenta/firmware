@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Portal de Irrigação</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/irrigacao/shared/style.css" />
 </head>
 <body class="field-portal">
@@ -24,72 +25,66 @@
     </div>
   </div>
 
-  <header class="top">
-    <div>
+  <header class="top nodetop">
+    <div class="nt-row">
       <div class="farm" id="hdrName">Portal do Nó</div>
-      <div class="sub" id="hdrSub">canal privado</div>
+      <span id="hdrRole" class="chip green hidden"></span>
     </div>
-    <span id="apLeft" class="chip gray hidden" title="Tempo até este portal desligar o Wi-Fi"></span>
+    <div class="nt-strip" id="hdrStrip"></div>
   </header>
   <div id="netBanner" class="fp-banner hidden"><b role="alert"></b><span></span></div>
 
   <main class="portal-main">
     <section id="tab-node" class="panel">
-      <div id="nodeState" class="card">Carregando…</div>
-      <form id="pulseForm" class="card stack hidden" novalidate>
-        <h2>Teste de pulso</h2>
-        <div><div class="fp-lbl">Válvula</div><div class="fp-pills" id="pulsePills"></div></div>
-        <div id="pulseState"></div>
-        <label id="pulseDurWrap">Duração (segundos, até 7200) <input type="number" id="pulseDur" min="1" max="7200" value="10" required /></label>
-        <button type="submit" id="pulseGo" class="btn solid big">Abrir</button>
-        <div id="pulseMsg" class="fp-err" role="alert"></div>
-      </form>
-      <div id="sensorsCard" class="card">
-        <h2>Sensores</h2>
-        <div id="sensorsList"><span class="muted">Carregando…</span></div>
-      </div>
-      <div id="gposCard" class="card hidden">
-        <h2>Saídas auxiliares</h2>
-        <div id="gposList" class="stack"></div>
-        <div id="gpoConfirm" class="hidden"></div>
-      </div>
-      <div id="logCard" class="card">
-        <h2>Histórico <button type="button" id="logRefresh" class="btn ghost sm">Atualizar</button></h2>
-        <div id="logList"><span class="muted">Carregando…</span></div>
-      </div>
+      <div id="nodeState"><span class="muted">Carregando…</span></div>
+      <div id="valvesCard" class="hidden"><h2 class="grp">Válvulas</h2><div id="valvesList"></div></div>
+      <div id="gposCard" class="hidden"><h2 class="grp">Relés</h2><div id="gposList"></div><div id="gpoConfirm" class="hidden"></div></div>
+      <div id="sensorsCard"><h2 class="grp">Sensores</h2><div id="sensorsList"><span class="muted">Carregando…</span></div></div>
+      <p id="nodeFoot" class="muted foot"></p>
     </section>
 
     <section id="tab-net" class="panel hidden">
-      <form id="netForm" class="card stack" novalidate>
-        <h2>Comandar zona pelo gateway</h2>
-        <div>
-          <div class="fp-lbl">Zona</div>
-          <div class="fp-pills" id="netPills"></div>
-          <div class="muted" id="netInfo"></div>
-        </div>
+      <form id="netForm" novalidate>
+        <h2 class="grp">Escolha a zona</h2>
+        <div id="netPills"></div>
+        <div class="muted" id="netInfo"></div>
         <button type="button" id="netRetry" class="btn ghost sm hidden">Tentar de novo</button>
-        <label id="netManual" class="hidden">Número da zona <input type="number" id="netZoneNum" min="1" max="255" required /></label>
-        <div class="fp-seg" id="netSeg">
-          <button type="button" data-act="open" class="sel" aria-pressed="true">Abrir</button>
-          <button type="button" data-act="close" aria-pressed="false">Fechar</button>
+        <div class="card stack">
+          <label id="netManual" class="hidden">Número da zona <input type="number" id="netZoneNum" min="1" max="255" required /></label>
+          <div>
+            <div class="ttl2">Abrir por</div>
+            <div class="fp-pills" id="netMins"></div>
+          </div>
+          <label id="netDurWrap" class="hidden">Minutos (até 120) <input type="number" id="netDur" min="1" max="120" value="15" required /></label>
+          <button type="submit" id="netGo" class="btn solid big">Abrir</button>
+          <button type="button" id="netClose" class="btn ghost big">Fechar</button>
+          <p class="muted ctr">O pedido vai pelo rádio até o gateway.</p>
         </div>
-        <label id="netDurWrap">Duração (segundos, até 7200) <input type="number" id="netDur" min="1" max="7200" value="300" required /></label>
-        <button type="submit" id="netGo" class="btn solid big">Enviar</button>
       </form>
     </section>
 
     <section id="tab-survey" class="panel hidden">
       <form id="surveyForm" class="card stack" novalidate>
         <h2>Teste de cobertura</h2>
-        <p class="muted">Transmite sinais periódicos enquanto você caminha com este nó; o gateway registra a qualidade do sinal em cada ponto.</p>
-        <label>Intervalo entre sinais (s) <input type="number" id="svInterval" min="1" max="3600" value="5" required /></label>
-        <label>Parar após (min) <input type="number" id="svTimeout" min="1" max="60" value="5" required /></label>
-        <label>Latitude (opcional) <input type="number" id="svLat" step="any" min="-90" max="90" placeholder="Ex.: -22,1234567" /></label>
-        <label>Longitude (opcional) <input type="number" id="svLon" step="any" min="-180" max="180" placeholder="Ex.: -47,6543210" /></label>
-        <div class="fp-btns">
-          <button type="button" id="svStop" class="btn ghost sm">Parar</button>
-          <button type="submit" id="svGo" class="btn solid sm">Iniciar</button>
+        <p class="muted">Ande com este nó. A cada sinal, o gateway anota a qualidade do ponto.</p>
+        <div>
+          <div class="ttl2">Um sinal a cada <button type="button" class="ibtn" data-info="svHelp" aria-expanded="false" aria-label="Explicação">i</button></div>
+          <div id="svHelp" class="itxt hidden">Intervalo curto marca mais pontos no caminho, mas ocupa mais o rádio e pode atrasar os comandos da irrigação.</div>
+          <div class="fp-pills" id="svInterval"></div>
         </div>
+        <div>
+          <div class="ttl2">Parar depois de</div>
+          <div class="fp-pills" id="svTimeout"></div>
+        </div>
+        <details id="svPos">
+          <summary>Marcar a posição <span class="muted">(opcional)</span></summary>
+          <div class="stack mt12">
+            <label>Latitude <input type="number" id="svLat" step="any" min="-90" max="90" placeholder="Ex.: -22,1234567" /></label>
+            <label>Longitude <input type="number" id="svLon" step="any" min="-180" max="180" placeholder="Ex.: -47,6543210" /></label>
+          </div>
+        </details>
+        <button type="submit" id="svGo" class="btn solid big">Iniciar teste</button>
+        <button type="button" id="svStop" class="btn ghost big">Parar teste</button>
       </form>
     </section>
 
@@ -145,40 +140,92 @@
 
     <section id="tab-mais" class="panel hidden">
       <div id="mais-list">
-        <button type="button" class="card navrow" data-open="enlace">
-          <span class="navinfo"><span class="name">Sinal e vizinhos</span><span class="sub">Qualidade do rádio e nós próximos</span></span><span class="chev" aria-hidden="true">›</span>
-        </button>
-        <button type="button" class="card navrow" data-open="coords">
-          <span class="navinfo"><span class="name">Coordenadas</span><span class="sub">Latitude e longitude deste nó</span></span><span class="chev" aria-hidden="true">›</span>
-        </button>
-        <button type="button" class="card navrow" data-open="firmware">
-          <span class="navinfo"><span class="name">Firmware</span><span class="sub">Atualização por Bluetooth</span></span><span class="chev" aria-hidden="true">›</span>
-        </button>
-        <button type="button" class="card navrow" data-open="sistema">
-          <span class="navinfo"><span class="name">Sistema</span><span class="sub">Bluetooth, backup, reinício e reset</span></span><span class="chev" aria-hidden="true">›</span>
-        </button>
+        <h2 class="grp">Rádio e local</h2>
+        <div class="card rows">
+          <button type="button" class="nrow" data-open="enlace">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20v-4M10 20v-8M16 20V8M21 20V4"/></svg></span>
+            <span class="navinfo"><span class="name">Sinal e vizinhos</span><span class="sub" id="mSig">Qualidade do rádio e nós próximos</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" data-open="coords">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-6 7-11a7 7 0 0 0-14 0c0 5 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg></span>
+            <span class="navinfo"><span class="name">Posição</span><span class="sub">Latitude e longitude deste nó</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+        </div>
+        <h2 class="grp">Manutenção</h2>
+        <div class="card rows">
+          <button type="button" class="nrow" data-open="pulso" id="mPulse">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h4l2-6 3 12 2-6h3"/></svg></span>
+            <span class="navinfo"><span class="name">Teste de pulso</span><span class="sub">Conferir a ligação das válvulas</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" data-open="historico" id="mLog">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></span>
+            <span class="navinfo"><span class="name">Histórico</span><span class="sub">Últimos acionamentos</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" data-open="copia">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg></span>
+            <span class="navinfo"><span class="name">Cópia de segurança</span><span class="sub">Baixar ou restaurar</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+        </div>
+        <h2 class="grp">Aparelho</h2>
+        <div class="card rows">
+          <button type="button" class="nrow" data-open="firmware" id="mFw">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg></span>
+            <span class="navinfo"><span class="name">Firmware</span><span class="sub">Atualização por Bluetooth</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" data-open="bluetooth" id="mBle">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8l10 8-5 4V4l5 4-10 8"/></svg></span>
+            <span class="navinfo"><span class="name">Bluetooth</span><span class="sub">Usar o app Meshtastic com este nó</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" id="sis-reboot-btn">
+            <span class="nic gray"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 3v4h-4"/></svg></span>
+            <span class="navinfo"><span class="name">Reiniciar</span><span class="sub">Fica fora do ar por alguns segundos</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+          <button type="button" class="nrow" id="sis-reset-btn">
+            <span class="nic red"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 3v4h-4"/></svg></span>
+            <span class="navinfo"><span class="name">Reset de fábrica</span><span class="sub">Apaga tudo e desvincula</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
+        </div>
+        <div id="sis-note" class="fp-note hidden" role="status"></div>
+        <div id="sis-reset-confirm" class="hidden"></div>
       </div>
 
       <div id="mais-sub" class="hidden">
         <div data-sub="enlace" class="hidden">
           <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Sinal e vizinhos</span></div>
           <div class="card">
-            <h2>Qualidade do sinal</h2>
-            <div class="fp-grid">
-              <div class="fp-stat"><div class="lbl">SNR</div><div class="val" id="enlSnr">—</div></div>
-              <div class="fp-stat"><div class="lbl">RSSI</div><div class="val" id="enlRssi">—</div></div>
-            </div>
+            <div class="ttl2">Ligação com o gateway <button type="button" class="ibtn" data-info="enlHelp" aria-expanded="false" aria-label="Explicação">i</button></div>
+            <div id="enlHelp" class="itxt hidden">Clareza (SNR): quanto maior, melhor. Força (RSSI): quanto mais perto de zero, mais forte. "Fraca" ainda pode funcionar bem neste modo de rádio.</div>
+            <div class="bigval" id="enlQ">—</div>
+            <div class="muted" id="enlVals"></div>
             <div class="fp-spark" id="enlSpark" aria-hidden="true"></div>
             <div class="muted mt8" id="enlRange"></div>
           </div>
+          <h2 class="grp">Vizinhos</h2>
+          <div id="enlNeighbors"><span class="muted">Carregando…</span></div>
+        </div>
+
+        <div data-sub="pulso" class="hidden">
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Teste de pulso</span></div>
+          <form id="pulseForm" class="card stack" novalidate>
+            <p class="muted">Abre a válvula por poucos segundos, para conferir a ligação dos fios.</p>
+            <div><div class="fp-lbl">Válvula</div><div class="fp-pills" id="pulsePills"></div></div>
+            <div id="pulseState"></div>
+            <label id="pulseDurWrap">Duração (segundos, até 7200) <input type="number" id="pulseDur" min="1" max="7200" value="10" required /></label>
+            <button type="submit" id="pulseGo" class="btn solid big">Abrir</button>
+            <div id="pulseMsg" class="fp-err" role="alert"></div>
+          </form>
+        </div>
+
+        <div data-sub="historico" class="hidden">
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Histórico</span></div>
           <div class="card">
-            <h2>Vizinhos na malha</h2>
-            <div id="enlNeighbors" class="stack"><span class="muted">Carregando…</span></div>
+            <h2>Últimos acionamentos <button type="button" id="logRefresh" class="btn ghost sm">Atualizar</button></h2>
+            <div id="logList"><span class="muted">Carregando…</span></div>
           </div>
         </div>
 
         <div data-sub="coords" class="hidden">
-          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Coordenadas</span></div>
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Posição</span></div>
           <form id="coordsForm" class="card stack" novalidate>
             <h2>Posição deste nó</h2>
             <label>Latitude (graus) <input type="number" id="coordLat" step="any" min="-90" max="90" required /></label>
@@ -203,8 +250,8 @@
           </div>
         </div>
 
-        <div data-sub="sistema" class="hidden">
-          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Sistema</span></div>
+        <div data-sub="bluetooth" class="hidden">
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Bluetooth</span></div>
           <div class="card stack">
             <h2>Bluetooth</h2>
             <p>Liga o Bluetooth por alguns minutos para usar o app Meshtastic com este nó. <b>O Wi-Fi do portal desliga durante a janela</b> e volta sozinho no fim do tempo.</p>
@@ -216,6 +263,10 @@
             <div id="sis-ble-confirm" class="hidden"></div>
             <div id="sis-ble-active" class="fp-note hidden" role="status"></div>
           </div>
+        </div>
+
+        <div data-sub="copia" class="hidden">
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Cópia de segurança</span></div>
           <div class="card stack">
             <h2>Backup</h2>
             <p>Baixa a configuração deste nó: válvulas, sensores, pinos, intertravamentos locais e coordenadas. <b>Não inclui a chave da rede.</b></p>
@@ -232,13 +283,6 @@
             <button type="button" id="sis-restore-btn" class="btn outline big">Restaurar backup</button>
             <div id="sis-restore-confirm" class="hidden"></div>
           </div>
-          <div class="card stack">
-            <h2>Reiniciar e resetar</h2>
-            <div id="sis-note" class="fp-note hidden" role="status"></div>
-            <button type="button" id="sis-reboot-btn" class="btn ghost big">Reiniciar nó</button>
-            <button type="button" id="sis-reset-btn" class="btn dangerline">Reset de fábrica</button>
-            <div id="sis-reset-confirm" class="hidden"></div>
-          </div>
         </div>
       </div>
     </section>
@@ -249,7 +293,7 @@
   <nav class="tabs" aria-label="Seções">
     <button type="button" data-tab="svcclients" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.5 2.5-6 6-6s6 2.5 6 6M16 5a3.5 3.5 0 0 1 0 6.5M18 14.5c2 .8 3 2.8 3 5.5"/></svg>Clientes</button>
     <button type="button" data-tab="node" class="tab active" aria-current="page"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/></svg>Este&nbsp;nó</button>
-    <button type="button" data-tab="net" class="tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>Rede</button>
+    <button type="button" data-tab="net" class="tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>Zonas</button>
     <button type="button" data-tab="svcnet" class="tab hidden"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>Rede</button>
     <button type="button" data-tab="survey" class="tab survey-tab"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a5.7 5.7 0 0 0 0 8M16 8a5.7 5.7 0 0 1 0 8"/><circle cx="12" cy="12" r="1.5"/></svg>Cobertura</button>
     <button type="button" data-tab="mais" class="tab node-mais"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Mais</button>
