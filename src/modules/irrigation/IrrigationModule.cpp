@@ -3770,7 +3770,8 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         // Comando manual do painel: override explícito do operador — sem supressão de
         // espelho (diferente do gwTick, onde o scheduler cede a zona ao espelho).
         // Fase 6b: bloqueia abertura manual se intertravamento está ativo para esta zona.
-        if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada) {
+        const HydraulicGroup *hg = gateway.groups.byZone(z->id); // bomba bloqueada também recusa: o motor não a ligaria
+        if (gateway.interlockEngine.openBlocked(z->id, hg ? hg->bombaZoneId : 0)) {
             auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
             return false;
         }
@@ -4452,7 +4453,8 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
         bool sent;
         if (c.action == 1) {
             // Fase 6b: bloqueia abertura via portal se intertravamento está ativo para esta zona.
-            if (gateway.interlockEngine.zoneVerdict(z->id).bloqueada) {
+            const HydraulicGroup *hg = gateway.groups.byZone(z->id);
+            if (gateway.interlockEngine.openBlocked(z->id, hg ? hg->bombaZoneId : 0)) {
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::CMD_REJEITADO, z->id, AuditResult::NACK, z->node);
                 return false;
             }
