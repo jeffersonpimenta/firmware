@@ -1071,18 +1071,32 @@ IrrigationSettings IrrigationModule::mergeRemoteConfig(const IrrigationSettings 
 
 void IrrigationModule::activateSettings(const IrrigationSettings &merged)
 {
-    // Fecha tudo ANTES de trocar o pin map: os pulsos de fechar saem nos pinos antigos.
-    valves.forceCloseAll();
-    // GPOs desligam ANTES da troca do pin map: set(false) sai nos pinos antigos (mesma razão das válvulas).
-    gpos.allOff();
+    const bool rewired = outputWiringChanged(settings, merged);
+    if (rewired) {
+        // Desliga tudo ANTES de trocar o pin map: os comandos saem nos pinos antigos.
+        valves.forceCloseAll();
+        gpos.allOff();
+    } else {
+        // Saída que passou a ser bomba de grupo e está ligada à mão: o motor de grupos não sabe dela.
+        const uint8_t newValvePumps = groupPumpMask(merged, 0) & ~groupPumpMask(settings, 0);
+        const uint8_t newGpoPumps = groupPumpMask(merged, 1) & ~groupPumpMask(settings, 1);
+        for (uint8_t i = 0; i < IrrigationSettings::MAX_VALVES; i++)
+            if (((newValvePumps >> i) & 1u) && valves.isOpen(i))
+                valves.close(i);
+        for (uint8_t i = 0; i < IrrigationSettings::MAX_GPO; i++)
+            if (((newGpoPumps >> i) & 1u) && gpos.isOn(i))
+                gpos.command(i, 0, 0, millis());
+    }
     carryLocalLatches(settings.localInterlocks, merged.localInterlocks, localInterlockLatch);
     settings = merged;
     if (settings.numValves == 0)
         LOG_WARN("Irrigation: config sets zero valves");
-    driver.configure(settings);
-    valves.setNumValves(settings.numValves);
-    gpoDriver.configure(settings);
-    gpos.setNumGpos(countGpos(settings));
+    if (rewired) {
+        driver.configure(settings);
+        valves.setNumValves(settings.numValves);
+        gpoDriver.configure(settings);
+        gpos.setNumGpos(countGpos(settings));
+    }
     configureSensorPins();
     sampler.configure(settings);
     resetTamperState();
@@ -1451,6 +1465,7 @@ int32_t IrrigationModule::runOnce()
         if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
             gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
             gwFarmLeaveTick();
+            gwRetryConfigPushes();
             if (restartSeq.active())
                 gwRestartTick();
         }
@@ -3953,8 +3968,7 @@ bool IrrigationModule::gwRemoveStation(uint32_t node)
     // Limpa cooldown de epoch do nó (telemetria é só-RAM e expira sozinha).
     for (uint8_t i = 0; i < StationRegistry::MAX; i++)
         if (epochCooldowns[i].node == node) {
-            epochCooldowns[i].node = 0;
-            epochCooldowns[i].lastMs = 0;
+            epochCooldowns[i] = EpochCooldown{};
         }
     gateway.monitor.remove(node); // libera o slot de silêncio/bateria para outra estação
     if (allowlist.remove(node))
@@ -4164,10 +4178,14 @@ bool IrrigationModule::portalProvision(const IrrigationWeb::ProvisionReq &r)
             for (int i = 0; i < 32; i++)
                 ch.settings.psk.bytes[i] = (uint8_t)random(256);
             ch.settings.psk.size = 32;
-        }
-        if (r.hasFarmName) {
-            memset(ch.settings.name, 0, sizeof(ch.settings.name));
-            strncpy(ch.settings.name, r.farmName, sizeof(ch.settings.name) - 1);
+            if (r.hasFarmName) {
+                memset(ch.settings.name, 0, sizeof(ch.settings.name));
+                strncpy(ch.settings.name, r.farmName, sizeof(ch.settings.name) - 1);
+            }
+        } else if (r.hasFarmName) {
+            // O nome do canal define o hash e a frequência, e com a chave de fábrica as estações novas esperam no
+            // canal de fábrica: mudar o nome só do gateway impediria qualquer pareamento.
+            LOG_WARN("Irrigation: farm name ignored, new stations wait on the factory channel");
         }
         channels.setChannel(ch);
         channels.onConfigChanged();
@@ -5028,6 +5046,26 @@ void IrrigationModule::gwRefreshFallbackRoutes(bool pushNow)
     }
 }
 
+bool IrrigationModule::gwStationInBusyGroup(uint32_t node) const
+{
+    for (size_t i = 0; i < gateway.zones.count(); i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        if (z && z->node == node && gateway.groupEngine.zoneBusy(gateway.groups, z->id))
+            return true;
+    }
+    return false;
+}
+
+void IrrigationModule::gwRetryConfigPushes()
+{
+    for (const EpochCooldown &c : epochCooldowns) {
+        if (!c.node || !c.due)
+            continue;
+        const StationTelemetry *tel = gateway.telemetry.byNode(c.node);
+        gwReconcileEpoch(c.node, tel ? tel->configEpoch : 0);
+    }
+}
+
 // Decisão §3: reconciliação de epoch com cooldown de 30 s.
 void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
 {
@@ -5059,8 +5097,14 @@ void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
     epochCooldowns[slot].node = node;
 
     uint32_t now = millis();
+    // Config por entregar que não pode sair agora: gwRetryConfigPushes() insiste, sem esperar o próximo heartbeat.
+    epochCooldowns[slot].due = remoteEpoch < entry->desiredEpoch;
     if (now - epochCooldowns[slot].lastMs < EPOCH_COOLDOWN_MS)
         return; // cooldown ainda ativo
+    // Pode fechar as válvulas da estação sem o motor saber, e a bomba ligaria contra tudo fechado.
+    if (epochCooldowns[slot].due && gwStationInBusyGroup(node))
+        return;
+    epochCooldowns[slot].due = false;
 
     if (remoteEpoch < entry->desiredEpoch) {
         // Estação está atrás: envia SET_CONFIG com o blob desejado.

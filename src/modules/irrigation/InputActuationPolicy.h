@@ -29,6 +29,7 @@ class InputActuationPolicy
     bool _lastRaw = false; // último "pressed" visto (pós-polaridade)
     uint32_t _sinceMs = 0; // quando o raw mudou
     bool _stable = false;  // pós-debounce
+    bool _baseline = false; // já há um nível de referência desde configure()
     bool _armed = true;    // p/ EDGE_TOGGLE/OPEN/CLOSE: rearma ao soltar
     uint32_t _lastRenewMs = 0;
 };

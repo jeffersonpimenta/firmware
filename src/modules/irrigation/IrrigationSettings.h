@@ -1,6 +1,7 @@
 #pragma once
 #include "modules/irrigation/InputActuationPolicy.h"
 #include <cstddef>
+#include <cstring>
 #include <stdint.h>
 
 enum class IrrigationRole : uint8_t { ESTACAO = 0, GATEWAY = 1, REPETIDOR = 2, SERVICO = 3 };
@@ -229,6 +230,16 @@ inline bool groupPumpOpenAllowed(const IrrigationSettings &s, uint8_t tipo, uint
     if (s.boundGateway == 0 || from == s.boundGateway)
         return true;
     return index >= 8 || !((groupPumpMask(s, tipo) >> index) & 1u);
+}
+
+// true = a config nova muda pinos ou limites das saídas: é preciso desligá-las antes de a aplicar. O resto (botões,
+// rotas, sensores, regras, heartbeat) troca com a irrigação em curso.
+inline bool outputWiringChanged(const IrrigationSettings &a, const IrrigationSettings &b)
+{
+    return a.numValves != b.numValves || a.pulseMs != b.pulseMs || a.maxOpenConfigS != b.maxOpenConfigS ||
+           memcmp(a.pinsHbridgeA, b.pinsHbridgeA, sizeof(a.pinsHbridgeA)) != 0 ||
+           memcmp(a.pinsHbridgeB, b.pinsHbridgeB, sizeof(a.pinsHbridgeB)) != 0 ||
+           memcmp(a.pinsGpo, b.pinsGpo, sizeof(a.pinsGpo)) != 0;
 }
 
 // Coordenada informada no portal da própria estação (§8.8): uma config sem coordenada (0,0) não a apaga.

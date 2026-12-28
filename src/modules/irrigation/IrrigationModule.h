@@ -376,6 +376,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool routeZoneToGroup(uint8_t zoneId, bool open, uint16_t durationS);
     void gwSendMaintWindow(uint32_t node, uint16_t minutes); // Fase 6b Task 15: janela de manutenção do tamper
     void gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch);
+    void gwRetryConfigPushes();                     // configs que não puderam sair na hora
+    bool gwStationInBusyGroup(uint32_t node) const; // tem saída num grupo com ciclo em curso
     // P2P-fallback: preenche os campos de rota de fallback de `cfg` (config de UMA estação
     // `stationNode`) a partir das botoeiras/zonas/grupos do gateway, no push de SET_CONFIG.
     void gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSettings &cfg);
@@ -465,6 +467,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     struct EpochCooldown {
         uint32_t node = 0;
         uint32_t lastMs = 0;
+        bool due = false; // há config à espera de poder sair
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
     TxSequence txSeq;

@@ -431,6 +431,29 @@ static void test_boot_after_reset_waits_for_the_assistant()
     FSCom.remove("/prefs/irrigation.dat");
 }
 
+// Why: a new config used to turn every output off, even when it only changed a button, and the gateway then started the
+// group pump against closed valves.
+static void test_only_wiring_changes_need_the_outputs_off()
+{
+    IrrigationSettings a, b;
+    TEST_ASSERT_FALSE(outputWiringChanged(a, b));
+    b.hbMinutes = 3;
+    b.configEpoch = 9;
+    b.digitalInMode[0] = InputMode::EDGE_TOGGLE;
+    b.btnFallbackNode[0] = 0x1234;
+    setGroupPumpMasks(b, 1, 1);
+    TEST_ASSERT_FALSE(outputWiringChanged(a, b));
+    b = a;
+    b.pinsHbridgeB[1] = 13;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+    b = a;
+    b.pinsGpo[0] = 2;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+    b = a;
+    b.numValves = 1;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -456,6 +479,7 @@ void setup()
     RUN_TEST(test_load_recovers_staged_file_left_by_power_loss);
     RUN_TEST(test_save_replaces_existing_file);
     RUN_TEST(test_keepLocalCoords);
+    RUN_TEST(test_only_wiring_changes_need_the_outputs_off);
     RUN_TEST(test_factory_reset_keeps_only_the_wiring);
     RUN_TEST(test_boot_after_reset_waits_for_the_assistant);
     exit(UNITY_END());
