@@ -2,6 +2,7 @@
 #include "TestUtil.h"
 #include "modules/irrigation/HydraulicGroupEngine.h"
 #include "modules/irrigation/ProgramScheduler.h"
+#include <initializer_list>
 #include <unity.h>
 
 using State = HydraulicGroupEngine::State;
@@ -135,12 +136,13 @@ static void test_fechar_antes_de_abrir()
     ZoneTable z; seedZones(z);
     HydraulicGroup g = grp();
     g.transicao = 1; // fechar_antes_de_abrir
+    g.bombaZoneId = 0; // com bomba a opção é ignorada
     HydraulicGroupTable t; t.upsert(g);
     HydraulicGroupEngine e; e.reset();
 
     e.setDesired(1, 1, true, 600);
     tick1(e, t, z, 1000); e.noteSent(NODE, 1, 1, 1); e.onAck(NODE, 1); // abre V1
-    tick1(e, t, z, 6000); e.noteSent(NODE, 9, 1, 2); e.onAck(NODE, 2); // bomba
+    tickNone(e, t, z, 6000);
     TEST_ASSERT_EQUAL(State::RUNNING, e.stateOf(1));
 
     // transição: fecha V1 ANTES de abrir V2 (sem overlap).
@@ -819,6 +821,8 @@ struct Rig {
             for (uint8_t id = 1; id <= 4; id++)
                 if (!cmd[id].active)
                     e.observeActual(1, id, out[id].on);
+        if (steps % 60 == 0 && !cmd[9].active)
+            e.observePump(1, out[9].on);
         GroupEmit em[4];
         const size_t n = e.tick(t, z, now, em, 4);
         for (size_t i = 0; i < n; i++) {
@@ -1241,13 +1245,13 @@ static void test_max_open_one_runs_zones_in_turn()
         TEST_ASSERT_UINT32_WITHIN(40, 320, r.openS[id]);
 }
 
-// Close-before-open has no overlap at all; min 1 with the pump on is what that option asks for, so it is not checked.
+// Close-before-open has no overlap at all.
 static void test_max_open_close_first_never_exceeds()
 {
     HydraulicGroup g = grp4(1, 1);
     g.transicao = 1;
+    g.bombaZoneId = 0;
     Rig r(g);
-    r.g.minOpen = 0; // rig check only
     for (uint8_t id = 1; id <= 4; id++)
         r.e.setDesired(1, id, true, 300);
     r.run(2000);
@@ -1306,6 +1310,146 @@ static void test_closing_one_zone_closes_its_valve()
     TEST_ASSERT_TRUE(r.out[9].on);
 }
 
+// A stored close-before-open group with a pump used to run it against closed valves at every change (Rig::check()).
+static void test_close_first_is_ignored_with_a_pump()
+{
+    HydraulicGroup g = grp4(1, 1);
+    g.transicao = 1;
+    Rig r(g);
+    for (uint8_t id = 1; id <= 4; id++)
+        r.e.setDesired(1, id, true, 300);
+    r.run(2000);
+    r.assertAllOff();
+    TEST_ASSERT_EQUAL_UINT32(1, r.pumpStarts);
+    for (uint8_t id = 1; id <= 4; id++)
+        TEST_ASSERT_GREATER_THAN_UINT32(290, r.openS[id]);
+}
+
+static void test_stop_now_does_not_wait_for_the_minimum_run()
+{
+    HydraulicGroup g = grp4(1, 1);
+    g.minRunMin = 30;
+    Rig normal(g), now(g);
+    for (Rig *r : {&normal, &now}) {
+        r->e.setDesired(1, 1, true, 3600);
+        r->run(120);
+        TEST_ASSERT_TRUE(r->out[9].on);
+    }
+    normal.e.setDesired(1, 1, false, 0);
+    now.e.stopNow(1);
+    normal.run(60);
+    now.run(60);
+    TEST_ASSERT_TRUE(normal.out[9].on); // the ordinary close keeps protecting the pump from short runs
+    now.assertAllOff();
+
+    now.e.setDesired(1, 1, true, 60); // and so does the next cycle
+    now.run(100);
+    TEST_ASSERT_TRUE(now.out[9].on);
+}
+
+static void test_skip_bridge_spares_the_other_zones()
+{
+    HydraulicGroup g = grp4(1, 2);
+    g.minRunMin = 30;
+    Rig r(g);
+    r.e.setDesired(1, 1, true, 600);
+    r.e.setDesired(1, 2, true, 600);
+    r.run(60);
+    r.e.setDesired(1, 1, false, 0);
+    r.e.skipBridge(1);
+    r.run(60);
+    TEST_ASSERT_FALSE(r.out[1].on);
+    TEST_ASSERT_TRUE(r.out[2].on);
+    TEST_ASSERT_TRUE(r.out[9].on);
+    r.e.setDesired(1, 2, false, 0);
+    r.e.skipBridge(1);
+    r.run(60);
+    r.assertAllOff();
+}
+
+// The pump station restarts at each point of the cycle: the engine must notice, start it again and still finish.
+static void test_pump_station_restart_is_noticed()
+{
+    for (uint32_t at = 20; at <= 700; at += 7) {
+        Rig r(grp4(1, 1));
+        r.e.setDesired(1, 1, true, 300);
+        r.e.setDesired(1, 2, true, 300);
+        r.run(at);
+        const bool wasOn = r.out[9].on;
+        const uint32_t starts = r.pumpStarts;
+        r.out[9].on = false;
+        r.run(61);
+        if (wasOn && at < 500) {
+            r.run(60);
+            TEST_ASSERT_GREATER_THAN_UINT32(starts, r.pumpStarts);
+        }
+        r.run(2000);
+        r.assertAllOff();
+        TEST_ASSERT_FALSE(r.e.pumpOn(1));
+    }
+}
+
+static void test_observed_pump_waits_for_the_command_in_flight()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.setDesired(1, 1, true, 600);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1);
+    tick1(e, t, z, 6000);
+    e.noteSent(NODE, 9, 1, 2);
+    e.observePump(1, false); // heartbeat sent before the start arrived
+    e.onAck(NODE, 2);
+    TEST_ASSERT_TRUE(e.pumpOn(1));
+    e.observePump(1, true);
+    TEST_ASSERT_TRUE(e.pumpOn(1));
+    e.observePump(1, false);
+    TEST_ASSERT_FALSE(e.pumpOn(1));
+}
+
+// The start history holds 8 entries, so a limit above that was never reached.
+static void test_start_limit_above_the_history_still_limits()
+{
+    HydraulicGroup g = grp4(1, 1);
+    g.maxStartsHour = 20;
+    Rig r(g);
+    for (int i = 0; i < 25; i++) {
+        r.e.setDesired(1, 1, true, 20);
+        r.run(100);
+    }
+    TEST_ASSERT_EQUAL_UINT32(HydraulicGroupEngine::MAX_STARTS_HOUR, r.pumpStarts);
+}
+
+// OFF confirmed only on a resend: the drain time still runs after the pump really stopped.
+static void test_drain_counts_from_the_confirmed_stop()
+{
+    ZoneTable z;
+    seedZones(z);
+    HydraulicGroupTable t;
+    t.upsert(grp());
+    HydraulicGroupEngine e;
+    e.setDesired(1, 1, true, 600);
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 1);
+    e.onAck(NODE, 1);
+    tick1(e, t, z, 6000);
+    e.noteSent(NODE, 9, 1, 2);
+    e.onAck(NODE, 2);
+    e.setDesired(1, 1, false, 0);
+    TEST_ASSERT_EQUAL_UINT8(9, tick1(e, t, z, 100000).zoneId);
+    e.noteSent(NODE, 9, 0, 3);
+    tickNone(e, t, z, 116000);
+    e.noteSent(NODE, 9, 0, 4); // resend
+    e.onAck(NODE, 4);
+    tickNone(e, t, z, 117000);
+    tickNone(e, t, z, 124000);
+    TEST_ASSERT_EQUAL_UINT8(1, tick1(e, t, z, 125000).zoneId);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1362,6 +1506,13 @@ void setup()
     RUN_TEST(test_min_equals_max_open_does_not_deadlock);
     RUN_TEST(test_max_open_after_reopen_during_overlap);
     RUN_TEST(test_closing_one_zone_closes_its_valve);
+    RUN_TEST(test_close_first_is_ignored_with_a_pump);
+    RUN_TEST(test_stop_now_does_not_wait_for_the_minimum_run);
+    RUN_TEST(test_skip_bridge_spares_the_other_zones);
+    RUN_TEST(test_pump_station_restart_is_noticed);
+    RUN_TEST(test_observed_pump_waits_for_the_command_in_flight);
+    RUN_TEST(test_start_limit_above_the_history_still_limits);
+    RUN_TEST(test_drain_counts_from_the_confirmed_stop);
     exit(UNITY_END());
 }
 void loop() {}

@@ -247,6 +247,51 @@ static void test_float_deadline_never_exceeds_one_hour_on_its_own()
     TEST_ASSERT_EQUAL_UINT32(7200u * 1000u, levelStaleMs(7200, 60));
 }
 
+// After a gateway restart no heartbeat has arrived yet: close what may be open, but that is not a silent float.
+static void test_waiting_for_first_heartbeat_closes_without_alert()
+{
+    LevelControlEngine e;
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelInput waiting;
+    waiting.waiting = true;
+    TEST_ASSERT_EQUAL(Act::STOP, step(e, t, waiting, 1000).act);
+    TEST_ASSERT_EQUAL(Act::NONE, step(e, t, waiting, 2000).act);
+    TEST_ASSERT_EQUAL(Act::STALE_STOP, step(e, t, LevelInput{}, 1320000).act); // it never came
+}
+
+static void test_waiting_then_reading_starts_normally()
+{
+    LevelControlEngine e;
+    LevelControlTable t;
+    t.upsert(rule1());
+    LevelInput waiting;
+    waiting.waiting = true;
+    step(e, t, waiting, 1000);
+    TEST_ASSERT_EQUAL(Act::NONE, step(e, t, freshInput(true), 20000).act); // minOffS counts from that close
+    TEST_ASSERT_EQUAL(Act::START, step(e, t, freshInput(true), 31000).act);
+}
+
+static void test_driven_by_other_ignores_self_and_other_targets()
+{
+    LevelControlEngine e;
+    LevelControlTable t;
+    LevelRule a = rule1(), b = rule1(), c = rule1();
+    b.id = 2;
+    c.id = 3;
+    c.targetZoneId = 6;
+    t.upsert(a);
+    t.upsert(b);
+    t.upsert(c);
+    LevelInput in[3] = {freshInput(true), freshInput(true), freshInput(true)};
+    LevelIntent out[LevelControlTable::MAX];
+    TEST_ASSERT_EQUAL_UINT32(3, e.evaluate(t, in, 3, 31000, out, LevelControlTable::MAX));
+    e.noteDriven(1);
+    e.noteDriven(3);
+    TEST_ASSERT_FALSE(e.drivenByOther(t, 1, 5));
+    TEST_ASSERT_TRUE(e.drivenByOther(t, 2, 5));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -266,6 +311,9 @@ void setup()
     RUN_TEST(test_only_float_polarity_or_target_rewire_a_rule);
     RUN_TEST(test_float_deadline_tolerates_one_lost_heartbeat);
     RUN_TEST(test_float_deadline_never_exceeds_one_hour_on_its_own);
+    RUN_TEST(test_waiting_for_first_heartbeat_closes_without_alert);
+    RUN_TEST(test_waiting_then_reading_starts_normally);
+    RUN_TEST(test_driven_by_other_ignores_self_and_other_targets);
     exit(UNITY_END());
 }
 void loop() {}

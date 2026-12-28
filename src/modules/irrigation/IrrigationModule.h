@@ -332,6 +332,10 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwHasOpenSlot(const Zone &z);
     // Abertura direta numa saída (pulso, portal): true = proibida por intertravamento ou limite, e já auditada.
     bool gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t index, AuditOrigin origin);
+    // Bomba de um grupo, ou válvula de um grupo em ciclo: só o motor de grupos pode abrir esta saída.
+    bool gwGroupOwnsOutput(uint32_t node, uint8_t tipo, uint8_t index) const;
+    // Fechar a bomba de um grupo em ciclo = parar o grupo na ordem segura. false = não é o caso.
+    bool gwStopGroupOfPump(uint8_t zoneId);
     void gwTick(); // chamado no runOnce do GATEWAY 1×/s
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;

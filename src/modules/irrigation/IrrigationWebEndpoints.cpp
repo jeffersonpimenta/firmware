@@ -767,7 +767,7 @@ static void hGroupsCommand(HTTPRequest *req, HTTPResponse *res)
     ParseResult pr = parseGroupCommand(body, nb, id, open, dur);
     if (!pr.ok) { sendParseErrors(res, pr); return; }
     if (!irrigationModule->gwRunGroupCommand(id, open, dur)) {
-        sendJson(res, "{\"errors\":[\"grupo inexistente\"]}", 400);
+        sendJson(res, "{\"errors\":[\"comando recusado: grupo inexistente ou bloqueado por intertravamento\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -794,7 +794,7 @@ static void hLevelsPost(HTTPRequest *req, HTTPResponse *res)
     LevelRule r;
     ParseResult pr = parseLevelUpsert(body, nb, r);
     if (!pr.ok) { sendParseErrors(res, pr); return; }
-    char err[48] = {0};
+    char err[96] = {0};
     if (!irrigationModule->gwApplyLevelUpsert(r, err, sizeof(err))) {
         sendError(res, err);
         return;

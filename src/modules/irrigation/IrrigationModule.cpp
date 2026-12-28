@@ -2648,6 +2648,9 @@ bool IrrigationModule::gwDriveZone(uint8_t zoneId, bool open, uint16_t durS)
     }
     if (routeZoneToGroup(zoneId, false, 0))
         return true;
+    if (const HydraulicGroup *g = gwGroupOfPump(zoneId))
+        if (gwGroupBusy(g->id))
+            return true; // regra ou programa que nunca pôde abrir esta bomba: não para o ciclo do grupo
     gateway.openGate.cancel(zoneId);
     if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1)) // sem pacote livre: a fila insiste
         gateway.closeQueue.push(zoneId, !isLocalTarget(z->node, nodeDB->getNodeNum()));
@@ -2684,9 +2687,31 @@ bool IrrigationModule::gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t i
     uint8_t zoneId = 0;
     const ZoneVerdict v = gateway.interlockEngine.outputVerdict(gateway.zones, node, tipo, index, zoneId);
     const Zone *z = gateway.zones.byId(zoneId);
-    if (!v.bloqueada && (!z || gwHasOpenSlot(*z)))
+    if (!v.bloqueada && !gwGroupOwnsOutput(node, tipo, index) && (!z || gwHasOpenSlot(*z)))
         return false;
     auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
+    return true;
+}
+
+bool IrrigationModule::gwGroupOwnsOutput(uint32_t node, uint8_t tipo, uint8_t index) const
+{
+    for (size_t i = 0; i < gateway.zones.count(); i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        if (!z || z->node != node || z->tipo != tipo || z->index != index)
+            continue;
+        const HydraulicGroup *member = gateway.groups.byZone(z->id);
+        if (gwGroupOfPump(z->id) || (member && gwGroupBusy(member->id)))
+            return true;
+    }
+    return false;
+}
+
+bool IrrigationModule::gwStopGroupOfPump(uint8_t zoneId)
+{
+    const HydraulicGroup *g = gwGroupOfPump(zoneId);
+    if (!g || !gwGroupBusy(g->id))
+        return false;
+    gateway.groupEngine.stopNow(g->id);
     return true;
 }
 
@@ -2739,6 +2764,8 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
                     in.active = (own[k].valueCenti != 0);
                     break;
                 }
+        } else {
+            in.waiting = !Throttle::hasElapsed(0, levelStaleMs(r->staleTimeoutS, gwStationHbMinutes(r->sensorNode)));
         }
         inputs[i] = in;
     }
@@ -2758,6 +2785,8 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
             }
             break;
         case LevelIntent::Act::STOP:
+            if (gateway.levelEngine.drivenByOther(gateway.levels, it.ruleId, it.zoneId))
+                break;
             gwDriveZone(it.zoneId, false, 0);
             {
                 const Zone *z = gateway.zones.byId(it.zoneId);
@@ -2765,7 +2794,8 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
             }
             break;
         case LevelIntent::Act::STALE_STOP: {
-            gwDriveZone(it.zoneId, false, 0);
+            if (!gateway.levelEngine.drivenByOther(gateway.levels, it.ruleId, it.zoneId))
+                gwDriveZone(it.zoneId, false, 0);
             const Zone *z = gateway.zones.byId(it.zoneId);
             auditEvent(AuditOrigin::NIVEL, AuditAction::FECHAR, it.zoneId, AuditResult::TIMEOUT, z ? z->node : 0);
             const LevelRule *r = gateway.levels.byId(it.ruleId);
@@ -2785,6 +2815,10 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
 
 bool IrrigationModule::gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap)
 {
+    if (gwGroupOfPump(r.targetZoneId)) {
+        snprintf(err, errCap, "essa zona é a bomba de um grupo: escolha uma válvula do grupo");
+        return false;
+    }
     if (r.id == 0) { // aloca menor id livre 1..MAX
         for (uint8_t cand = 1; cand <= LevelControlTable::MAX; cand++)
             if (!gateway.levels.byId(cand)) {
@@ -2952,6 +2986,10 @@ void IrrigationModule::gwRebuildLocalInterlocks()
 uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS,
                                           uint8_t zoneId, uint8_t attempts, AuditOrigin origin)
 {
+    if (action == 1 && origin != AuditOrigin::GRUPO_HIDRAULICO && gwGroupOwnsOutput(node, tipo, index)) {
+        auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
+        return 0;
+    }
     if (action == 1)
         gateway.closeQueue.cancel(zoneId); // reaberta depois do "fechar tudo": vale a ordem mais nova
     // Alvo = próprio gateway ⇒ aciona a saída LOCAL diretamente (sem rádio).
@@ -3205,6 +3243,8 @@ bool IrrigationModule::gwApplyGroupUpsert(HydraulicGroup &g, char *err, size_t e
     }
     if (!IrrigationWeb::validateGroupZones(g, gateway.zones, err, errCap))
         return false; // err preenchido
+    if (!IrrigationWeb::validateGroupRules(g, gateway.groups, gateway.levels, err, errCap))
+        return false;
     if (g.id == 0) {
         // Aloca 1º id livre 1..MAX.
         uint8_t freeId = 0;
@@ -3260,30 +3300,23 @@ bool IrrigationModule::gwRunGroupCommand(uint8_t id, bool open, uint16_t duratio
     const HydraulicGroup *g = gateway.groups.byId(id);
     if (!g)
         return false;
-    uint16_t dur = durationS;
-    if (open && dur == 0) {
-        // Default: maior maxMin (s) entre os membros; fallback 600 s.
-        uint16_t best = 0;
-        for (uint8_t i = 0; i < g->zoneCount && i < 8; i++) {
-            const Zone *z = gateway.zones.byId(g->zoneIds[i]);
-            if (z && z->maxMin > 0) {
-                uint16_t candSecs = (uint16_t)(z->maxMin * 60);
-                if (candSecs > best) best = candSecs;
-            }
-        }
-        dur = best ? best : 600;
-    }
-    if (open && dur > HydraulicGroupEngine::PUMP_CEILING_S)
-        dur = HydraulicGroupEngine::PUMP_CEILING_S;
+    const bool pumpBlocked = g->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(g->bombaZoneId).bloqueada;
     bool anyOpened = false;
     for (uint8_t i = 0; i < g->zoneCount && i < 8; i++) {
         uint8_t zid = g->zoneIds[i];
-        if (!gateway.zones.byId(zid))
+        const Zone *z = gateway.zones.byId(zid);
+        if (!z)
             continue;
         if (open) {
-            if (gateway.interlockEngine.zoneVerdict(zid).bloqueada)
+            if (pumpBlocked || gateway.interlockEngine.zoneVerdict(zid).bloqueada)
                 continue; // pula zona bloqueada
-            gateway.groupEngine.setDesired(id, zid, true, dur);
+            const uint32_t maxS = z->maxMin * 60u; // o limite é de cada zona
+            uint32_t dur = durationS ? durationS : (maxS ? maxS : 600u);
+            if (maxS && dur > maxS)
+                dur = maxS;
+            if (dur > HydraulicGroupEngine::PUMP_CEILING_S)
+                dur = HydraulicGroupEngine::PUMP_CEILING_S;
+            gateway.groupEngine.setDesired(id, zid, true, (uint16_t)dur);
             anyOpened = true;
         } else {
             gateway.groupEngine.setDesired(id, zid, false, 0);
@@ -3293,7 +3326,7 @@ bool IrrigationModule::gwRunGroupCommand(uint8_t id, bool open, uint16_t duratio
         auditEvent(AuditOrigin::PAINEL, AuditAction::CMD_REJEITADO, id, AuditResult::NACK);
     else
         auditEvent(AuditOrigin::PAINEL, open ? AuditAction::ABRIR : AuditAction::FECHAR, id, AuditResult::OK);
-    return true;
+    return !open || anyOpened;
 }
 
 bool IrrigationModule::gwApplySensorName(uint32_t node, uint8_t sensorIdx, const char *name)
@@ -3496,7 +3529,7 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         return gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
     }
     if (c.kind == K::CLOSE) {
-        if (routeZoneToGroup(z->id, false, 0))
+        if (routeZoneToGroup(z->id, false, 0) || gwStopGroupOfPump(z->id))
             return true;
         gateway.openGate.cancel(z->id); // libera a vaga e desiste da abertura que ainda a esperava
         return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1) != 0;
@@ -3530,9 +3563,8 @@ bool IrrigationModule::gwCloseAll(uint8_t &sent)
 
     // Grupo com ciclo em curso: retira o desejo e o motor faz bomba -> drenagem -> válvulas.
     for (size_t i = 0; i < gateway.groups.count(); i++) {
-        const HydraulicGroup *g = gateway.groups.groupAt(i);
-        for (uint8_t k = 0; g && k < g->zoneCount && k < 8; k++)
-            gateway.groupEngine.setDesired(g->id, g->zoneIds[k], false, 0);
+        if (const HydraulicGroup *g = gateway.groups.groupAt(i))
+            gateway.groupEngine.stopNow(g->id);
     }
 
     // Ordem na fila: bombas, zonas abertas, zonas de estado incerto (a estação pode nem responder).
@@ -4019,7 +4051,7 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
             }
             sent = gwSendValveCmd(z->node, z->index, z->tipo, 1, dur, z->id, attempts) != 0;
         } else {
-            if (routeZoneToGroup(z->id, false, 0)) {
+            if (routeZoneToGroup(z->id, false, 0) || gwStopGroupOfPump(z->id)) {
                 auditEvent(AuditOrigin::PORTAL_CAMPO, AuditAction::FECHAR, c.zoneId, AuditResult::OK);
                 return true;
             }
@@ -4235,6 +4267,7 @@ void IrrigationModule::gwTick()
                     const HydraulicGroup *hg = gateway.groups.byZone(z->id);
                     if (hg) {
                         gateway.groupEngine.setDesired(hg->id, z->id, false, 0);
+                        gateway.groupEngine.skipBridge(hg->id); // última zona: não segura a válvula pelo tempo mínimo
                     } else {
                         // Borda de subida: envia FECHAR direto (zona não agrupada).
                         if (!gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, INTERLOCK_CLOSE_ATTEMPTS))
@@ -4292,6 +4325,9 @@ void IrrigationModule::gwTick()
             } else { // CLOSE
                 if (routeZoneToGroup(a.zoneId, false, 0))
                     continue;
+                const HydraulicGroup *pumpOf = gwGroupOfPump(a.zoneId);
+                if (pumpOf && gwGroupBusy(pumpOf->id))
+                    continue; // a etapa nunca pôde abrir esta bomba: não para o ciclo do grupo
             }
             if (a.type == SchedAction::Type::OPEN) {
                 // Clamp pela maxMin da zona (scheduler já conhece durationS).
@@ -4485,7 +4521,7 @@ void IrrigationModule::gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSe
         const Zone *z = gateway.zones.byId(a->targetZoneId);
         if (!z)
             continue;
-        bool isGroup = (gateway.groups.byZone(z->id) != nullptr);
+        const bool isGroup = gateway.groups.byZone(z->id) || gwGroupOfPump(z->id); // a bomba sozinha, nunca
         bool fwOk = true; // TODO(follow-up): gate on target node survey APP_FW_VERSION>=0x0900.
                           // Old node receiving action==2 falls into the close path (safe direction).
         FallbackRoute r = compileFallbackRoute(z->node, z->index, z->tipo, isGroup, fwOk);
@@ -4771,10 +4807,12 @@ void IrrigationModule::handleGwHeartbeat(const meshtastic_MeshPacket &mp, const 
         const Zone *zz = gateway.zones.zoneAt(i);
         if (!zz || zz->node != mp.from)
             continue;
+        const bool open = (zz->tipo == 1) ? ((tel.gpoStates >> zz->index) & 1) : ((tel.valveStates >> zz->index) & 1);
+        if (const HydraulicGroup *pumpOf = gwGroupOfPump(zz->id))
+            gateway.groupEngine.observePump(pumpOf->id, open);
         const HydraulicGroup *hg = gateway.groups.byZone(zz->id);
         if (!hg)
             continue;
-        bool open = (zz->tipo == 1) ? ((tel.gpoStates >> zz->index) & 1) : ((tel.valveStates >> zz->index) & 1);
         gateway.groupEngine.observeActual(hg->id, zz->id, open);
     }
 }
@@ -5131,7 +5169,7 @@ bool IrrigationModule::gwRunCommandClose(uint8_t zoneId)
     const Zone *z = gateway.zones.byId(zoneId);
     if (!z)
         return false;
-    if (routeZoneToGroup(z->id, false, 0))
+    if (routeZoneToGroup(z->id, false, 0) || gwStopGroupOfPump(z->id))
         return true;
     gateway.openGate.cancel(z->id);
     return gwSendValveCmd(z->node, z->index, z->tipo, 0, 0, z->id, 1, AuditOrigin::MODO_REMOTO) != 0;

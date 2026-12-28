@@ -1229,18 +1229,19 @@ function groupForm(g) {
         ${field('Nome', 'nome', st.nome, 'data-maxb="15"')}
         ${group('Bomba ou válvula mestre', pill('data-set="bombaZoneId:0"', 'nenhuma', !num(st.bombaZoneId)) + zonePills(zs, 'data-set="bombaZoneId', (id) => id === num(st.bombaZoneId)))}
         ${group('Zonas do grupo', zonePills(zs, 'data-has="zonas', (id) => st.zonas.includes(id)))}
-        ${group('Troca de zona', ['Abrir a próxima antes de fechar', 'Fechar antes de abrir a próxima'].map((l, i) => seg(`data-set="transicao:${i}"`, l, num(st.transicao) === i)).join(''), 'segrow')}
+        ${num(st.bombaZoneId) ? '' : group('Troca de zona', ['Abrir a próxima antes de fechar', 'Fechar antes de abrir a próxima'].map((l, i) => seg(`data-set="transicao:${i}"`, l, num(st.transicao) === i)).join(''), 'segrow')}
       </div>
       <div class="card form">
         <div class="frow">${n('Mín. de zonas com a bomba ligada', 'minOpen', st, 1)}${n('Máx. de zonas abertas (0 = sem limite)', 'maxOpen', st)}</div>
         <div class="frow">${n('Bomba liga após abrir (s)', 'startAfterOpenS', st)}${n('Bomba desliga antes de fechar (s)', 'stopBeforeCloseS', st)}</div>
         <div class="frow">${n('Sobreposição na troca (s)', 'overlapS', st)}${n('Tempo mínimo ligada (min)', 'minRunMin', st)}</div>
-        ${n('Máx. de partidas por hora', 'maxStartsHour', st)}
+        ${n('Máx. de partidas por hora (até 8)', 'maxStartsHour', st)}
       </div>`,
     check: (st) => (st.zonas.length ? [] : ['Escolha ao menos uma zona.']),
     save(st) {
       const body = { id: num(st.id), nome: String(st.nome || '').trim(), zonas: st.zonas };
       ['bombaZoneId', 'minOpen', 'maxOpen', 'transicao', 'overlapS', 'startAfterOpenS', 'stopBeforeCloseS', 'minRunMin', 'maxStartsHour'].forEach((k) => (body[k] = num(st[k])));
+      if (body.bombaZoneId) body.transicao = 0; // com bomba, nunca fechar antes de abrir
       return ['/groups', body, 'Grupo salvo.'];
     },
     del: g && ['Excluir grupo', 'Excluir este grupo?', '/groups/delete', 'Grupo excluído.'],

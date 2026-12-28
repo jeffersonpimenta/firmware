@@ -7,6 +7,7 @@ struct LevelInput {
     bool present = false;     // existe snapshot p/ (sensorNode, sensorIdx)
     bool active = false;      // estado digital corrente
     bool fresh = false;       // atMs do heartbeat dentro de staleTimeoutS
+    bool waiting = false;     // gateway recém-iniciado: a estação ainda está no prazo do primeiro heartbeat
 };
 
 struct LevelIntent {
@@ -47,6 +48,8 @@ class LevelControlEngine {
     void holdOff(uint32_t nowMs);
     // START/RENEW aceito pelo executor. true = primeira vez neste ciclo (a zona passou a ser desta regra).
     bool noteDriven(uint8_t ruleId);
+    // Outra regra ligada mantém esta zona aberta: esta desligar não fecha a bomba da outra.
+    bool drivenByOther(const LevelControlTable &tbl, uint8_t ruleId, uint8_t zoneId) const;
     // Regra `old` excluída ou trocada em `tbl`: zera o estado dela. true = feche old.targetZoneId, pois foi esta
     // regra que a abriu e nenhuma outra regra ligada a mantém (essa outra continua vigiando a própria boia).
     bool release(const LevelControlTable &tbl, const LevelRule &old, uint32_t nowMs);
@@ -57,6 +60,7 @@ class LevelControlEngine {
         bool on = false;
         bool driven = false; // o executor abriu a zona neste ciclo (só vale com on)
         bool staleAlerted = false;
+        bool bootStopped = false;
         bool held = false;
         uint32_t lastOnMs = 0, lastOffMs = 0, lastRenewMs = 0;
     };

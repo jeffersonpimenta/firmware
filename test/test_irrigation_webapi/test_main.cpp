@@ -809,6 +809,50 @@ static void test_validateGroupZones_rejectsPumpAsMember()
     TEST_ASSERT_FALSE(validateGroupZones(g, zones, err, sizeof(err)));
 }
 
+static void test_validateGroupRules()
+{
+    HydraulicGroupTable groups;
+    LevelControlTable levels;
+    HydraulicGroup other{};
+    other.id = 1;
+    other.zoneCount = 1;
+    other.zoneIds[0] = 3;
+    other.bombaZoneId = 9;
+    TEST_ASSERT_TRUE(groups.upsert(other));
+    LevelRule lr{};
+    lr.id = 1;
+    lr.sensorNode = 0x1111;
+    lr.targetZoneId = 12;
+    TEST_ASSERT_TRUE(levels.upsert(lr));
+
+    HydraulicGroup ok{};
+    ok.id = 2;
+    ok.zoneCount = 1;
+    ok.zoneIds[0] = 4;
+    ok.bombaZoneId = 10;
+    char err[96] = {0};
+    TEST_ASSERT_TRUE(validateGroupRules(ok, groups, levels, err, sizeof(err)));
+    TEST_ASSERT_TRUE(validateGroupRules(other, groups, levels, err, sizeof(err))); // saving a group again
+
+    auto refused = [&](void (*change)(HydraulicGroup &)) {
+        HydraulicGroup g = ok;
+        change(g);
+        err[0] = 0;
+        return !validateGroupRules(g, groups, levels, err, sizeof(err)) && err[0] != 0;
+    };
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.transicao = 1; }));
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.maxStartsHour = 9; }));
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.stopBeforeCloseS = 601; }));
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.bombaZoneId = 9; }));  // pump of another group
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.bombaZoneId = 3; }));  // member of another group
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.bombaZoneId = 12; })); // driven by a level rule
+    TEST_ASSERT_TRUE(refused([](HydraulicGroup &g) { g.zoneIds[0] = 9; }));   // another group's pump as a valve
+    TEST_ASSERT_FALSE(refused([](HydraulicGroup &g) {                         // no pump: nothing to protect
+        g.bombaZoneId = 0;
+        g.transicao = 1;
+    }));
+}
+
 // ── Fase 7b — buildGroups / groupStateLabel / buildGroupsStatus ───────────────
 
 static void test_buildGroups_basic()
@@ -2161,6 +2205,7 @@ void setup()
     RUN_TEST(test_validateGroupZones_ok);
     RUN_TEST(test_validateGroupZones_rejectsMissingMember);
     RUN_TEST(test_validateGroupZones_rejectsPumpAsMember);
+    RUN_TEST(test_validateGroupRules);
     RUN_TEST(test_buildGroups_basic);
     RUN_TEST(test_buildGroups_empty);
     RUN_TEST(test_groupStateLabel_map);

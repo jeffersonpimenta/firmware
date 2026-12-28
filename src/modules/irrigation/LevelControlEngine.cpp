@@ -25,6 +25,17 @@ size_t LevelControlEngine::evaluate(const LevelControlTable &tbl, const LevelInp
         Rt &s = rtFor(r->id);
         const LevelInput &in = inputs[i];
 
+        // Sem leitura ainda desde o boot: fecha o que possa ter ficado aberto, mas não é boia muda.
+        if (in.waiting) {
+            if ((s.on || !s.bootStopped) && no < maxOut)
+                out[no++] = LevelIntent{r->id, r->targetZoneId, LevelIntent::Act::STOP, 0};
+            if (s.on || !s.bootStopped)
+                s.lastOffMs = nowMs;
+            s.on = false;
+            s.bootStopped = true;
+            continue;
+        }
+
         // --- Boia muda/ausente: fail-safe desliga + alerta 1×/episódio ---
         if (!in.present || !in.fresh) {
             if (s.on || !s.staleAlerted) {
@@ -85,14 +96,19 @@ bool LevelControlEngine::noteDriven(uint8_t ruleId)
     return false;
 }
 
-bool LevelControlEngine::release(const LevelControlTable &tbl, const LevelRule &old, uint32_t nowMs)
+bool LevelControlEngine::drivenByOther(const LevelControlTable &tbl, uint8_t ruleId, uint8_t zoneId) const
 {
-    bool close = old.id != 0 && drives(old.id);
     for (size_t i = 0; i < tbl.count(); i++) {
         const LevelRule *r = tbl.ruleAt(i);
-        if (r->id != old.id && r->targetZoneId == old.targetZoneId && drives(r->id))
-            close = false;
+        if (r->id != ruleId && r->targetZoneId == zoneId && drives(r->id))
+            return true;
     }
+    return false;
+}
+
+bool LevelControlEngine::release(const LevelControlTable &tbl, const LevelRule &old, uint32_t nowMs)
+{
+    const bool close = old.id != 0 && drives(old.id) && !drivenByOther(tbl, old.id, old.targetZoneId);
     for (auto &s : rt) {
         if (old.id == 0 || s.id != old.id)
             continue;

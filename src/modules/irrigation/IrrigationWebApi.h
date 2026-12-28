@@ -269,6 +269,9 @@ ParseResult parseGroupCommand(const char *json, size_t len, uint8_t &outId, bool
 
 // Validação semântica (precisa da ZoneTable). true=ok; senão preenche err (>=48 bytes).
 bool validateGroupZones(const HydraulicGroup &g, const ZoneTable &zones, char *err, size_t errCap);
+// Combinações que deixariam a bomba contra válvulas fechadas, ou com dois donos. Só ao salvar: a importação aceita.
+bool validateGroupRules(const HydraulicGroup &g, const HydraulicGroupTable &groups, const LevelControlTable &levels, char *err,
+                        size_t errCap);
 
 // Quem ainda pode abrir esta zona sozinho ("no grupo X", "num programa"...); false = ninguém. Impede a exclusão:
 // a próxima zona criada recebe o id livre e herdaria os comandos da antiga.

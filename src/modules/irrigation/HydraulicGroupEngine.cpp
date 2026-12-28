@@ -263,6 +263,7 @@ void HydraulicGroupEngine::setDesired(uint8_t groupId, uint8_t zoneId, bool open
         clearWish(*z);
         return;
     }
+    g.noBridge = false;
     if (!z->wanted) {
         clearWish(*z);
         z->wanted = true;
@@ -272,6 +273,26 @@ void HydraulicGroupEngine::setDesired(uint8_t groupId, uint8_t zoneId, bool open
         z->restamp = z->renew = true;
     }
     z->wantDurS = durationS > PUMP_CEILING_S ? PUMP_CEILING_S : durationS;
+}
+
+void HydraulicGroupEngine::skipBridge(uint8_t groupId)
+{
+    if (groupId == 0 || groupId > MAX_GROUPS)
+        return;
+    GroupRt &g = rtOf(groupId);
+    for (const auto &z : g.zones)
+        if (z.zoneId && z.wanted)
+            return;
+    g.noBridge = true;
+}
+
+void HydraulicGroupEngine::stopNow(uint8_t groupId)
+{
+    if (groupId == 0 || groupId > MAX_GROUPS)
+        return;
+    for (auto &z : rtOf(groupId).zones)
+        clearWish(z);
+    skipBridge(groupId);
 }
 
 void HydraulicGroupEngine::setPumpBlocked(uint8_t groupId, bool blocked)
@@ -301,6 +322,7 @@ void HydraulicGroupEngine::noteSent(uint32_t node, uint8_t zoneId, uint8_t actio
 {
     for (auto &g : rt)
         if (g.pend.inUse && g.pend.node == node && g.pend.zoneId == zoneId && g.pend.action == action) {
+            g.pend.resent = g.pend.seq != 0;
             g.pend.seq = seq;
             return;
         }
@@ -350,6 +372,7 @@ void HydraulicGroupEngine::onAck(uint32_t node, uint32_t ackedSeq)
             break;
         case State::PUMP_OFF_WAIT:
             g.pump = false;
+            g.drainRestamp = g.pend.resent;
             g.state = State::DRAIN;
             break;
         case State::CLOSE_LAST_WAIT:
@@ -459,6 +482,17 @@ void HydraulicGroupEngine::observeActual(uint8_t groupId, uint8_t zoneId, bool o
     g.reconcileCheck = true; // tick decide se o actual-set caiu abaixo de minOpen
 }
 
+void HydraulicGroupEngine::observePump(uint8_t groupId, bool on)
+{
+    if (groupId == 0 || groupId > MAX_GROUPS)
+        return;
+    GroupRt &g = rtOf(groupId);
+    if (on || !g.pump || (g.pend.inUse && !findZone(g, g.pend.zoneId)))
+        return;     // com comando da bomba no ar, quem decide é a resposta dele
+    g.pump = false; // desligou sem o motor mandar (estação reiniciou): o tick drena e recomeça pelo IDLE
+    pushAlert(groupId, GA_REBOOT_RECONCILE, g.curZone);
+}
+
 HydraulicGroupEngine::State HydraulicGroupEngine::stateOf(uint8_t groupId) const
 {
     if (groupId == 0 || groupId > MAX_GROUPS)
@@ -504,7 +538,7 @@ uint8_t HydraulicGroupEngine::pruneStarts(GroupRt &g, uint32_t nowMs) const
 void HydraulicGroupEngine::registerStart(GroupRt &g, uint32_t nowMs)
 {
     pruneStarts(g, nowMs);
-    if (g.startCount < 8)
+    if (g.startCount < MAX_STARTS_HOUR)
         g.startRing[g.startCount++] = nowMs;
     g.lastStartMs = nowMs;
 }
@@ -527,6 +561,9 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
         const size_t maxOpen = cfg->maxOpen == 0 ? MAX_ZONES : (cfg->maxOpen > minOpen ? cfg->maxOpen : minOpen);
         const bool hasPump = cfg->bombaZoneId != 0;
         const uint32_t leadMs = stopLeadMs(*cfg);
+        // Fechar antes de abrir deixaria a bomba contra tudo fechado na troca: só vale em grupo sem bomba.
+        const bool closeFirst = cfg->transicao == 1 && !hasPump;
+        const uint8_t maxStarts = cfg->maxStartsHour < MAX_STARTS_HOUR ? cfg->maxStartsHour : MAX_STARTS_HOUR;
 
         if (g.pump && Throttle::deadlinePassedAt(nowMs, g.pumpOffByMs + CMD_BUDGET_MS))
             g.pump = false; // passou do timer dela
@@ -582,7 +619,7 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
         // Próxima a abrir sem passar de maxOpen; na troca, uma a mais enquanto há outra por fechar.
         auto nextToOpen = [&]() -> ZoneRt * {
             const size_t n = confirmedCount(g);
-            const bool swap = n == maxOpen && cfg->transicao == 0 && confirmedNotWanted();
+            const bool swap = n == maxOpen && !closeFirst && confirmedNotWanted();
             for (auto &z : g.zones)
                 if (z.zoneId && z.wanted && !(z.confirmed && z.sent) && !retryWait(z) &&
                     (z.confirmed ? n <= maxOpen : (n < maxOpen || swap)))
@@ -603,7 +640,7 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
         auto deferCode = [&]() -> uint8_t {
             if (!hasPump)
                 return GA_NONE;
-            if (cfg->maxStartsHour != 0 && pruneStarts(g, nowMs) >= cfg->maxStartsHour)
+            if (maxStarts != 0 && pruneStarts(g, nowMs) >= maxStarts)
                 return GA_DEFER_RATE;
             return wantedCount() < minOpen ? GA_DEFER_MINOPEN : GA_NONE;
         };
@@ -816,7 +853,7 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             }
             ZoneRt *waiting = firstToOpen();
             ZoneRt *old = confirmedNotWanted();
-            if (waiting && old && cfg->transicao == 1) { // fechar_antes_de_abrir: fecha a antiga PRIMEIRO
+            if (waiting && old && closeFirst) { // fechar_antes_de_abrir: fecha a antiga PRIMEIRO
                 if (closeValve(*old)) {
                     g.nextZone = waiting->zoneId;
                     g.state = State::X_CLOSE_WAIT; // onAck volta a RUNNING; próximo tick abre a nova
@@ -837,7 +874,7 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
                     break;
                 }
                 // Bridging: até minRunMin mantém a bomba (ponte), mas nunca além das válvulas ou do timer dela
-                if (cfg->minRunMin != 0 && (uint32_t)(nowMs - g.lastStartMs) < (uint32_t)cfg->minRunMin * 60000u &&
+                if (!g.noBridge && cfg->minRunMin != 0 && (uint32_t)(nowMs - g.lastStartMs) < (uint32_t)cfg->minRunMin * 60000u &&
                     coveredCount(g, *cfg, nowMs) >= minOpen && msLeft(g.pumpExpiresMs, nowMs) > (int32_t)CMD_BUDGET_MS)
                     break;
                 stopPump(GA_PUMP_OFF, cfg->bombaZoneId);
@@ -892,6 +929,10 @@ size_t HydraulicGroupEngine::tick(const HydraulicGroupTable &tbl, const ZoneTabl
             break;
         }
         case State::DRAIN: {
+            if (g.drainRestamp) {
+                g.drainRestamp = false;
+                g.waitStartMs = nowMs;
+            }
             if (nowMs - g.waitStartMs < (uint32_t)cfg->stopBeforeCloseS * 1000)
                 break;
             ZoneRt *last = confirmedNotWanted();

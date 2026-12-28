@@ -1,4 +1,5 @@
 #include "modules/irrigation/IrrigationWebApi.h"
+#include "modules/irrigation/HydraulicGroupEngine.h"
 #include "modules/irrigation/ServiceBackup.h"
 #include "modules/irrigation/WeatherEngine.h"
 #include <cstdio>
@@ -986,6 +987,47 @@ bool validateGroupZones(const HydraulicGroup &g, const ZoneTable &zones, char *e
         snprintf(err, errCap, "bomba %u inexistente", g.bombaZoneId);
         return false;
     }
+    return true;
+}
+
+bool validateGroupRules(const HydraulicGroup &g, const HydraulicGroupTable &groups, const LevelControlTable &levels, char *err,
+                        size_t errCap)
+{
+    constexpr uint16_t MAX_DELAY_S = 600;
+    for (uint8_t i = 0; i < g.zoneCount && i < 8; i++)
+        for (size_t k = 0; k < groups.count(); k++)
+            if (groups.groupAt(k)->id != g.id && groups.groupAt(k)->bombaZoneId == g.zoneIds[i]) {
+                snprintf(err, errCap, "zona %u é a bomba de outro grupo", g.zoneIds[i]);
+                return false;
+            }
+    if (g.overlapS > MAX_DELAY_S || g.startAfterOpenS > MAX_DELAY_S || g.stopBeforeCloseS > MAX_DELAY_S) {
+        snprintf(err, errCap, "tempos da bomba e da troca: até %u s", MAX_DELAY_S);
+        return false;
+    }
+    if (g.bombaZoneId == 0)
+        return true;
+    if (g.transicao == 1) {
+        snprintf(err, errCap, "com bomba, use abrir a próxima antes de fechar");
+        return false;
+    }
+    if (g.maxStartsHour > HydraulicGroupEngine::MAX_STARTS_HOUR) {
+        snprintf(err, errCap, "partidas por hora: até %u", HydraulicGroupEngine::MAX_STARTS_HOUR);
+        return false;
+    }
+    if (groups.byZone(g.bombaZoneId)) {
+        snprintf(err, errCap, "bomba %u é zona de um grupo", g.bombaZoneId);
+        return false;
+    }
+    for (size_t k = 0; k < groups.count(); k++)
+        if (groups.groupAt(k)->id != g.id && groups.groupAt(k)->bombaZoneId == g.bombaZoneId) {
+            snprintf(err, errCap, "bomba %u já é de outro grupo", g.bombaZoneId);
+            return false;
+        }
+    for (size_t k = 0; k < levels.count(); k++)
+        if (levels.ruleAt(k)->targetZoneId == g.bombaZoneId) {
+            snprintf(err, errCap, "bomba %u é usada no controle de nível", g.bombaZoneId);
+            return false;
+        }
     return true;
 }
 

@@ -19,6 +19,7 @@ class HydraulicGroupEngine {
     static constexpr size_t MAX_ZONES = 8;
     static constexpr uint16_t PUMP_MARGIN_S = 120;
     static constexpr uint16_t PUMP_CEILING_S = 7200; // estação clampa em 120 min
+    static constexpr uint8_t MAX_STARTS_HOUR = 8;    // = startRing
     static constexpr uint32_t START_WINDOW_MS = 3600000u; // janela de max_partidas_hora
     static constexpr uint32_t CMD_BUDGET_MS = 25000;      // pior caso de um comando: 3 envios a 8 s + folga de tick
     static constexpr uint32_t WISH_GRACE_MS = 5000;       // o cronograma fecha a etapa antes de o pedido vencer
@@ -48,6 +49,10 @@ class HydraulicGroupEngine {
     void onNack(uint32_t node, uint32_t ackedSeq);
     void onCmdFailed(uint32_t node, uint8_t zoneId, uint8_t action);
     void observeActual(uint8_t groupId, uint8_t zoneId, bool open);
+    void observePump(uint8_t groupId, bool on); // heartbeat da estação da bomba; antes do tick(), como observeActual
+    // Sem pedidos restantes, a bomba para já, sem a ponte de funcionamento_min. Vale até o próximo pedido.
+    void skipBridge(uint8_t groupId);
+    void stopNow(uint8_t groupId); // desiste de todas as zonas e para já, na ordem segura
     // Intertravamento na zona da bomba: não parte nem renova; ligada, para e drena. Informar antes de cada tick().
     void setPumpBlocked(uint8_t groupId, bool blocked);
     // Teto de abertura da própria estação para o ABRIR recém-emitido: a válvula fecha antes do que foi pedido.
@@ -90,6 +95,7 @@ class HydraulicGroupEngine {
     static_assert(sizeof(ZoneRt) == 16 && MAX_OPEN_FAILS <= 3, "ZoneRt: tamanho e openFails:2");
     struct PendCmd {                 // um comando emitido aguardando ACK
         bool inUse = false;
+        bool resent = false; // já é um reenvio
         uint32_t node = 0, seq = 0;
         uint8_t zoneId = 0, action = 0;
         uint16_t durS = 0;
@@ -99,18 +105,20 @@ class HydraulicGroupEngine {
         State state = State::IDLE;
         bool pump = false;
         bool pumpBlocked = false;   // intertravamento ativo na zona da bomba
+        bool noBridge = false;      // ver skipBridge()
         uint32_t pumpExpiresMs = 0; // o mais cedo que o timer local da bomba a desliga (vale com pump)
         uint32_t pumpOffByMs = 0;   // o mais tarde
         uint8_t curZone = 0;
         uint8_t nextZone = 0;
         uint32_t waitStartMs = 0;
         uint32_t lastStartMs = 0;    // última partida da bomba (bridging)
-        uint32_t startRing[8] = {0}; // timestamps de partida (max_partidas_hora)
+        uint32_t startRing[MAX_STARTS_HOUR] = {0}; // timestamps de partida (max_partidas_hora)
         uint8_t  startCount = 0;     // partidas na janela corrente
         uint8_t  closeFailStreak = 0; // falhas consecutivas de fechamento
         bool pumpNeedsRenew = false; // transição completou: renovar timer local da bomba (§4.2)
         bool openFailPending = false; // abrir-próxima falhou: o próximo tick decide renovar/desligar bomba
         bool reconcileCheck = false;  // observeActual sinalizou: tick verifica se actual-set caiu < minOpen
+        bool drainRestamp = false;    // DESLIGAR confirmado só num reenvio: a drenagem conta a partir daí
         bool reachedRunning = false; // grupo já estabeleceu RUNNING com a bomba ligada (gate p/ reconcile)
         uint8_t openFailZone = 0;    // zona cuja abertura falhou (p/ alerta)
         PendCmd pend;                // 1 comando pendente por grupo (sequencial)
