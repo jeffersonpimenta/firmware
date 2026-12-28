@@ -42,8 +42,6 @@
 #define IRRIGATION_PIN_DIN0          38 // entrada digital 0 (input-only, pull-up externo)
 #define IRRIGATION_PIN_DIN1          39 // entrada digital 1 (input-only, pull-up externo)
 #define IRRIGATION_DIN_ACTIVE_LOW    0x03 // entradas 0 e 1 ativo-baixo (pull-up externo)
-#define IRRIGATION_PIN_TAMPER        37 // tamper (input-only)
-#define IRRIGATION_TAMPER_ACTIVE_LOW 1
 #define IRRIGATION_PIN_GPO0          33 // saída de nível (relé/bomba) — livre por não ter GPS
 #define IRRIGATION_PIN_BTN           0  // botão multifunção (PRG onboard)
 #define IRRIGATION_PIN_LED           25 // LED de estado (onboard)

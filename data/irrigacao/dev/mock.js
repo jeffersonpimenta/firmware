@@ -172,6 +172,15 @@ const MOCK_DATA = {
   ],
   sensors: [
     {
+      node: 0x0a0a0a0a,
+      nome: 'Gateway (local)',
+      tamper: false,
+      sensores: [
+        { idx: 0, nome: 'Boia poço', tipo: 0, valor: 1 },
+        { idx: 1, nome: 'Pressão', tipo: 1, valor: 210 },
+      ],
+    },
+    {
       node: 0xa1b2c3d4,
       nome: 'Estação Horta',
       tamper: false,

@@ -355,11 +355,42 @@ function ask(btn, text, yes, fn) {
 // data-tog="campo", data-has="lista:valor". `campo` aceita caminho ("steps.0.zoneId").
 const pill = (attr, label, sel) => `<button type="button" class="pill${sel ? ' active' : ''}" ${attr}>${label}</button>`;
 const seg = (attr, label, sel) => `<button type="button" class="seg${sel ? ' active' : ''}" ${attr}>${label}</button>`;
-const field = (label, key, val, attrs) =>
-  `<label class="fld"><span class="flbl">${label}</span><input class="finput" data-f="${key}" value="${esc(val)}" ${attrs || ''}></label>`;
+// Explicações dos campos que não são óbvios: um "i" ao lado do nome abre o texto; só um aberto por vez.
+const INFO = {
+  padrao: 'Quanto a zona fica aberta quando você abre sem escolher um tempo.',
+  limite: 'Tempo máximo de cada abertura. Pedido maior, até de um programa, é cortado neste limite. A estação fecha sozinha, mesmo sem sinal do gateway.',
+  tipo: 'Válvula latch recebe um pulso para abrir e outro para fechar. Motor/relé fica energizado enquanto está ligado.',
+  minOpen: 'A bomba só liga com esse número de zonas abertas. Se ficar abaixo, ela desliga.',
+  espera: 'Espera entre a válvula e a bomba, para a bomba nunca empurrar água contra válvula fechada.',
+  overlap: 'Tempo em que a zona atual e a próxima ficam abertas juntas.',
+  minRun: 'Evita liga e desliga rápido. A última zona pode ficar aberta um pouco mais para completar esse tempo.',
+  partidas: 'Protege o motor. Atingido o limite, a próxima irrigação espera.',
+  folga: 'Evita que a regra fique ligando e desligando. Ex.: bloqueia abaixo de 2,0; com folga 0,3, só libera em 2,3.',
+  acao: 'Bloquear abertura impede novas aberturas, mas não fecha o que já está aberto. Fechar e bloquear faz os dois.',
+  semSinal: 'Desliga a bomba se a leitura da boia parar de chegar. Se o valor for menor que o intervalo de contato da estação permite, o sistema usa um prazo maior.',
+  contato: 'De quanto em quanto tempo a estação manda notícias. Menor: painel mais atualizado e mais gasto de bateria.',
+  critica: 'Abaixo desta tensão a estação fecha as válvulas e não abre outras.',
+  sinal: 'SNR é a clareza do sinal; maior é melhor. RSSI é a força; quanto mais perto de zero, mais forte.',
+};
+let openInfo = '';
+const infoBtn = (k) => (k ? `<button type="button" class="ibtn" data-info="${k}" aria-expanded="${openInfo === k}" aria-label="Explicação">i</button>` : '');
+const infoTxt = (k) => (k ? `<div class="itxt${openInfo === k ? '' : ' hidden'}" data-infotxt="${k}">${INFO[k]}</div>` : '');
+function toggleInfo(k) {
+  openInfo = openInfo === k ? '' : k;
+  document.querySelectorAll('[data-info]').forEach((b) => b.setAttribute('aria-expanded', String(b.dataset.info === openInfo)));
+  document.querySelectorAll('[data-infotxt]').forEach((d) => d.classList.toggle('hidden', d.dataset.infotxt !== openInfo));
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest && e.target.closest('[data-info]');
+  if (!b) return;
+  e.preventDefault(); // dentro de <label>: não leva o foco ao campo
+  toggleInfo(b.dataset.info);
+});
+const field = (label, key, val, attrs, info) =>
+  `<label class="fld"><span class="flbl">${label}${infoBtn(info)}</span><input class="finput" data-f="${key}" aria-label="${label}" value="${esc(val)}" ${attrs || ''}></label>${infoTxt(info)}`;
 const numAttr = (min, max) => `type="number" min="${min}" max="${max}"`;
-const group = (label, inner, cls) =>
-  `<div class="fld" role="group" aria-label="${label}"><span class="flbl">${label}</span><div class="${cls || 'pills'}">${inner}</div></div>`;
+const group = (label, inner, cls, info) =>
+  `<div class="fld" role="group" aria-label="${label}"><span class="flbl">${label}${infoBtn(info)}</span>${infoTxt(info)}<div class="${cls || 'pills'}">${inner}</div></div>`;
 const none = (txt) => `<span class="sub">${txt}</span>`;
 const knob = (on) => `<span class="switch${on ? ' on' : ''}"><span class="knob"></span></span>`;
 const togRow = (attr, label, on) =>
@@ -441,7 +472,7 @@ function nextId(list) {
 }
 
 // ===== Nomes (devolvem HTML já escapado) =====
-const TIPO_LABEL = ['Válvula', 'Motor/relé'];
+const TIPO_LABEL = ['Válvula latch', 'Motor/relé'];
 const stationByNode = (list, node) => arr(list).find((x) => num(x.node) === num(node));
 function stationName(stations, node) {
   const s = stationByNode(stations, node);
@@ -453,6 +484,9 @@ function zoneName(zones, id) {
   const z = byId(zones, id);
   return z && z.name ? esc(z.name) : 'zona ' + num(id);
 }
+// Estações mais o próprio gateway, quando ele tem sensores: as regras também aceitam os dele.
+const withSensorOwners = (stations, sensors) =>
+  arr(stations).concat(arr(sensors).filter((s) => !stationByNode(stations, s.node)).map((s) => ({ node: s.node, name: s.nome })));
 function stationSensors(sensors, node) {
   const s = stationByNode(sensors, node);
   return s ? arr(s.sensores) : [];
@@ -633,7 +667,6 @@ const rssiTxt = (s) => (s.heard === false || s.rssiDbm == null ? '—' : num(s.r
 function stationChips(s) {
   const p = [];
   const f = num(s.flags);
-  if (f & 1) p.push(['red', 'Violação']);
   if (f & 2) p.push(['red', 'Modo seguro']);
   if (f & 4) p.push(['amber', 'Hibernando']);
   const vb = num(s.vbatCentiV);
@@ -782,8 +815,8 @@ function sheetEdit(s) {
     ${errBox(sheet.errors)}
     <div class="card form sheet-form">
       ${field('Nome', 'name', d.name, 'data-maxb="15" id="edNome"')}
-      ${field('Contato a cada (min)', 'hb', d.hb, numAttr(1, 1440))}
-      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.01"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.01"')}</div>
+      ${field('Contato a cada (min)', 'hb', d.hb, numAttr(1, 1440), 'contato')}
+      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.01"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.01"', 'critica')}</div>
       <div class="frow">${field('Latitude', 'lat', d.lat, 'type="number" step="0.00001"')}${field('Longitude', 'lon', d.lon, 'type="number" step="0.00001"')}</div>
     </div>
     <div class="sheet-actions-grid">
@@ -965,12 +998,12 @@ function zoneForm(z) {
       : { id: nextId(data.zones), name: '', node: num((targets[1] || targets[0] || {}).node), tipo: 0, index: 0, maxMin: 30, padraoMin: 15 },
     html: (st) => `<div class="card form">
         ${field('Nome', 'name', st.name, 'data-maxb="15" placeholder="Ex.: Horta"')}
-        <div class="frow">${field('Tempo padrão (min)', 'padraoMin', st.padraoMin, numAttr(1, 120))}${field('Limite de segurança (min)', 'maxMin', st.maxMin, numAttr(1, 120))}</div>
+        <div class="frow">${field('Tempo padrão (min)', 'padraoMin', st.padraoMin, numAttr(1, 120), 'padrao')}${field('Limite de segurança (min)', 'maxMin', st.maxMin, numAttr(1, 120), 'limite')}</div>
       </div>
       <div class="card form">
         ${group('Estação', stationPills(targets, 'node', st.node))}
-        ${group('Tipo de saída', TIPO_LABEL.map((l, i) => seg(`data-set="tipo:${i}"`, l, num(st.tipo) === i)).join(''), 'segrow')}
-        ${group('Saída física', [0, 1, 2, 3, 4, 5, 6, 7].map((i) => seg(`data-set="index:${i}"`, i + 1, num(st.index) === i)).join(''), 'segrow')}
+        ${group('Tipo de saída', TIPO_LABEL.map((l, i) => seg(`data-set="tipo:${i}"`, l, num(st.tipo) === i)).join(''), 'segrow', 'tipo')}
+        ${group('Saída física', [0, 1].map((i) => seg(`data-set="index:${i}"`, i + 1, num(st.index) === i)).join(''), 'segrow')}
       </div>`,
     check(st) {
       const e = [];
@@ -978,6 +1011,7 @@ function zoneForm(z) {
       if (!st.id) e.push('Limite de zonas atingido.');
       if (!st.name.trim()) e.push('Dê um nome à zona.');
       if (!num(st.node)) e.push('Escolha a estação.');
+      if (num(st.index) > 1) e.push('Escolha a saída física 1 ou 2.');
       if (max < 1 || max > 120) e.push('O limite de segurança deve ficar entre 1 e 120 min.');
       else if (num(st.padraoMin) < 1 || num(st.padraoMin) > max) e.push('O tempo padrão deve ficar entre 1 min e o limite de segurança.');
       return e;
@@ -1098,7 +1132,7 @@ const fmtSensorVal = (s) => (num(s.tipo) === 0 ? (num(s.valor) ? 'ativo' : 'inat
 
 function paintSensores(rows) {
   const html = arr(rows).map((st) => `<div class="card">
-      <div class="sens-hdr"><span class="name">${stationTitle(st)}</span><span class="sub">${nodeHex(st.node)}</span>${st.tamper ? '<span class="chip red">Violação</span>' : ''}</div>
+      <div class="sens-hdr"><span class="name">${stationTitle(st)}</span><span class="sub">${nodeHex(st.node)}</span></div>
       <div class="sn-row sn-hdr"><span>#</span><span>Nome</span><span>Tipo</span><span class="sn-val">Valor</span></div>
       ${arr(st.sensores).map((s) => `<div class="sn-row">
         <span>${num(s.idx) + 1}</span>
@@ -1125,30 +1159,14 @@ function patchSensores(rows) {
   }));
 }
 
-// ===== Saídas auxiliares (zonas do tipo motor/relé) =====
+// ===== Saídas auxiliares (relés e válvulas latch) =====
 function paintGpo(d) {
   setEnds(d.zones, d.ov);
-  const html = d.zones.filter((z) => num(z.tipo) === 1).map((z) => zoneCard(z, d, null)).join('');
-  if (put(html || '<div class="empty">Nenhuma zona do tipo Motor/relé configurada.</div>')) wireZoneButtons();
-}
-
-// ===== Violação e manutenção =====
-function paintTamper(rows) {
-  put(arr(rows).map((st) => `<div class="card">
-      <div class="sens-hdr"><div><div class="name">${stationTitle(st)}</div><div class="sub">${nodeHex(st.node)}</div></div>
-        <span class="chip ${st.tamper ? 'red">Violação' : 'green">Normal'}</span></div>
-      <div class="maint-row">
-        <label class="fld"><span class="flbl">Janela (min)</span><input class="finput" ${numAttr(1, 60)} value="10" id="mw${num(st.node)}"></label>
-        <button class="btn outline sm" data-mopen="${num(st.node)}">Abrir janela</button>
-        <button class="btn ghost sm" data-mclose="${num(st.node)}">Fechar agora</button>
-      </div>
-    </div>`).join('') || '<div class="empty">Nenhuma estação registrada.</div>');
-  on('[data-mopen]', (b) => {
-    const minutes = num($('mw' + b.dataset.mopen).value);
-    if (minutes < 1 || minutes > 60) return toast('A janela deve ficar entre 1 e 60 min.', true);
-    return post('/maint', { node: num(b.dataset.mopen), minutes }, `Janela de manutenção de ${minutes} min enviada.`);
-  });
-  on('[data-mclose]', (b) => post('/maint', { node: num(b.dataset.mclose), minutes: 0 }, 'Fechamento da janela enviado.'));
+  const sec = (tipo, title) => {
+    const cards = d.zones.filter((z) => (num(z.tipo) === 1) === (tipo === 1)).map((z) => zoneCard(z, d, null)).join('');
+    return cards && `<div class="sec-hdr"><h2>${title}</h2></div>` + cards;
+  };
+  if (put(sec(1, 'Motores e relés') + sec(0, 'Válvulas latch') || '<div class="empty">Nenhuma zona configurada.</div>')) wireZoneButtons();
 }
 
 // ===== Grupos hidráulicos e intertravamentos =====
@@ -1173,7 +1191,7 @@ async function loadGrupos() {
     get('/stations', [], 30000),
     get('/sensors', [], 30000),
   ]);
-  return { groups: arr(groups), status, zones: arr(zones), interlocks: arr(interlocks), weather, stations, sensors };
+  return { groups: arr(groups), status, zones: arr(zones), interlocks: arr(interlocks), weather, stations: withSensorOwners(stations, sensors), sensors };
 }
 
 // Condição de uma regra em uma linha (HTML já escapado).
@@ -1224,7 +1242,7 @@ function patchGrupos(status) {
 
 function groupForm(g) {
   const zs = data.zones;
-  const n = (label, key, st, min) => field(label, key, st[key], `type="number" min="${min || 0}"`);
+  const n = (label, key, st, min, info) => field(label, key, st[key], `type="number" min="${min || 0}"`, info);
   openForm({
     back: 'Grupos',
     title: g ? 'Editar grupo' : 'Novo grupo hidráulico',
@@ -1239,10 +1257,10 @@ function groupForm(g) {
         ${num(st.bombaZoneId) ? '' : group('Troca de zona', ['Abrir a próxima antes de fechar', 'Fechar antes de abrir a próxima'].map((l, i) => seg(`data-set="transicao:${i}"`, l, num(st.transicao) === i)).join(''), 'segrow')}
       </div>
       <div class="card form">
-        <div class="frow">${n('Mín. de zonas com a bomba ligada', 'minOpen', st, 1)}${n('Máx. de zonas abertas (0 = sem limite)', 'maxOpen', st)}</div>
-        <div class="frow">${n('Bomba liga após abrir (s)', 'startAfterOpenS', st)}${n('Bomba desliga antes de fechar (s)', 'stopBeforeCloseS', st)}</div>
-        <div class="frow">${n('Sobreposição na troca (s)', 'overlapS', st)}${n('Tempo mínimo ligada (min)', 'minRunMin', st)}</div>
-        ${n('Máx. de partidas por hora (até 8)', 'maxStartsHour', st)}
+        <div class="frow">${n('Mín. de zonas com a bomba ligada', 'minOpen', st, 1, 'minOpen')}${n('Máx. de zonas abertas (0 = sem limite)', 'maxOpen', st)}</div>
+        <div class="frow">${n('Bomba liga após abrir (s)', 'startAfterOpenS', st, 0, 'espera')}${n('Bomba desliga antes de fechar (s)', 'stopBeforeCloseS', st)}</div>
+        <div class="frow">${n('Sobreposição na troca (s)', 'overlapS', st, 0, 'overlap')}${n('Tempo mínimo ligada (min)', 'minRunMin', st, 0, 'minRun')}</div>
+        ${n('Máx. de partidas por hora (até 8)', 'maxStartsHour', st, 0, 'partidas')}
       </div>`,
     check: (st) => (st.zonas.length ? [] : ['Escolha ao menos uma zona.']),
     save(st) {
@@ -1274,8 +1292,8 @@ function interlockForm(r) {
         ${group('Estação', stationPills(stations, 'node', st.node))}
         ${group('Sensor', stationSensors(sensors, st.node).map((s) => pill(`data-set="sensor:${num(s.idx)}"`, sensorName(sensors, st.node, s.idx), num(s.idx) === num(st.sensor))).join('') || none('Esta estação não informou sensores.'))}
         ${group('Condição', INTERLOCK_COND.map((l, i) => pill(`data-set="condicao:${i}"`, l, c === i)).join(''))}
-        ${c >= 2 ? `<div class="frow">${field('Valor', 'valor', st.valor, 'type="number" step="0.01"')}${field('Folga para liberar', 'histerese', st.histerese, 'type="number" step="0.01" min="0"')}</div>` : ''}
-        ${group('Ação', INTERLOCK_ACAO.map((l, i) => seg(`data-set="acao:${i}"`, l, num(st.acao) === i)).join(''), 'segrow')}
+        ${c >= 2 ? `<div class="frow">${field('Valor', 'valor', st.valor, 'type="number" step="0.01"')}${field('Folga para liberar', 'histerese', st.histerese, 'type="number" step="0.01" min="0"', 'folga')}</div>` : ''}
+        ${group('Ação', INTERLOCK_ACAO.map((l, i) => seg(`data-set="acao:${i}"`, l, num(st.acao) === i)).join(''), 'segrow', 'acao')}
         ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Reservatório baixo"')}`}
         ${togRow('data-tog="todas"', 'Todas as zonas', st.todas)}
         ${st.todas ? '' : group(num(st.tipo) ? 'Zonas (nenhuma = todas)' : 'Zonas afetadas', zonePills(zones, 'data-has="zonas', (id) => st.zonas.includes(id)))}
@@ -1312,7 +1330,7 @@ function nvCardHtml(r, d) {
 }
 function nvListHtml(d) {
   const full = d.rules.length >= NV_MAX_RULES;
-  return '<p class="screen-sub">Liga e desliga a bomba conforme a boia do reservatório.</p>' +
+  return '<p class="screen-sub">Liga e desliga a bomba conforme a boia do reservatório. Usa boia de contato (liga/desliga). Sensor analógico de nível: use Intertravamentos.</p>' +
     (full ? `<p class="screen-sub">Limite de ${NV_MAX_RULES} regras atingido.</p>` : '<button class="btn dashed" data-nnew>+ Nova regra</button>') +
     (d.rules.map((r) => nvCardHtml(r, d)).join('') || '<div class="empty">Nenhuma regra de nível.</div>');
 }
@@ -1326,14 +1344,14 @@ function nvEditHtml(st, d) {
     </div>
     <details class="card"${st.adv ? ' open' : ''}><summary data-adv>Ajustes avançados</summary><div class="form">
       <div class="frow">${field('Mínimo ligada (s)', 'minOnS', st.minOnS, 'type="number" min="0"')}${field('Mínimo desligada (s)', 'minOffS', st.minOffS, 'type="number" min="0"')}</div>
-      ${field('Desligar após ficar sem sinal por (s)', 'staleTimeoutS', st.staleTimeoutS, 'type="number" min="1"')}
+      ${field('Desligar após ficar sem sinal por (s)', 'staleTimeoutS', st.staleTimeoutS, 'type="number" min="1"', 'semSinal')}
       ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Cisterna baixa"')}
     </div></details>`;
 }
 
 async function loadNiveis() {
   const [rules, stations, zones, sensors] = await Promise.all([getJson('/levels'), getJson('/stations'), getJson('/zones'), getJson('/sensors')]);
-  return { rules: arr(rules), stations: arr(stations), zones: arr(zones), sensors: arr(sensors) };
+  return { rules: arr(rules), stations: withSensorOwners(stations, sensors), zones: arr(zones), sensors: arr(sensors) };
 }
 function paintNiveis(d) {
   put(nvListHtml(d));
@@ -1637,9 +1655,8 @@ const MENU = [
   ['grupos', 'Sequência de bomba e regras de bloqueio'],
   ['niveis', 'Bomba ligada pela boia do reservatório'],
   ['meteo', 'Suspender a rega quando vai chover'],
-  ['sensores', 'Leituras e nomes por estação'],
-  ['gpo', 'Motores e relés: portão, bomba auxiliar, luz, sirene'],
-  ['tamper', 'Gabinete aberto e janela de manutenção'],
+  ['sensores', 'Leituras e nomes, no gateway e nas estações'],
+  ['gpo', 'Motores, relés e válvulas latch'],
   ['auditlog', 'Histórico de ações e eventos'],
   ['radio', 'Sinal de rádio das estações e cobertura'],
   ['wifi', 'Conectar o gateway a uma rede local'],
@@ -1759,7 +1776,7 @@ const radioSegHtml = (sel) => `<div class="segrow">${seg('data-radioseg="enlace"
 let signalSeg = 'enlace'; // 'enlace' | 'cobertura'
 const loadRadio = () => getJson(signalSeg === 'cobertura' ? '/survey' : '/stations');
 function paintRadio(rows) {
-  if (!put(radioSegHtml(signalSeg) + (signalSeg === 'cobertura' ? coberturaTableHtml(rows) : malhaCardsHtml(rows)))) return;
+  if (!put(radioSegHtml(signalSeg) + `<div class="full"><span class="flbl">SNR e RSSI${infoBtn('sinal')}</span>${infoTxt('sinal')}</div>` + (signalSeg === 'cobertura' ? coberturaTableHtml(rows) : malhaCardsHtml(rows)))) return;
   on('[data-radioseg]', (b) => {
     signalSeg = b.dataset.radioseg;
     nav('radio');
@@ -1940,7 +1957,7 @@ function paintHorario({ t, stations }) {
         ${t.staUp ? '<button class="btn outline sm" data-sync>Sincronizar agora</button>' : '<div class="sub">O gateway não está em uma rede Wi-Fi com internet.</div>'}
       </div>
       <div class="form" id="srcMan">
-        <div class="frow"><label class="fld"><span class="flbl">Data</span><input class="finput" type="date" id="mDate" value="${now.toISOString().slice(0, 10)}"></label>
+        <div class="frow dt"><label class="fld"><span class="flbl">Data</span><input class="finput" type="date" id="mDate" value="${now.toISOString().slice(0, 10)}"></label>
         <label class="fld"><span class="flbl">Hora</span><input class="finput" type="time" id="mTime" value="${hhmm(now)}"></label></div>
         <button class="btn solid sm" data-setman>Definir data e hora</button>
       </div>
@@ -1982,7 +1999,6 @@ const SCREENS = {
   meteo: { sub: 'Meteorologia', load: loadMeteo, paint: paintMeteo, every: 15000, wide: 1 },
   sensores: { sub: 'Sensores', load: () => getJson('/sensors'), paint: paintSensores, patch: patchSensores, every: 3000, wide: 1 },
   gpo: { sub: 'Saídas auxiliares', load: loadZones, paint: paintGpo, every: 3000, wide: 1 },
-  tamper: { sub: 'Violação e manutenção', load: () => getJson('/sensors'), paint: paintTamper, wide: 1 },
   auditlog: { sub: 'Registro de eventos', load: loadLog, paint: paintLog },
   radio: { sub: 'Sinal de rádio', load: loadRadio, paint: paintRadio, every: 3000, wide: 1 },
   wifi: { sub: 'Rede Wi-Fi', paint: paintWifi },

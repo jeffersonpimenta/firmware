@@ -265,7 +265,6 @@ function renderNode(s) {
   for (let i = 0; i < (s.numValves || 0); i++)
     valves += `<span class="fp-pill ${isOpen(i) ? "on" : ""}">Válvula ${i + 1} · ${valveText(i)}</span>`;
   setHtml($("nodeState"), `
-    ${s.flags & 1 ? '<div class="tamper">⚠ Violação detectada</div>' : ""}
     ${s.safeMode ? '<div class="tamper">⚠ Modo seguro: o nó não abre válvulas</div>' : ""}
     <div class="fp-hd"><span class="ttl">Este nó</span><span class="chip ${rep ? "neutral" : "green"}">${esc(ROLES[s.role] || s.role)}</span></div>
     <div class="fp-grid3 mt12">
@@ -723,11 +722,10 @@ const CFG_NUMS = [
   ["latE7", "Latitude (graus)", -90, 90, 1e7],
   ["lonE7", "Longitude (graus)", -180, 180, 1e7],
 ];
-const CFG_PIN = [["pinBtn", "Pino do botão"], ["pinLed", "Pino do LED"], ["pinTamper", "Pino do sensor de violação"]];
+const CFG_PIN = [["pinBtn", "Pino do botão"], ["pinLed", "Pino do LED"]];
 const CFG_PINS = [["pinsHbridgeA", "Válvulas: pinos do lado A", 8], ["pinsHbridgeB", "Válvulas: pinos do lado B", 8],
   ["pinsDigitalIn", "Entradas digitais: pinos", 4], ["pinsGpo", "Saídas auxiliares: pinos", 2]];
-const CFG_BITS = [["digitalInActiveLow", "Entradas que acionam em nível baixo", ["1", "2", "3", "4"]],
-  ["hwFlags", "Sensor de violação", ["aciona em nível baixo"]]];
+const CFG_BITS = [["digitalInActiveLow", "Entradas que acionam em nível baixo", ["1", "2", "3", "4"]]];
 const CFG_JSON = [["sensores", "Sensores (JSON)"], ["localInterlocks", "Intertravamentos locais (JSON)"]];
 let cfgNode = null, cfgRead = null, cfgRun = 0;
 const cfgSent = {}; // nó → versão de que partiu a última gravação
@@ -801,6 +799,7 @@ $("cfgEditor").addEventListener("submit", async (e) => {
   });
   if (!valid($("cfgEditor"))) return;
   CFG_NUMS.forEach(([k, , , , scale]) => put(k, Math.round($("cfg_" + k).value * (scale || 1))));
+  ["pinTamper", "hwFlags"].forEach((k) => put(k, cfgRead[k])); // fora da tela, mas mantidos como estão no nó
   CFG_PIN.forEach(([k]) => put(k, $("cfg_" + k).value === "" ? -1 : +$("cfg_" + k).value));
   CFG_BITS.forEach(([k, , names]) => {
     let v = cfgRead[k] & ~((1 << names.length) - 1); // preserva os bits que a tela não mostra
