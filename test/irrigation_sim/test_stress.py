@@ -5,7 +5,7 @@ import random
 
 import pytest
 from farm import DIN, STEP_US, US
-from test_smoke import GROUP, command, gw_of, pump_farm
+from test_smoke import GROUP, command, gw_of, pump_farm, sensor_interlock
 
 pytestmark = pytest.mark.stress
 
@@ -122,6 +122,22 @@ def test_full_flash_keeps_the_farm_working(make_farm):
     assert 2 in [z["id"] for z in gw.ok("GET", "/api/gateway/zones")], "saving did not resume"
     command(farm, "open", 1, 60)
     farm.until(lambda: st.valve_open[0], 60, "the farm to work afterwards")
+
+
+def test_new_rule_reaches_a_station_that_missed_it(make_farm):
+    """The config with the rule is lost on the air. Long before the next heartbeat (10 min) it must be sent again."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    sensor_interlock(farm, gw, st, [1], action=1)
+    epoch = st.ok("GET", "/api/node/node")["configEpoch"]
+    farm.out_of_range.add(("gw", "st1"))
+    gw.ok("POST", "/api/gateway/interlocks", {
+        "id": 1, "tipo": 0, "node": st.num, "sensor": 0, "condicao": 0, "valor": 0, "histerese": 0, "acao": 0,
+        "todas": False, "maxAbertas": 0, "mensagem": "seco", "zonas": [1]})
+    farm.run(20)
+    farm.out_of_range.clear()
+    farm.until(lambda: st.ok("GET", "/api/node/node")["configEpoch"] > epoch, 90, "the rule to be sent again", poll=2)
 
 
 def test_burst_of_commands_and_buttons(make_farm):
