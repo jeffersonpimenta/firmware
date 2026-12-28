@@ -36,17 +36,45 @@
 #include <esp_heap_caps.h>
 
 #ifdef IRRIGATION_BENCH_TRACE
+#include <esp_rom_sys.h>
 // Bench station: reports every output change with the time of the board, and takes its inputs from the serial port.
 // The other side is test/irrigation_sim/board_station.py.
 static int8_t benchInput[49]; // 0 = real pin, 1 = held low, 2 = held high
-static void benchDigitalWrite(uint8_t pin, uint8_t level)
+struct BenchPin {
+    uint32_t ms;
+    uint8_t pin, level;
+};
+static BenchPin benchLog[64];
+static volatile uint32_t benchHead = 0;
+static uint32_t benchTail = 0;
+static portMUX_TYPE benchMux = portMUX_INITIALIZER_UNLOCKED;
+// Also called by the timer of the valve pulses, inside its critical section: only takes note, benchFlush() prints.
+static void benchNote(uint8_t pin, uint8_t level)
 {
     static uint8_t last[49]; // 0 = unknown, else level + 1
+    portENTER_CRITICAL(&benchMux);
+    if (pin < sizeof(last) && last[pin] != level + 1) {
+        last[pin] = level + 1;
+        benchLog[benchHead % 64] = {(uint32_t)millis(), pin, level};
+        benchHead = benchHead + 1;
+    }
+    portEXIT_CRITICAL(&benchMux);
+}
+static void benchFlush()
+{
+    if (benchHead - benchTail > 64) {
+        Serial.printf("\nBENCH LOST %u\n", (unsigned)(benchHead - benchTail - 64));
+        benchTail = benchHead - 64;
+    }
+    while (benchTail != benchHead) {
+        const BenchPin b = benchLog[benchTail++ % 64];
+        Serial.printf("\nBENCH PIN %u %u %u\n", (unsigned)b.ms, (unsigned)b.pin, (unsigned)b.level);
+    }
+}
+static void benchDigitalWrite(uint8_t pin, uint8_t level)
+{
     digitalWrite(pin, level);
-    if (pin >= sizeof(last) || last[pin] == level + 1)
-        return;
-    last[pin] = level + 1;
-    Serial.printf("\nBENCH PIN %u %u %u\n", (unsigned)millis(), (unsigned)pin, (unsigned)level);
+    benchNote(pin, level);
 }
 static int benchDigitalRead(uint8_t pin)
 {
@@ -57,6 +85,7 @@ static int benchDigitalRead(uint8_t pin)
 // I <pin> <level> | P <role> | R restart without a warning, like a power cut | F factory reset
 static void benchCommands(IrrigationModule *module)
 {
+    benchFlush();
     static char line[24];
     static uint8_t len = 0;
     while (Serial.available()) {
@@ -252,6 +281,10 @@ void GpioValveDriver::drive(uint8_t valve, bool open, bool on)
         return;
 #if IRRIGATION_PULSE_TIMER
     gpio_set_level((gpio_num_t)pin, on ? 1 : 0); // chamado dentro da seção crítica
+#ifdef IRRIGATION_BENCH_TRACE
+    esp_rom_delay_us(1);
+    benchNote(pin, gpio_get_level((gpio_num_t)pin)); // the level the pin really has
+#endif
 #elif IRRIGATION_GPIO
     digitalWrite(pin, on ? HIGH : LOW);
 #else
@@ -382,6 +415,7 @@ class IrrigationUiThread : public concurrency::OSThread
         : OSThread("IrrigUi"), module(m), btn(btnPin), ledPin(ledPin)
     {
 #ifdef IRRIGATION_BENCH_TRACE
+        benchFlush();
         Serial.printf("\nBENCH BOOT %u %u\n", (unsigned)millis(), (unsigned)nodeDB->getNodeNum());
 #endif
 #if IRRIGATION_GPIO

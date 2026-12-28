@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 
 GATEWAY = 1
-PAGES = ["/irrigacao/index.html", "/irrigacao/gateway/index.html", "/irrigacao/gateway/app.js", "/irrigacao/shared/style.css"]
+PAGES = ["/", "/irrigacao/index.html", "/irrigacao/gateway/index.html", "/irrigacao/node/index.html"]
 APIS = ["overview", "stations", "zones", "programs", "alerts", "groups/status", "interlocks", "audit", "sensors",
         "acionamento", "export", "time", "weather"]
 GROUP = {"id": 0, "nome": "Bancada", "bombaZoneId": 3, "zonas": [1, 2], "minOpen": 1, "maxOpen": 2, "transicao": 0,

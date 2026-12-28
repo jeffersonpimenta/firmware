@@ -127,7 +127,7 @@ class AirFarm(Farm):
         self.lose = 0.0  # frames of the gateway that never leave
         self.copies = 1
         self.corrupt = False
-        self.recorded = []
+        self.recorded, self.dropped = [], []
 
     def step(self, horizon):
         super().step(horizon)
@@ -150,6 +150,7 @@ class AirFarm(Farm):
         if sender is self.nodes[0]:
             self.recorded.append(data)
             if self.rng.random() < self.lose:
+                self.dropped.append(self.now)
                 return
             if self.corrupt:  # the CRC of the radio is right, the content is not
                 i = self.rng.randrange(16, len(data))
@@ -219,8 +220,28 @@ def pump_cycle(farm):
 
 
 def lost_frames(farm):
+    """The gateway tries three times. When none arrives it has to raise the alert, and a new click has to work.
+
+    More is lost than farm.lose: the HackRF does not listen before it talks and collides with nodes that repeat a frame."""
+    board, gw, took, given_up = farm.board, farm.nodes[0], [], 0
     farm.lose = 0.3
-    delays(farm, 6, "30% of the gateway's frames lost")
+    for _ in range(6):
+        for kind, state in (("open", True), ("close", False)):
+            for click in range(4):
+                start = farm.now
+                expect(command(farm, kind, FREE, 600)[0] == 200, f"{kind} refused")
+                try:
+                    farm.until(lambda s=state: board.valve_open[1] is s, 45, f"the valve to {kind}")
+                    took.append((farm.now - start) / US)
+                    break
+                except AssertionError:
+                    expect(gw.ok("GET", "/api/gateway/overview")["alertCount"], f"{kind} given up without an alert")
+                    given_up += 1
+            expect(board.valve_open[1] is state, f"{kind} did not work in four clicks")
+            farm.run(farm.rng.uniform(4, 9))
+    took.sort()
+    print(f"   30% of the gateway's frames lost: {len(took)} commands, typical {took[len(took) // 2]:.1f} s, worst {took[-1]:.1f} s, "
+          f"{len(farm.dropped)} frames lost, {given_up} given up with an alert", flush=True)
 
 
 def repeated_frames(farm):

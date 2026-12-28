@@ -150,11 +150,14 @@ def main():
                     return
 
         threading.Thread(target=send, daemon=True).start()
-        for line in client.makefile():
-            if line.startswith("F "):
-                frames.put(bytes.fromhex(line[2:]))
-            elif line.startswith("B "):
-                commands.put(line[2:].strip() + "\n")
+        try:
+            for line in client.makefile():
+                if line.startswith("F "):
+                    frames.put(bytes.fromhex(line[2:]))
+                elif line.startswith("B "):
+                    commands.put(line[2:].strip() + "\n")
+        except OSError:
+            pass  # hung up without a goodbye
         client.close()
         out.put("")  # wakes the sender, which finds the socket closed
         print("client gone", flush=True)
