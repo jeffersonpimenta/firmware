@@ -203,6 +203,77 @@ static void test_outputs_shared_by_two_zones_count_once()
     TEST_ASSERT_EQUAL_UINT8(3, ids[1]);
 }
 
+// RestartSequence (OpenGate.h): phase and time limits of a gateway reboot or factory reset. The reset erases the radio
+// key, so whatever is open at a station has to be closed before it; an unreachable station must not block it for ever.
+// Regression guarded: the key was erased at once and station valves stayed open until their own fail-safe timer.
+using Goal = RestartSequence::Goal;
+using Step = RestartSequence::Step;
+
+static void test_restart_with_nothing_open_finishes_at_once()
+{
+    RestartSequence s;
+    TEST_ASSERT_FALSE(s.active());
+    TEST_ASSERT_EQUAL(Step::NONE, s.tick(1000, true, true)); // not requested
+    TEST_ASSERT_TRUE(s.request(Goal::FACTORY_RESET, 1000));
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(1000, false, false));
+    TEST_ASSERT_EQUAL(Step::NONE, s.tick(2000, false, false)); // wipes only once
+    TEST_ASSERT_TRUE(s.active());                              // nothing may open until the reboot
+}
+
+static void test_restart_waits_for_confirmation_and_insists()
+{
+    RestartSequence s;
+    s.request(Goal::FACTORY_RESET, 0);
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(1000, true, true));
+    TEST_ASSERT_EQUAL(Step::CLOSE_AGAIN, s.tick(26000, true, false)); // retries ran out, still reported open
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(RestartSequence::UNSURE_MS + 1000, true, true));
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(40000, false, false));
+}
+
+static void test_restart_waits_less_for_outputs_not_reported_open()
+{
+    RestartSequence s;
+    s.request(Goal::FACTORY_RESET, 0);
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(RestartSequence::UNSURE_MS - 1, false, true));
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(RestartSequence::UNSURE_MS, false, true));
+}
+
+static void test_restart_hurries_once_then_gives_up_at_the_limit_across_millis_wrap()
+{
+    RestartSequence s;
+    const uint32_t t0 = 0xFFFFFF00u;
+    s.request(Goal::FACTORY_RESET, t0);
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(t0 + RestartSequence::HURRY_MS - 1, true, true));
+    TEST_ASSERT_FALSE(s.hurried());
+    TEST_ASSERT_EQUAL(Step::HURRY, s.tick(t0 + RestartSequence::HURRY_MS, true, true));
+    TEST_ASSERT_TRUE(s.hurried());
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(t0 + RestartSequence::HURRY_MS + 1, true, true));
+    TEST_ASSERT_EQUAL(Step::WAIT, s.tick(t0 + RestartSequence::LIMIT_MS - 1, true, true));
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(t0 + RestartSequence::LIMIT_MS, true, true));
+}
+
+static void test_restart_repeated_request_does_not_extend_the_limit()
+{
+    RestartSequence s;
+    TEST_ASSERT_TRUE(s.request(Goal::FACTORY_RESET, 0));
+    TEST_ASSERT_FALSE(s.request(Goal::FACTORY_RESET, RestartSequence::LIMIT_MS - 1));
+    TEST_ASSERT_FALSE(s.request(Goal::REBOOT, RestartSequence::LIMIT_MS - 1));
+    TEST_ASSERT_EQUAL(Goal::FACTORY_RESET, s.goal()); // a reboot does not undo the reset
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(RestartSequence::LIMIT_MS, true, true));
+    TEST_ASSERT_FALSE(s.request(Goal::FACTORY_RESET, RestartSequence::LIMIT_MS + 1));
+    TEST_ASSERT_EQUAL(Step::NONE, s.tick(RestartSequence::LIMIT_MS + 1, true, true));
+}
+
+static void test_factory_reset_replaces_a_reboot_even_after_it_finished()
+{
+    RestartSequence s;
+    s.request(Goal::REBOOT, 0);
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(0, false, false)); // reboot due in 2 s
+    TEST_ASSERT_FALSE(s.request(Goal::FACTORY_RESET, 1000));  // everything was already told to close
+    TEST_ASSERT_EQUAL(Goal::FACTORY_RESET, s.goal());
+    TEST_ASSERT_EQUAL(Step::FINISH, s.tick(1000, false, false));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -222,6 +293,12 @@ void setup()
     RUN_TEST(test_sync_counts_outputs_opened_by_any_origin);
     RUN_TEST(test_admits_neither_registers_nor_queues);
     RUN_TEST(test_outputs_shared_by_two_zones_count_once);
+    RUN_TEST(test_restart_with_nothing_open_finishes_at_once);
+    RUN_TEST(test_restart_waits_for_confirmation_and_insists);
+    RUN_TEST(test_restart_waits_less_for_outputs_not_reported_open);
+    RUN_TEST(test_restart_hurries_once_then_gives_up_at_the_limit_across_millis_wrap);
+    RUN_TEST(test_restart_repeated_request_does_not_extend_the_limit);
+    RUN_TEST(test_factory_reset_replaces_a_reboot_even_after_it_finished);
     exit(UNITY_END());
 }
 void loop() {}

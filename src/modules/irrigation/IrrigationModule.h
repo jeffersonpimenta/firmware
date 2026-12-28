@@ -136,6 +136,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // "Fechar tudo": aborta programas e para grupos e zonas; `sent` = zonas mandadas fechar (as remotas saem aos
     // poucos no gwTick). false = há zona remota a fechar e o rádio está desligado.
     bool gwCloseAll(uint8_t &sent);
+    bool gwRestarting() const { return restartSeq.active(); } // a fechar para reiniciar: recusar qualquer mudança
+    bool gwNeedsClosing() const;                              // há saída aberta ou de estado incerto
     // live[i] = estado ao vivo de zones.zoneAt(i). Devolve quantas estão abertas.
     uint8_t gwFillZonesLive(ZoneLive (&live)[ZoneTable::MAX]) const;
     // Fase 9: painel de estação. config = muta blob desejado + bump epoch + re-push §5.4.
@@ -343,6 +345,12 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Fechar a bomba de um grupo em ciclo = parar o grupo na ordem segura. false = não é o caso.
     bool gwStopGroupOfPump(uint8_t zoneId);
     void gwTick(); // chamado no runOnce do GATEWAY 1×/s
+    void gwAutomationTick(); // o que pode abrir saídas: intertravamentos, nível, cronograma, clima, fila de vagas
+    void gwActuationTick();  // o que conclui comandos: grupos, "fechar tudo", reenvios
+    // Reinício pedido (portal, botão): fecha tudo na ordem segura e só então reinicia ou apaga.
+    RestartSequence restartSeq;
+    void gwRequestRestart(RestartSequence::Goal goal);
+    void gwRestartTick();
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;
     uint32_t gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS,
@@ -360,7 +368,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void gwOverlayGroupPumps(uint32_t stationNode, IrrigationSettings &cfg); // marca as saídas que são bomba de grupo
     void gwRefreshFallbackRoutes(bool pushNow); // após mexer em zona, grupo ou associação
     void commitPairing();
-    void factoryReset();
+    void factoryReset();  // no gateway fecha as estações antes; nos outros papéis apaga já
+    void wipeToFactory(); // apaga chave, config e arquivos e agenda o reboot
     void eraseFarmFiles();
     void logFarmKey(); // dumps primary PSK as base64 to serial (spec §11.2)
     void sendEvento(uint8_t code, uint32_t arg = 0);

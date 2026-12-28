@@ -511,6 +511,16 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         return ProcessMessage::STOP;
     }
 
+    // A fechar tudo para reiniciar: só interessa o que confirma o fechamento.
+    if (restartSeq.active() && h.type != MSG_ACK && h.type != MSG_HEARTBEAT) {
+        // Recusa explícita: sem resposta, a estação do botão mandaria o ABRIR direto à outra (fallback P2P).
+        const bool command = h.type == MSG_REMOTE_TRIGGER || h.type == MSG_REMOTE_CMD || h.type == MSG_CMD_VALVULA ||
+                             h.type == MSG_CMD_GPO;
+        if (command && isToUs(&mp))
+            sendAck(mp.from, h.seq, ACK_NACK, REASON_SAFE_MODE);
+        return ProcessMessage::STOP;
+    }
+
     // Track liveness of the bound gateway for NO_GATEWAY LED heuristic (spec §8.7).
     if (settings.boundGateway != 0 && mp.from == settings.boundGateway) {
         lastGatewayRxMs = millis();
@@ -1197,7 +1207,7 @@ void IrrigationModule::handleGetConfig(const meshtastic_MeshPacket &mp, const He
 void IrrigationModule::pollInputs()
 {
     const IrrigationRole role = (IrrigationRole)settings.role;
-    if (factoryResetDone || (role != IrrigationRole::ESTACAO && role != IrrigationRole::GATEWAY))
+    if (factoryResetDone || restartSeq.active() || (role != IrrigationRole::ESTACAO && role != IrrigationRole::GATEWAY))
         return;
     // (Re)configura a política só quando o epoch muda: configure() reseta o debounce.
     const bool reconfigInputs = (settings.configEpoch != _inputPolicyEpoch);
@@ -1321,9 +1331,12 @@ int32_t IrrigationModule::runOnce()
         }
         apWasUp = up;
         // Auto-retorno da janela BLE: expirou -> reboot (flag ja consumida -> boot normal).
-        if (bleWindowActive && (int32_t)(millis() - bleWindowDeadlineMs) >= 0) {
+        if (bleWindowActive && !restartSeq.active() && (int32_t)(millis() - bleWindowDeadlineMs) >= 0) {
             LOG_INFO("Irrigation: janela BLE expirada - reboot para restaurar WiFi/portal");
-            rebootAtMsec = millis() + 100;
+            if (gwIsGateway())
+                gwRequestRestart(RestartSequence::Goal::REBOOT);
+            else
+                rebootAtMsec = millis() + 100;
         }
     }
 #endif
@@ -1435,6 +1448,8 @@ int32_t IrrigationModule::runOnce()
         if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
             gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
             gwFarmLeaveTick();
+            if (restartSeq.active())
+                gwRestartTick();
         }
         refreshLedMode();
         return 1000; // Task 6: cadência de 1 s (substitui 60 s/1 s condicional anterior)
@@ -1663,6 +1678,10 @@ void IrrigationModule::startBleWindow(uint8_t minutes)
     }
 #endif
     LOG_INFO("Irrigation: janela BLE de %u min pedida; reboot em 3 s", (unsigned)minutes);
+    if (gwIsGateway()) {
+        gwRequestRestart(RestartSequence::Goal::REBOOT);
+        return;
+    }
     rebootAtMsec = millis() + 3000;
 }
 
@@ -1695,6 +1714,76 @@ void IrrigationModule::eraseFarmFiles()
 }
 
 void IrrigationModule::factoryReset()
+{
+    // Sem a chave não há como comandar as estações: o gateway fecha tudo antes de a apagar.
+    if (gwIsGateway())
+        gwRequestRestart(RestartSequence::Goal::FACTORY_RESET);
+    else
+        wipeToFactory();
+}
+
+bool IrrigationModule::gwNeedsClosing() const
+{
+    bool any = gateway.groupEngine.anyBusy();
+    for (size_t i = 0; i < gateway.zones.count() && !any; i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        any = z && z->node != 0 && !gwZoneKnownClosed(*z);
+    }
+    return any;
+}
+
+void IrrigationModule::gwRequestRestart(RestartSequence::Goal goal)
+{
+    if (restartSeq.request(goal, millis())) {
+        LOG_WARN("Irrigation GW: restart requested, closing all outputs first");
+        uint8_t sent = 0;
+        gwCloseAll(sent);
+    }
+    gwRestartTick(); // com tudo fechado, segue já
+    refreshLedMode();
+}
+
+void IrrigationModule::gwRestartTick()
+{
+    const bool groupBusy = gateway.groupEngine.anyBusy();
+    bool open = groupBusy;
+    for (size_t i = 0; i < gateway.zones.count() && !open; i++) {
+        const Zone *z = gateway.zones.zoneAt(i);
+        // As duas: com o FECHAR no ar gwOutputInUse() já é false, e aqui só vale fechada depois de confirmada.
+        open = z && (gwZoneLive(*z).open || gwOutputInUse(*z));
+    }
+    const bool busy = groupBusy || gateway.closeQueue.size() != 0 || gateway.tracker.pendingCount() != 0;
+    uint8_t sent = 0;
+    switch (restartSeq.tick(millis(), open, busy)) {
+    case RestartSequence::Step::HURRY:
+        // Sai do ritmo do motor de grupos: bombas já, e cada válvula assim que a bomba dela confirmar a parada.
+        LOG_WARN("Irrigation GW: restart is taking long, skipping the drain time");
+        for (uint8_t id = 1; id <= HydraulicGroupTable::MAX; id++)
+            gateway.groupEngine.forget(id);
+        for (size_t i = 0; i < gateway.zones.count(); i++)
+            if (const Zone *z = gateway.zones.zoneAt(i))
+                gateway.closeQueue.cancel(z->id);
+        gwCloseAll(sent);
+        break;
+    case RestartSequence::Step::CLOSE_AGAIN:
+        gwCloseAll(sent);
+        break;
+    case RestartSequence::Step::FINISH:
+        if (open)
+            LOG_ERROR("Irrigation GW: restarting with outputs not confirmed closed");
+        gpos.allOff(); // bomba local para antes de qualquer válvula local fechar
+        if (restartSeq.goal() == RestartSequence::Goal::FACTORY_RESET)
+            wipeToFactory();
+        else
+            rebootAtMsec = millis() + 2000;
+        break;
+    case RestartSequence::Step::WAIT:
+    case RestartSequence::Step::NONE:
+        break;
+    }
+}
+
+void IrrigationModule::wipeToFactory()
 {
     valves.forceCloseAll();
     driver.flush();
@@ -2322,7 +2411,7 @@ void IrrigationModule::applyAccessWindowShort()
 void IrrigationModule::onButtonEvent(ButtonGestureDetector::Event ev)
 {
     using Ev = ButtonGestureDetector::Event;
-    if (factoryResetDone)
+    if (factoryResetDone || (restartSeq.active() && ev != Ev::HOLD_10S)) // o reset ainda pode substituir um reboot
         return;
     IrrigationRole role = (IrrigationRole)settings.role;
     if (ev == Ev::HOLD_10S) { // factory reset valid in any role/state
@@ -2422,6 +2511,10 @@ void IrrigationModule::resolveZoneFeedback(uint8_t zoneId, bool ok)
 void IrrigationModule::refreshLedMode()
 {
     using Mode = LedPatternController::Mode;
+    if (restartSeq.active()) { // mesmo pisca rápido do reset, desde o pedido até o reboot
+        led.setMode(Mode::PAIRING);
+        return;
+    }
     uint16_t vbat = batteryCentiV();
     // Janela transiente de feedback de comando, priorizada acima da cadeia normal —
     // mas segurança (PAIRING / BATTERY_SOS) ainda tem precedência.
@@ -2810,7 +2903,7 @@ bool IrrigationModule::gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t i
     uint8_t zoneId = 0;
     const ZoneVerdict v = gateway.interlockEngine.outputVerdict(gateway.zones, node, tipo, index, zoneId);
     const Zone *z = gateway.zones.byId(zoneId);
-    if (!v.bloqueada && !gwGroupOwnsOutput(node, tipo, index) && (!z || gwHasOpenSlot(*z)))
+    if (!restartSeq.active() && !v.bloqueada && !gwGroupOwnsOutput(node, tipo, index) && (!z || gwHasOpenSlot(*z)))
         return false;
     auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
     return true;
@@ -3120,7 +3213,8 @@ void IrrigationModule::gwRebuildLocalInterlocks()
 uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS,
                                           uint8_t zoneId, uint8_t attempts, AuditOrigin origin)
 {
-    if (action == 1 && origin != AuditOrigin::GRUPO_HIDRAULICO && gwGroupOwnsOutput(node, tipo, index)) {
+    if (action == 1 &&
+        (restartSeq.active() || (origin != AuditOrigin::GRUPO_HIDRAULICO && gwGroupOwnsOutput(node, tipo, index)))) {
         auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
         return 0;
     }
@@ -3443,7 +3537,8 @@ bool IrrigationModule::gwRunGroupCommand(uint8_t id, bool open, uint16_t duratio
     const HydraulicGroup *g = gateway.groups.byId(id);
     if (!g)
         return false;
-    const bool pumpBlocked = g->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(g->bombaZoneId).bloqueada;
+    const bool pumpBlocked =
+        restartSeq.active() || (g->bombaZoneId != 0 && gateway.interlockEngine.zoneVerdict(g->bombaZoneId).bloqueada);
     bool anyOpened = false;
     for (uint8_t i = 0; i < g->zoneCount && i < 8; i++) {
         uint8_t zid = g->zoneIds[i];
@@ -3646,6 +3741,8 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
 {
     using K = IrrigationWeb::CmdKind;
     if (c.kind == K::APPROVE_PAIRING) {
+        if (restartSeq.active())
+            return false;
         // Aprovar pareamento pelo painel = mesmo gesto do botão SHORT no gateway:
         // abre a janela de aceite (2 min) para conceder aos anúncios que chegarem.
         // NÃO é commitPairing() (esse é o commit do lado ESTAÇÃO: grava PSK e reinicia).
@@ -3756,7 +3853,8 @@ bool IrrigationModule::gwCloseAll(uint8_t &sent)
             gateway.openGate.release(z->id);
             const Zone *pump = member ? gateway.zones.byId(member->bombaZoneId) : nullptr;
             const bool waitPump = pump && (gateway.closeQueue.has(pump->id) || !gwZoneKnownClosed(*pump));
-            gateway.closeQueue.push(z->id, radio, waitPump ? pump->id : 0, waitPump ? member->stopBeforeCloseS : 0);
+            const uint16_t drainS = (waitPump && !restartSeq.hurried()) ? member->stopBeforeCloseS : 0;
+            gateway.closeQueue.push(z->id, radio, waitPump ? pump->id : 0, drainS);
         }
     }
     LOG_INFO("Irrigation GW: close all, %u zone(s)", sent);
@@ -4177,6 +4275,10 @@ bool IrrigationModule::portalOtaArm(const IrrigationWeb::OtaArmReq &r)
 
 void IrrigationModule::portalReboot()
 {
+    if (gwIsGateway()) { // o boot fecha as saídas locais e esquece os ciclos: parar antes, na ordem segura
+        gwRequestRestart(RestartSequence::Goal::REBOOT);
+        return;
+    }
     rebootAtMsec = millis() + 2000; // reboot limpo, sem apagar config
 }
 
@@ -4461,7 +4563,7 @@ bool IrrigationModule::portalSetCoords(const IrrigationWeb::PortalCoords &c)
 // RAM, e portalProvision grava tudo junto.
 bool IrrigationModule::savePortalSettings(const IrrigationSettings &s)
 {
-    if (factoryResetDone)
+    if (factoryResetDone || restartSeq.active())
         return false; // desfaria a marca do reset
     return safeMode || saveIrrigationSettings(s);
 }
@@ -4493,7 +4595,7 @@ bool IrrigationModule::routeZoneToGroup(uint8_t zoneId, bool open, uint16_t dura
         return false; // zona livre — chamador segue caminho direto/OpenGate
     if (open) {
         // Intertravamento: zona ou bomba bloqueada não entra no desejado (mesma política do scheduler).
-        if (gateway.interlockEngine.openBlocked(zoneId, hg->bombaZoneId)) {
+        if (restartSeq.active() || gateway.interlockEngine.openBlocked(zoneId, hg->bombaZoneId)) {
             const Zone *z = gateway.zones.byId(zoneId);
             auditEvent(AuditOrigin::INTERTRAVAMENTO, AuditAction::CMD_REJEITADO, zoneId,
                        AuditResult::NACK, z ? z->node : 0);
@@ -4547,7 +4649,13 @@ void IrrigationModule::gwTick()
         confirmLocalCommand(pendingLocalAck[i]);
     pendingLocalAckCount = 0;
     gateway.zoneTimers.tick(millis());
+    if (!restartSeq.active())
+        gwAutomationTick();
+    gwActuationTick();
+}
 
+void IrrigationModule::gwAutomationTick()
+{
     // --- Fase 6b: motor de intertravamentos — avaliação 1×/tick, antes do scheduler ---
     {
         // Monta snapshot de sensores a partir do cache de telemetria das estações.
@@ -4720,7 +4828,10 @@ void IrrigationModule::gwTick()
             gwSendValveCmd(qz->node, qz->index, qz->tipo, 1, p.durationS, p.zoneId, 1);
         }
     }
+}
 
+void IrrigationModule::gwActuationTick()
+{
     // --- Fase 7a: motor de grupos hidráulicos ---
     {
         for (size_t i = 0; i < gateway.groups.count(); i++)
@@ -4768,6 +4879,8 @@ void IrrigationModule::gwTick()
         CommandTracker::Retry r = gateway.tracker.poll(millis());
         if (r.what == CommandTracker::Retry::What::NONE)
             break;
+        if (restartSeq.active() && r.action == 1)
+            r.what = CommandTracker::Retry::What::FAILED; // a fechar para reiniciar: um ABRIR sem resposta não se repete
         if (r.what == CommandTracker::Retry::What::RESEND) {
             LOG_DEBUG("Irrigation GW: RESEND node=0x%08x zone=%u attempts_left=%u", r.node, r.zoneId, r.attemptsLeft);
             meshtastic_MeshPacket *p = newPacket(r.node);
@@ -4914,7 +5027,7 @@ void IrrigationModule::gwRefreshFallbackRoutes(bool pushNow)
 void IrrigationModule::gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch)
 {
     const StationEntry *entry = gateway.stations.byNode(node);
-    if (!entry)
+    if (!entry || restartSeq.active()) // config nova fecha as válvulas da estação sem esperar a bomba
         return;
 
     // Fix 3: cooldown indexado por nó (não por posição na allowlist).

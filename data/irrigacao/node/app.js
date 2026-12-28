@@ -573,11 +573,13 @@ $("sis-restore-btn").onclick = async () => {
 };
 $("sis-reboot-btn").onclick = () => confirmBox("sis-reset-confirm", "O nó fica fora do ar por alguns segundos. Reiniciar agora?", "Reiniciar", async () => {
   const r = await cmd($("sis-reboot-btn"), "Reiniciando o nó.", "O nó não reiniciou", "/api/node/node/reboot");
-  if (r.ok) sisNote("sis-note", "Reiniciando. Reconecte ao Wi-Fi do nó em cerca de 10 s.");
+  if (r.ok) sisNote("sis-note", r.body.closing ? `Fechando bombas e válvulas antes de reiniciar (até ${r.body.maxS} s). Não desligue o gateway.`
+    : "Reiniciando. Reconecte ao Wi-Fi do nó em cerca de 10 s.");
 }, true);
 $("sis-reset-btn").onclick = () => confirmBox("sis-reset-confirm", "Apaga o papel do nó, o vínculo com o gateway, o Wi-Fi, o fuso horário, as estações, zonas, programas e regras, e o registro de eventos. A chave da rede volta à de fábrica. Só ficam os pinos da placa e o número do nó. O nó volta ao assistente de 1º acesso. Não dá para desfazer.", "Apagar tudo", async () => {
   const r = await cmd($("sis-reset-btn"), "Reset de fábrica iniciado.", "O reset não foi feito", "/api/node/node/reset");
-  if (r.ok) sisNote("sis-note", "Configuração apagada. O nó está reiniciando; reconecte ao Wi-Fi dele para configurar de novo.");
+  if (r.ok) sisNote("sis-note", r.body.closing ? `Fechando bombas e válvulas antes de apagar (até ${r.body.maxS} s). Não desligue o gateway: sem energia agora, o reset é cancelado. Depois, reconecte ao Wi-Fi dele para configurar de novo.`
+    : "Configuração apagada. O nó está reiniciando; reconecte ao Wi-Fi dele para configurar de novo.");
 });
 
 // ── Assistente de 1º acesso ─────────────────────────────────────────────────

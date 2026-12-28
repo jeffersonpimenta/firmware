@@ -79,6 +79,29 @@ static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::fun
     next();
 }
 
+// Gateway a fechar tudo para reiniciar: só leitura, e repetir o pedido de reset ou de reinício.
+static void restartGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
+{
+    const std::string method = req->getMethod(), path = req->getRequestString();
+    if (irrigationModule && irrigationModule->gwRestarting() && method != "GET" && method != "OPTIONS" &&
+        path != "/api/node/node/reset" && path != "/api/node/node/reboot") {
+        res->setStatusText("Service Unavailable");
+        sendJson(res, "{\"ok\":false,\"errors\":[\"o gateway está fechando as válvulas para reiniciar: aguarde\"]}", 503);
+        return;
+    }
+    next();
+}
+
+// Resposta a reset e reinício: closing = o gateway ainda vai fechar bombas e válvulas, até maxS segundos.
+static void sendRestarting(HTTPResponse *res)
+{
+    char out[64];
+    const bool closing = irrigationModule->gwIsGateway() && irrigationModule->gwNeedsClosing();
+    snprintf(out, sizeof(out), "{\"ok\":true,\"reboot\":true,\"closing\":%s,\"maxS\":%u}", closing ? "true" : "false",
+             closing ? (unsigned)(RestartSequence::LIMIT_MS / 1000) : 0u);
+    sendJson(res, out);
+}
+
 static void hNode(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
@@ -433,7 +456,7 @@ static void hNodeReboot(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!irrigationModule) { res->setStatusCode(404); return; }
-    sendJson(res, "{\"ok\":true,\"reboot\":true}"); // responde antes do reboot
+    sendRestarting(res); // responde antes do reboot
     irrigationModule->portalReboot();
 }
 
@@ -441,7 +464,7 @@ static void hNodeReset(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!irrigationModule) { res->setStatusCode(404); return; }
-    sendJson(res, "{\"ok\":true,\"reboot\":true}"); // responde antes do reboot
+    sendRestarting(res); // responde antes do reboot
     irrigationModule->portalFactoryReset();
 }
 
@@ -610,6 +633,7 @@ void registerIrrigationPortalHandlers(HTTPServer *server)
 {
     server->addMiddleware(&boundedBodyMiddleware); // vale para todas as rotas deste servidor
     server->addMiddleware(&requestGuardMiddleware); // depois: a de cima ainda esvazia o corpo do pedido recusado
+    server->addMiddleware(&restartGuardMiddleware);
     server->registerNode(new ResourceNode("/api/node/provision", "POST", &hProvision));
     server->registerNode(new ResourceNode("/api/node/node", "GET", &hNode));
     server->registerNode(new ResourceNode("/api/node/node/backup", "GET", &hNodeBackup));
