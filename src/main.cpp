@@ -1224,7 +1224,7 @@ void setup()
     webServerThread = new WebServerThread();
 #endif
 
-#ifdef ARCH_PORTDUINO
+#if defined(ARCH_PORTDUINO) && !defined(IRRIGATION_SIM)
 #if __has_include(<ulfius.h>)
     if (portduino_config.webserverport != -1) {
         piwebServerThread = new PiWebServerThread();

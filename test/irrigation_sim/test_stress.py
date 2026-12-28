@@ -1,0 +1,198 @@
+"""Bad radio, power cuts, bursts and hostile requests. farm.check() watches the safety rules at every step."""
+import json
+import os
+import random
+
+import pytest
+from farm import DIN, STEP_US, US
+from test_smoke import GROUP, command, gw_of, pump_farm
+
+pytestmark = pytest.mark.stress
+
+
+def settle_closed(farm, stations, timeout):
+    """After everything calms down, all outputs must be off."""
+    farm.loss = farm.duplicate = 0.0
+    farm.out_of_range.clear()
+    farm.until(lambda: not any(any(s.valve_open) or any(s.gpo) for s in stations), timeout, "every output to turn off", poll=5)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_pump_group_over_a_bad_radio(make_farm, seed):
+    farm, gw, st, pump = pump_farm(make_farm)
+    farm.rng = random.Random(seed)
+    farm.loss, farm.duplicate = 0.35, 0.2
+    for _ in range(4):
+        gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "abrir", "durationS": 180})
+        farm.run(farm.rng.randint(5, 150))
+        gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "fechar"})
+        farm.run(farm.rng.randint(5, 60))
+    settle_closed(farm, farm.nodes, 900)
+
+
+@pytest.mark.parametrize("victim", ["gw", "st1"])
+def test_power_cuts_during_a_pump_cycle(make_farm, victim):
+    farm, gw, st, pump = pump_farm(make_farm)
+    node = gw if victim == "gw" else st
+    for delay in (1, 6, 12, 25, 45):
+        gw.http("POST", "/api/gateway/groups/command", {"id": 1, "acao": "abrir", "durationS": 120})
+        farm.run(delay)
+        node.power_off()
+        farm.run(3)
+        node.power_on()
+        farm.run(45)
+        assert node.http("GET", "/api/node/node")[1]["provisioned"] is True
+    settle_closed(farm, farm.nodes, 600)
+    print(f"longest pump run against closed valves: {farm.longest_dry_s:.1f} s")
+
+
+def test_pump_stops_when_the_valve_station_goes_silent(make_farm):
+    farm, gw, st, pump = pump_farm(make_farm)
+    gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "abrir", "durationS": 300})
+    farm.until(lambda: gw.gpo[0], 120, "the pump to start")
+    farm.out_of_range |= {("st1", "gw"), ("gw", "st1")}
+    settle = farm.now + 400 * US
+    farm.until(lambda: not gw.gpo[0], 400, "the pump to stop", poll=1)
+    assert farm.now <= settle
+
+
+@pytest.mark.parametrize("node_name", ["gw", "st1"])
+def test_power_cut_inside_a_file_write(make_farm, node_name):
+    """Whatever write the cut hits, the node comes back paired and with its tables."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    node = gw if node_name == "gw" else st
+    farm.zone(gw, 1, st)
+    farm.run(30)
+    cuts = 0
+    for n in range(1, 13):
+        node.cut_after_writes(n)
+        farm.run(1)
+        if node is gw:
+            node.post(farm.now, "H", "POST /api/gateway/zones " + json.dumps(
+                {"id": 2, "name": f"C{n}", "node": st.num, "tipo": 0, "index": 1, "maxMin": 30, "padraoMin": 5}).encode().hex())
+        else:
+            node.post(farm.now, "H", "POST /api/node/node/restore " + json.dumps({"hbMinutes": 10 + n}).encode().hex())
+        farm.run(4)
+        cuts += not node.alive
+        node.power_off()  # when it did not get to the n-th write
+        node.power_on()
+        farm.run(15)
+        state = node.ok("GET", "/api/node/node")
+        assert state["provisioned"] and not state["safeMode"], f"cut at write {n}: {state}"
+        if node is gw:
+            assert 1 in [z["id"] for z in gw.ok("GET", "/api/gateway/zones")], f"cut at write {n} lost the zones"
+        else:
+            assert state["boundGateway"] == gw.num, f"cut at write {n} lost the pairing"
+    assert cuts >= 3, "the request does not write enough for this test to mean anything"
+    command(farm, "open", 1, 60)
+    farm.until(lambda: st.valve_open[0], 60, "the farm to work after the cuts")
+
+
+def test_burst_of_commands_and_buttons(make_farm):
+    farm = make_farm(2)
+    gw, a, b = farm.nodes
+    for zid, (node, index) in enumerate([(a, 0), (a, 1), (b, 0), (b, 1)], 1):
+        farm.zone(gw, zid, node, index)
+    gw.ok("POST", "/api/gateway/acionamento/entrada", {"node": a.num, "i": 0, "mode": 3, "invertido": True, "targetZoneId": 3})
+    farm.run(60)
+    rng = farm.rng
+    for _ in range(150):
+        gw.post(farm.now, "H", "POST /api/gateway/command " + json.dumps(
+            {"kind": rng.choice(["open", "open", "close", "pulse"]), "zoneId": rng.randint(1, 4), "durationS": 60}).encode().hex())
+        if rng.random() < 0.3:
+            a.din(0, rng.random() < 0.5)
+        farm.run(rng.random())
+    a.din(0, False)
+    farm.run(30)
+    settle_closed(farm, farm.nodes, 800)  # the button opens its zone for ten minutes
+    farm.run(120)  # the per-minute command limit of the stations expires
+    command(farm, "open", 1, 60)
+    farm.until(lambda: a.valve_open[0], 40, "a normal command after the burst")
+
+
+def test_hostile_requests_do_not_crash(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    routes = []
+    here = os.path.join("/src", "src", "modules", "irrigation")
+    for name in ("IrrigationWebEndpoints.cpp", "IrrigationPortalEndpoints.cpp", "ServicePortalEndpoints.cpp"):
+        with open(os.path.join(here, name), encoding="utf-8") as f:
+            text = f.read()
+        parts = text.split('"/api/')[1:]
+        for p in parts:
+            url = "/api/" + p.split('"', 1)[0]
+            if '"GET"' in p[:120]:
+                routes.append(("GET", url))
+            elif '"POST"' in p[:120]:
+                routes.append(("POST", url))
+    routes = sorted({r for r in routes if not any(w in r[1] for w in ("reset", "reboot", "provision", "stations/delete"))})
+    assert len(routes) > 50
+    bodies = [b"", b"{", b"[]", b'{"id":-1}', b'{"id":99999999999999999999,"zonas":[', b'{"name":"' + b"\xc3" * 300 + b'"}',
+              b'{"steps":[{"zoneId":1' + b"," * 2000, b"\x00" * 100, b"9" * 5000, json.dumps(GROUP).encode()]
+    for node in (gw, st):
+        for method, url in routes:
+            for body in [None] if method == "GET" else bodies:
+                status, _ = node.http(method, url, body)
+                assert status in (200, 202, 400, 401, 403, 404, 409, 413, 500, 503), (url, body, status)
+    farm.run(30)
+
+
+def test_full_farm_of_stations(make_farm):
+    farm = make_farm(8, seed=5)
+    gw, stations = farm.nodes[0], farm.nodes[1:]
+    for i, st in enumerate(stations):
+        farm.zone(gw, i + 1, st)
+    farm.run(60)
+    farm.loss = 0.1
+    for i in range(len(stations)):
+        assert command(farm, "open", i + 1, 600)[0] == 200
+        farm.run(8)
+    farm.until(lambda: all(s.valve_open[0] for s in stations), 120, "every valve to open", poll=2)
+    command(farm, "close_all")
+    settle_closed(farm, stations, 300)
+
+
+def test_clock_wrap(make_farm):
+    """millis() passes 2^32 (49.7 days) in the middle of a cycle."""
+    farm = make_farm(1, millis=2**32 - 420_000)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.limits[("st1", "valve", 0)] = 62
+    wrapped = False
+    for _ in range(12):
+        command(farm, "open", 1, 60)
+        farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+        farm.until(lambda: not st.valve_open[0], 70, "the timer to close it")
+        farm.run(5)
+        wrapped = st.stat()["millis"] < 2**31 and gw.stat()["millis"] < 2**31
+        if wrapped:
+            break
+    assert wrapped
+    command(farm, "open", 1, 60)
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open after the wrap")
+
+
+def test_low_battery_refuses_to_open(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    st.battery(900)
+    farm.run(30)
+    command(farm, "open", 1, 60)
+    farm.run(30)
+    assert not st.valve_open[0]
+
+
+def test_unpaired_station_cannot_command(make_farm):
+    """A second farm with the same factory key must not move this one."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    other = farm.add("gw2")
+    farm.run(8)
+    farm.provision(other, 1)
+    farm.zone(other, 1, st)
+    other.http("POST", "/api/gateway/command", {"kind": "open", "zoneId": 1, "durationS": 60})
+    farm.run(60)
+    assert not st.valve_open[0], "a foreign gateway opened the valve"

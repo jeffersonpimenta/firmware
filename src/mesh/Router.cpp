@@ -1170,7 +1170,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 {
     // First, only PKC encrypt packets we are originating
     return isFromUs(p) &&
-#if ARCH_PORTDUINO
+#if ARCH_PORTDUINO && !defined(IRRIGATION_SIM)
            // Sim radio via the cli flag skips PKC
            !portduino_config.force_simradio &&
 #endif
@@ -1219,7 +1219,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 static bool ackNeedsPkcFallback(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
 {
     return isFromUs(p) &&
-#if ARCH_PORTDUINO
+#if ARCH_PORTDUINO && !defined(IRRIGATION_SIM)
            !portduino_config.force_simradio &&
 #endif
            !owner.is_licensed && config.security.private_key.size == 32 && haveDestKey && !isBroadcast(p->to) &&

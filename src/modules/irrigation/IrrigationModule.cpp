@@ -97,7 +97,7 @@ namespace
 struct ArduinoSensorReader : ISensorReader {
     uint16_t readAdc(int8_t pin) override
     {
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         return (uint16_t)analogRead(pin);
 #else
         (void)pin;
@@ -106,7 +106,7 @@ struct ArduinoSensorReader : ISensorReader {
     }
     bool readLevel(int8_t pin) override
     {
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         return digitalRead(pin) != 0;
 #else
         (void)pin;
@@ -133,7 +133,7 @@ static IrrigationSettings loadIrrigationSettingsOrDefault()
     return s;
 }
 
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
 static portMUX_TYPE valvePulseMux = portMUX_INITIALIZER_UNLOCKED;
 #endif
 
@@ -143,7 +143,7 @@ void GpioValveDriver::configure(const IrrigationSettings &s)
     memcpy(pinsA, s.pinsHbridgeA, sizeof(pinsA));
     memcpy(pinsB, s.pinsHbridgeB, sizeof(pinsB));
     queue.setPulseMs(s.pulseMs);
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
     for (uint8_t i = 0; i < IrrigationSettings::MAX_VALVES; i++) {
         if (pinsA[i] >= 0) {
             pinMode(pinsA[i], OUTPUT);
@@ -155,7 +155,7 @@ void GpioValveDriver::configure(const IrrigationSettings &s)
         }
     }
 #endif
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     if (!timer) {
         esp_timer_create_args_t args = {};
         args.callback = [](void *self) { static_cast<GpioValveDriver *>(self)->advance(); };
@@ -174,13 +174,13 @@ void GpioValveDriver::pulse(uint8_t index, bool open)
         LOG_WARN("Valve %d has no %s pin mapped", index, open ? "open" : "close");
         return;
     }
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     portENTER_CRITICAL(&valvePulseMux);
     bool start = queue.request(index, open);
     portEXIT_CRITICAL(&valvePulseMux);
     if (start)
         advance();
-#elif !defined(ARCH_PORTDUINO)
+#elif IRRIGATION_GPIO
     if (queue.request(index, open))
         advance();
 #endif
@@ -192,9 +192,9 @@ void GpioValveDriver::drive(uint8_t valve, bool open, bool on)
     int8_t pin = open ? pinsA[valve] : pinsB[valve];
     if (pin < 0)
         return;
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     gpio_set_level((gpio_num_t)pin, on ? 1 : 0); // chamado dentro da seção crítica
-#elif !defined(ARCH_PORTDUINO)
+#elif IRRIGATION_GPIO
     digitalWrite(pin, on ? HIGH : LOW);
 #else
     (void)on;
@@ -203,7 +203,7 @@ void GpioValveDriver::drive(uint8_t valve, bool open, bool on)
 
 void GpioValveDriver::advance()
 {
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     for (;;) {
         portENTER_CRITICAL(&valvePulseMux);
         uint32_t ms = queue.step();
@@ -212,7 +212,7 @@ void GpioValveDriver::advance()
             return;
         delay(ms); // sem timer: nunca deixar a bobina energizada
     }
-#elif !defined(ARCH_PORTDUINO)
+#elif IRRIGATION_GPIO
     uint32_t ms;
     while ((ms = queue.step()) != 0)
         delay(ms);
@@ -221,7 +221,7 @@ void GpioValveDriver::advance()
 
 void GpioValveDriver::flush()
 {
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     while (queue.busy())
         delay(5);
 #endif
@@ -240,7 +240,7 @@ static uint8_t countGpos(const IrrigationSettings &s)
 void GpioGpoDriver::configure(const IrrigationSettings &s)
 {
     memcpy(pins, s.pinsGpo, sizeof(pins));
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
     for (uint8_t i = 0; i < IrrigationSettings::MAX_GPO; i++) {
         if (pins[i] >= 0) {
             pinMode(pins[i], OUTPUT);
@@ -257,13 +257,13 @@ void GpioGpoDriver::set(uint8_t index, bool on)
     int8_t pin = pins[index];
     if (pin < 0)
         return;
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
     digitalWrite(pin, on ? HIGH : LOW);
 #endif
     LOG_INFO("GPO %d %s", index, on ? "ON" : "OFF");
 }
 
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
 // GPIO34..39 do ESP32 clássico não têm pull-up interno: pedir INPUT_PULLUP neles faz o pinMode falhar.
 static void configureInput(int8_t pin, bool activeLow)
 {
@@ -277,7 +277,7 @@ static void configureInput(int8_t pin, bool activeLow)
 
 void IrrigationModule::configureInputPins()
 {
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++)
         if (settings.pinsDigitalIn[i] >= 0)
             configureInput(settings.pinsDigitalIn[i], (settings.digitalInActiveLow >> i) & 1);
@@ -287,7 +287,7 @@ void IrrigationModule::configureInputPins()
 void IrrigationModule::configureSensorPins()
 {
     configureInputPins();
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
     for (int8_t pin : settings.pinsRemoteLed)
         if (pin >= 0)
             pinMode(pin, OUTPUT);
@@ -313,7 +313,7 @@ void IrrigationModule::configureSensorPins()
 // ---------------------------------------------------------------------------
 // IrrigationUiThread — polls GPIO button at 25 ms, drives LED GPIO.
 // Also samples the digital inputs, so it always runs: at the module's 1 Hz tick short presses are lost.
-// In ARCH_PORTDUINO (native test environment) GPIO calls are compiled out.
+// Without IRRIGATION_GPIO (native tests) GPIO calls are compiled out.
 // Defined before the IrrigationModule constructor that calls `new` on it.
 // ---------------------------------------------------------------------------
 
@@ -323,7 +323,7 @@ class IrrigationUiThread : public concurrency::OSThread
     IrrigationUiThread(IrrigationModule *m, int8_t btnPin, int8_t ledPin)
         : OSThread("IrrigUi"), module(m), btn(btnPin), ledPin(ledPin)
     {
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         if (btn >= 0)
             configureInput(btn, true);
         if (ledPin >= 0)
@@ -335,7 +335,7 @@ class IrrigationUiThread : public concurrency::OSThread
     int32_t runOnce() override
     {
         bool pressed = false;
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         if (btn >= 0)
             pressed = (digitalRead(btn) == LOW);
 #endif
@@ -343,7 +343,7 @@ class IrrigationUiThread : public concurrency::OSThread
         if (ev != ButtonGestureDetector::Event::NONE)
             module->onButtonEvent(ev);
         module->pollInputs();
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         if (ledPin >= 0)
             digitalWrite(ledPin, module->ledOnNow() ? HIGH : LOW);
 #endif
@@ -979,6 +979,9 @@ void IrrigationModule::requestSettledHeartbeat()
 
 uint16_t IrrigationModule::batteryCentiV() const
 {
+#ifdef IRRIGATION_SIM
+    return irrigationSim::batteryCentiV();
+#endif
     if (powerStatus && powerStatus->getHasBattery())
         return powerStatus->getBatteryVoltageMv() / 10;
     return 0;
@@ -1218,7 +1221,7 @@ void IrrigationModule::pollInputs()
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
         if (settings.pinsDigitalIn[i] < 0 || settings.digitalInMode[i] == InputMode::OFF)
             continue;
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
         bool rawHigh = (digitalRead(settings.pinsDigitalIn[i]) == HIGH);
 #else
         bool rawHigh = false; // nativo: sem GPIO real
@@ -4274,6 +4277,8 @@ bool IrrigationModule::portalOtaArm(const IrrigationWeb::OtaArmReq &r)
     return true;
 }
 
+#endif // defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
+
 void IrrigationModule::portalReboot()
 {
     if (gwIsGateway()) { // o boot fecha as saídas locais e esquece os ciclos: parar antes, na ordem segura
@@ -4287,8 +4292,6 @@ void IrrigationModule::portalFactoryReset()
 {
     factoryReset(); // apaga credenciais + agenda reboot; boot seguinte cai no wizard
 }
-
-#endif // defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
 
 size_t IrrigationModule::gwBuildAlerts(char *buf, size_t cap)
 {
@@ -5703,7 +5706,7 @@ void IrrigationModule::applyLocalRemoteLeds(uint8_t states)
     for (uint8_t slot = 0; slot <= 1; slot++) {
         bool on = (states >> slot) & 1u;
         if (settings.pinsRemoteLed[slot] >= 0) {
-#ifndef ARCH_PORTDUINO
+#if IRRIGATION_GPIO
             digitalWrite((uint8_t)settings.pinsRemoteLed[slot], on ? HIGH : LOW);
 #endif
         }

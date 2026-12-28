@@ -69,6 +69,9 @@ bool portduinoWindowsPrimaryMac(uint8_t *dmac);
 #endif
 
 #include "platform/portduino/USBHal.h"
+#ifdef IRRIGATION_SIM
+#include "platform/portduino/irrigation_sim/IrrigationSim.h"
+#endif
 
 portduino_config_struct portduino_config;
 portduino_status_struct portduino_status;
@@ -570,6 +573,9 @@ void portduinoSetup()
         uint32_t seed = TCPPort;
         HardwareRNG::seed(seed);
         randomSeed(seed);
+#ifdef IRRIGATION_SIM
+        irrigationSim::setup();
+#endif
         return;
     }
 

@@ -35,6 +35,20 @@
 #if defined(ARCH_ESP32)
 #include <driver/gpio.h>
 #include <esp_timer.h>
+#elif defined(IRRIGATION_SIM)
+#include "platform/portduino/irrigation_sim/IrrigationSim.h"
+#endif
+
+// Pinos reais, ou os do simulador (test/irrigation_sim). Os testes nativos não têm nenhum dos dois.
+#if !defined(ARCH_PORTDUINO) || defined(IRRIGATION_SIM)
+#define IRRIGATION_GPIO 1
+#else
+#define IRRIGATION_GPIO 0
+#endif
+#if defined(ARCH_ESP32) || defined(IRRIGATION_SIM)
+#define IRRIGATION_PULSE_TIMER 1
+#else
+#define IRRIGATION_PULSE_TIMER 0
 #endif
 
 // Forward-decl da cola web (definida em IrrigationWebApi.h, incluída só no .cpp).
@@ -88,7 +102,7 @@ class GpioValveDriver : public IValveDriver, private IValveCoils
     int8_t pinsA[IrrigationSettings::MAX_VALVES];
     int8_t pinsB[IrrigationSettings::MAX_VALVES];
     ValvePulseQueue queue{*this};
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     esp_timer_handle_t timer = nullptr;
 #endif
     void drive(uint8_t valve, bool open, bool on) override;
