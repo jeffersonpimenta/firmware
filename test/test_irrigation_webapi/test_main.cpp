@@ -46,6 +46,28 @@ static void test_buildOverview_json()
     TEST_ASSERT_TRUE(contains(buf, "\"alertCount\":2"));
     TEST_ASSERT_TRUE(contains(buf, "\"pairingPending\":true"));
     TEST_ASSERT_TRUE(contains(buf, "\"pairingNodeId\":43981")); // 0xABCD
+    TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[]"));
+
+    c.removedCount = 2;
+    c.removedNodes[0] = 0xFFFFFFFE; // node numbers use all 32 bits
+    c.removedNodes[1] = 7;
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[4294967294,7]"));
+}
+
+// hOverview() uses a 768-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
+static void test_buildOverview_worstCaseFitsEndpointBuffer()
+{
+    OverviewCtx c = {};
+    c.hasRtc = c.pairingPending = false; // "false" is the longer literal
+    c.stationCount = c.alertCount = c.pairingSecondsLeft = 0xFFFF;
+    c.running = c.runningZoneId = c.openCount = 0xFF;
+    c.pairingNodeId = c.runningRemainS = c.nowEpoch = c.selfNode = 0xFFFFFFFF;
+    c.removedCount = 16;
+    for (uint32_t &node : c.removedNodes)
+        node = 0xFFFFFFFF;
+    char buf[768];
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
 }
 
 static void test_buildOverview_truncationReturnsZero()
@@ -2429,6 +2451,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_computeSync_states);
     RUN_TEST(test_buildOverview_json);
+    RUN_TEST(test_buildOverview_worstCaseFitsEndpointBuffer);
     RUN_TEST(test_buildOverview_truncationReturnsZero);
     RUN_TEST(test_overview_emits_self_node);
     RUN_TEST(test_buildAlerts_filtersAcked);

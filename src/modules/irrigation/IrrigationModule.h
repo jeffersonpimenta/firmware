@@ -41,6 +41,7 @@
 namespace IrrigationWeb
 {
 struct WebCommand;
+struct OverviewCtx;
 struct NodeStateCtx;
 struct PortalPulseReq;
 struct NetCommand;
@@ -123,6 +124,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwPairingPending() const;
     uint32_t gwPairingNode() const;
     uint16_t gwPairingSecondsLeft() const;
+    void gwFillRemoved(IrrigationWeb::OverviewCtx &c) const; // removidas que não confirmaram a saída
     // false = recusado, com o motivo em err (>= 96 bytes): saída presa a um ciclo de grupo, zona em uso, tabela cheia.
     bool gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap);
     bool gwApplyZoneDelete(uint8_t id, char *err, size_t errCap);
@@ -371,6 +373,16 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool sendRemoteTrigger(uint8_t i, uint8_t action, uint32_t seq);
     bool loadAllowlist();
     bool saveAllowlist();
+    // Saída de uma estação removida. Só entre o gateway e ela, cifrado com a chave do par: quem só tem a chave da
+    // rede não consegue apagar uma estação.
+    FarmLeaveTracker farmLeaves;     // gateway
+    FarmLeaveChallenge farmLeaveAsk; // estação
+    bool farmLeaveDue = false;       // estação: apagar-se no próximo runOnce, fora da recepção do pacote
+    bool gwKnowsStation(uint32_t node) const { return allowlist.contains(node) || gateway.stations.byNode(node); }
+    void gwFarmLeaveTick();
+    bool saveFarmLeaves();
+    bool sendFarmLeave(uint32_t node, uint8_t kind, uint32_t nonce);
+    void handleFarmLeave(const meshtastic_MeshPacket &mp);
     bool loadGatewayState();
     bool saveGatewayState(); // persiste stations, zones, programs, mirror
     bool loadInterlocks();      // Fase 6b: carrega tabela de intertravamentos do flash

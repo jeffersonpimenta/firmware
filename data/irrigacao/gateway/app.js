@@ -655,6 +655,11 @@ function paintStations({ list, ov }) {
       <button class="btn solid big" data-pair>Aprovar pareamento</button>
     </div>`;
   }
+  const removed = arr(ov.removedUnconfirmed);
+  if (removed.length) {
+    html += `<div class="card full"><div class="name">Removidas sem confirmar a saída</div>
+      <div class="sub">${removed.map(nodeHex).join(', ')} · ainda têm a configuração e a chave da rede. O gateway repete o pedido até elas confirmarem.</div></div>`;
+  }
   html += list.map((s) => {
     const [cls, txt] = stationSyncLabel(s.sync);
     const chips = stationChips(s);
@@ -822,7 +827,7 @@ function drawSheet() {
     drawSheet();
   });
   tap('stEditSave', saveStation);
-  tap('stDelReq', (b) => ask(b, 'Remover esta estação? Esta ação não pode ser desfeita.', 'Remover', removeStation));
+  tap('stDelReq', (b) => ask(b, 'Remover esta estação? Ela volta à configuração de fábrica e terá de ser pareada de novo.', 'Remover', removeStation));
   tap('stPulse', runPulse);
   box.querySelectorAll('[data-f]').forEach((el) => (el.oninput = () => (sheet.draft[el.dataset.f] = el.value)));
   box.querySelectorAll('[data-out]').forEach((el) => (el.onclick = () => {

@@ -28,6 +28,7 @@
 #include "modules/irrigation/RemoteButtonEdge.h" // remoteToggleAction/resolveRemoteAction/FallbackRoute (free fns)
 #include "modules/irrigation/StagedFile.h"
 #include "sleep.h"
+#include <ErriezCRC32.h>
 #include <memory>
 #include <new>
 #include <string.h>
@@ -44,6 +45,8 @@ static constexpr uint8_t INTERLOCK_CLOSE_ATTEMPTS = 5;
 
 static const char *ALLOWLIST_PATH = "/prefs/irrigation-allow.dat";
 static const char *ALLOWLIST_TMP = "/prefs/irrigation-allow.tmp";
+static const char *GW_LEAVES_PATH = "/prefs/irrigation-leaves.dat"; // removidas que ainda não confirmaram a saída
+static const char *GW_LEAVES_TMP = "/prefs/irrigation-leaves.tmp";
 
 // Persistência do mini-log de auditoria (§8.9) — staged-write.
 static const char *AUDIT_LOG_PATH = "/prefs/irrigation_log.dat";
@@ -379,6 +382,10 @@ IrrigationModule::IrrigationModule()
     // Task 6, decisão §5: carrega state do gateway (zones, stations, programs, mirror).
     if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
         loadAllowlist();
+        {
+            uint8_t buf[FarmLeaveTracker::SERIALIZED_MAX];
+            farmLeaves.deserialize(buf, stagedFileLoad(GW_LEAVES_PATH, GW_LEAVES_TMP, buf, sizeof(buf)));
+        }
         loadGatewayState();
         loadInterlocks();            // Fase 6b: carrega regras de intertravamento salvas
         loadSensorNames();           // Fase 6b Task 18: carrega nomes de sensores salvos
@@ -595,6 +602,9 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         break;
     case MSG_REMOTE_LED:
         handleRemoteLed(mp, h);
+        break;
+    case MSG_FARM_LEAVE:
+        handleFarmLeave(mp);
         break;
     case MSG_CMD_MAINT:
         // Estação recebe janela de manutenção do tamper enviada pelo gateway (Fase 6b Task 15).
@@ -1269,6 +1279,11 @@ int32_t IrrigationModule::runOnce()
 {
     if (factoryResetDone)
         return 1000; // saídas já fechadas; só falta o reboot
+    if (farmLeaveDue) {
+        factoryReset();
+        rebootAtMsec = millis() + 6000; // dá tempo de o LEAVE_DONE ir ao ar
+        return 1000;
+    }
     logMemory();
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
     portalApLoop(millis());
@@ -1417,8 +1432,10 @@ int32_t IrrigationModule::runOnce()
     }
 
     if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO) {
-        if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY)
+        if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
             gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
+            gwFarmLeaveTick();
+        }
         refreshLedMode();
         return 1000; // Task 6: cadência de 1 s (substitui 60 s/1 s condicional anterior)
     }
@@ -1659,7 +1676,8 @@ void IrrigationModule::eraseFarmFiles()
         GW_REMOTE_TMP,      GW_GRUPOS_PATH,     GW_GRUPOS_TMP,     GW_ZONES_PATH,        GW_ZONES_TMP,
         GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP,  GW_STATIONS_PATH,  GW_STATIONS_TMP,      GW_SENSORNAMES_PATH,
         GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
-        ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH};
+        ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH,
+        GW_LEAVES_PATH,     GW_LEAVES_TMP};
     for (const char *path : files) {
         concurrency::LockGuard g(spiLock);
         if (FSCom.exists(path))
@@ -3845,8 +3863,106 @@ bool IrrigationModule::gwRemoveStation(uint32_t node)
     for (size_t i = 0; i < _ledCacheCount; i++)
         if (_ledCache[i].node == node)
             _ledCache[i].node = 0; // se voltar, recebe o estado dos LEDs de novo
-    saveGatewayState();            // inclui as associações de botões
+    farmLeaves.add(node);
+    saveFarmLeaves();
+    saveGatewayState(); // inclui as associações de botões
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Saída de uma estação removida: ela apaga tudo da fazenda. É cooperativo: um nó adulterado pode ignorar o pedido e
+// continua com a chave da rede. REQUEST -> CHALLENGE -> CONFIRM -> DONE.
+// ---------------------------------------------------------------------------
+
+// O número do nó é o CRC da chave pública dele: recusa uma chave anunciada por outro nó.
+static bool keyBelongsToNode(const uint8_t *key, size_t size, uint32_t node)
+{
+    return size == 32 && crc32Buffer(key, 32) == node;
+}
+
+bool IrrigationModule::saveFarmLeaves()
+{
+    uint8_t buf[FarmLeaveTracker::SERIALIZED_MAX];
+    size_t n = farmLeaves.serialize(buf, sizeof(buf));
+    return flashWriter.save(GW_LEAVES_PATH, GW_LEAVES_TMP, buf, n);
+}
+
+void IrrigationModule::gwFillRemoved(IrrigationWeb::OverviewCtx &c) const
+{
+    constexpr size_t cap = sizeof(c.removedNodes) / sizeof(c.removedNodes[0]);
+    static_assert(cap >= FarmLeaveTracker::MAX, "OverviewCtx::removedNodes too small");
+    c.removedCount = (uint8_t)farmLeaves.count();
+    for (size_t i = 0; i < farmLeaves.count(); i++)
+        c.removedNodes[i] = farmLeaves.nodeAt(i);
+}
+
+void IrrigationModule::gwFarmLeaveTick()
+{
+    // Pareada de novo (ou voltou por importação): deixa de ser uma removida.
+    for (size_t i = farmLeaves.count(); i-- > 0;) {
+        if (gwKnowsStation(farmLeaves.nodeAt(i))) {
+            farmLeaves.remove(farmLeaves.nodeAt(i));
+            saveFarmLeaves();
+        }
+    }
+    if (uint32_t node = farmLeaves.takeDue(millis()))
+        sendFarmLeave(node, LEAVE_REQUEST, 0);
+}
+
+bool IrrigationModule::sendFarmLeave(uint32_t node, uint8_t kind, uint32_t nonce)
+{
+    meshtastic_NodeInfoLite_public_key_t key = {0, {0}};
+    if (!nodeDB->copyPublicKeyAuthoritative(node, key) || !keyBelongsToNode(key.bytes, key.size, node)) {
+        LOG_WARN("Irrigation: no public key for 0x%08x, leave message not sent", node);
+        return false;
+    }
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p)
+        return false;
+    p->decoded.payload.size =
+        (uint16_t)encodeFarmLeave(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, FarmLeave{kind, nonce});
+    if (!p->decoded.payload.size) {
+        packetPool.release(p);
+        return false;
+    }
+    p->pki_encrypted = true; // sem PKI o Router recusa o envio, em vez de usar a chave da rede
+    return txPacket(p);
+}
+
+void IrrigationModule::handleFarmLeave(const meshtastic_MeshPacket &mp)
+{
+    if (!mp.pki_encrypted || !keyBelongsToNode(mp.public_key.bytes, mp.public_key.size, mp.from)) {
+        LOG_WARN("Irrigation: unauthenticated leave message from 0x%08x ignored", mp.from);
+        return;
+    }
+    FarmLeave m;
+    if (!decodeFarmLeave(mp.decoded.payload.bytes, mp.decoded.payload.size, m))
+        return;
+
+    if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
+        if (!farmLeaves.contains(mp.from) || gwKnowsStation(mp.from))
+            return;
+        if (m.kind == LEAVE_CHALLENGE && probeLimiter.allow(millis())) {
+            sendFarmLeave(mp.from, LEAVE_CONFIRM, m.nonce);
+        } else if (m.kind == LEAVE_DONE) {
+            LOG_INFO("Irrigation: removed station 0x%08x reports it is erasing itself", mp.from);
+            farmLeaves.remove(mp.from);
+            saveFarmLeaves();
+        }
+        return;
+    }
+
+    if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO || settings.boundGateway == 0 ||
+        mp.from != settings.boundGateway)
+        return;
+    if (m.kind == LEAVE_REQUEST) {
+        const uint32_t rnd = ((uint32_t)random(0x10000) << 16) | (uint32_t)random(0x10000);
+        sendFarmLeave(mp.from, LEAVE_CHALLENGE, farmLeaveAsk.issue(rnd, millis()));
+    } else if (m.kind == LEAVE_CONFIRM && farmLeaveAsk.confirm(m.nonce, millis())) {
+        LOG_WARN("Irrigation: removed by gateway 0x%08x, erasing farm data", mp.from);
+        sendFarmLeave(mp.from, LEAVE_DONE, m.nonce); // antes do reset, que apaga a chave pública do gateway
+        farmLeaveDue = true;
+    }
 }
 
 bool IrrigationModule::gwStationPulse(const IrrigationWeb::StationPulseReq &r)
