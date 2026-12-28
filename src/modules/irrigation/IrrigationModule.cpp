@@ -1297,14 +1297,18 @@ void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
 void IrrigationModule::logMemory()
 {
 #if defined(ARCH_ESP32)
+#ifndef IRRIGATION_MEMORY_LOG_MS
+#define IRRIGATION_MEMORY_LOG_MS 3600000u
+#endif
     // Primeiro registro ~1 min após o boot, já com tudo alocado; depois de hora em hora.
-    if (Throttle::isWithinTimespanMs(lastMemLogMs, memLogged ? 3600000u : 60000u))
+    if (Throttle::isWithinTimespanMs(lastMemLogMs, memLogged ? IRRIGATION_MEMORY_LOG_MS : 60000u))
         return;
     lastMemLogMs = millis();
     memLogged = true;
     constexpr uint32_t CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    LOG_INFO("Irrigation memory: heap free=%u min=%u, loop stack min free=%u bytes", (unsigned)heap_caps_get_free_size(CAPS),
-             (unsigned)heap_caps_get_minimum_free_size(CAPS), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    LOG_INFO("Irrigation memory: heap free=%u min=%u largest=%u, loop stack min free=%u bytes",
+             (unsigned)heap_caps_get_free_size(CAPS), (unsigned)heap_caps_get_minimum_free_size(CAPS),
+             (unsigned)heap_caps_get_largest_free_block(CAPS), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
 #endif
 }
 

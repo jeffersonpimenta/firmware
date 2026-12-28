@@ -2,6 +2,7 @@
 import glob
 
 import pytest
+from board_soak import round_of_use, setup
 from farm import DIN, SENSOR
 
 pytestmark = pytest.mark.smoke
@@ -294,3 +295,16 @@ def test_station_from_an_older_firmware_moves_to_the_public_frequency(make_farm)
     farm.run(20)
     command(farm, "open", 1, 60)
     farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+
+
+def test_load_of_the_board_soak(make_farm):
+    """board_soak.py sends the same requests to a real board, where a wrong one would waste hours."""
+    farm = make_farm(0)
+    gw = gw_of(farm)
+    setup(gw.http, gw.ok("GET", "/api/gateway/overview")["selfNode"])
+    bad = []
+    for n in range(30):
+        bad += round_of_use(gw.http, n)
+        farm.run(20)
+    assert not bad
+    assert any(out == "gpo0" and on for _, _, out, on in farm.history), "the pump never ran"
