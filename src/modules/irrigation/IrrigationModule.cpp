@@ -3357,6 +3357,9 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
                    action ? (tipo == 1 ? AuditAction::GPO_ON : AuditAction::ABRIR)
                           : (tipo == 1 ? AuditAction::GPO_OFF : AuditAction::FECHAR),
                    index, reason == REASON_NONE ? AuditResult::OK : AuditResult::NACK, node);
+        // Alguém espera a resposta (painel, botão): recusa já, em vez de "enviado" seguido de alerta.
+        if (action == 1 && reason != REASON_NONE && (origin == AuditOrigin::PAINEL || origin == AuditOrigin::MODO_REMOTO))
+            return 0;
         uint32_t usedSeq = ++txSeq;
         // Enfileira ACK sintético (drenado no gwTick, após noteSent do motor de grupos).
         if (pendingLocalAckCount < sizeof(pendingLocalAck) / sizeof(pendingLocalAck[0]))
@@ -3740,10 +3743,29 @@ uint32_t IrrigationModule::gwSelfNode() const
     return nodeDB->getNodeNum();
 }
 
+bool IrrigationModule::gwOutputExists(uint32_t node, uint8_t tipo, uint8_t index) const
+{
+    IrrigationSettings cfg;
+    if (isLocalTarget(node, nodeDB->getNodeNum())) {
+        cfg = settings;
+    } else {
+        const StationEntry *e = gateway.stations.byNode(node);
+        if (!e || e->desiredEpoch == 0 || !migrateIrrigationSettings(e->blob, sizeof(e->blob), cfg))
+            return true; // config ainda desconhecida: quem decide é a estação
+    }
+    if (tipo == 1)
+        return index < IrrigationSettings::MAX_GPO && cfg.pinsGpo[index] >= 0;
+    return index < cfg.numValves && index < IrrigationSettings::MAX_VALVES && cfg.pinsHbridgeA[index] >= 0;
+}
+
 bool IrrigationModule::gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap)
 {
     const Zone *old = gateway.zones.byId(z.id);
     const bool moved = !old || old->node != z.node || old->tipo != z.tipo || old->index != z.index;
+    if (moved && !gwOutputExists(z.node, z.tipo, z.index)) {
+        snprintf(err, errCap, "esta placa não tem %s %u", z.tipo == 1 ? "o relé" : "a válvula", z.index + 1);
+        return false;
+    }
     if (old && moved) { // nome e limites podem mudar a qualquer hora; a saída, só fechada
         if (gateway.groupEngine.zoneBusy(gateway.groups, z.id)) {
             snprintf(err, errCap, "%s", ERR_GROUP_BUSY);
@@ -4638,6 +4660,22 @@ bool IrrigationModule::portalRunNetCommand(const IrrigationWeb::NetCommand &c)
     auditEvent(AuditOrigin::PORTAL_CAMPO, c.action == 1 ? AuditAction::ABRIR : AuditAction::FECHAR,
                c.zoneId, AuditResult::OK);
     return true;
+}
+
+uint8_t IrrigationModule::gwOwnSensors(IrrigationWeb::GwSensorItem *out, uint8_t cap) const
+{
+    IrrigationProto::SensorReading rs[IrrigationSettings::MAX_SENSORS];
+    const size_t n = sampler.readings(rs);
+    uint8_t count = 0;
+    for (size_t i = 0; i < n && count < cap; i++) {
+        const char *nm = gateway.sensorNames.get(nodeDB->getNodeNum(), rs[i].id);
+        IrrigationWeb::GwSensorItem &item = out[count++];
+        item.idx = rs[i].id;
+        item.tipo = rs[i].tipo;
+        item.valueCenti = rs[i].valueCenti;
+        item.name = nm ? nm : "";
+    }
+    return count;
 }
 
 void IrrigationModule::portalFillSensors(IrrigationWeb::PortalSensorsCtx &out) const

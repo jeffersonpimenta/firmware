@@ -59,6 +59,7 @@ struct OverviewCtx;
 struct NodeStateCtx;
 struct PortalPulseReq;
 struct NetCommand;
+struct GwSensorItem;
 struct PortalSensorsCtx;
 struct PortalGpoReq;
 struct PortalCoords;
@@ -135,6 +136,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     const char *gwNodeLabel() const; // owner.long_name ou "Gateway"
     const char *gwFarmName() const { return farmName; } // rótulo do painel; "" = sem nome
     uint32_t gwSelfNode() const;     // nodeDB->getNodeNum() — painel oferece "Gateway (local)" no form de zona
+    bool gwOutputExists(uint32_t node, uint8_t tipo, uint8_t index) const;     // saída com pino na placa do nó
+    uint8_t gwOwnSensors(IrrigationWeb::GwSensorItem *out, uint8_t cap) const; // sensores ligados ao próprio gateway
     // Fase 9: estado de pareamento pendente (§6) para o overview/painel.
     bool gwPairingPending() const;
     uint32_t gwPairingNode() const;

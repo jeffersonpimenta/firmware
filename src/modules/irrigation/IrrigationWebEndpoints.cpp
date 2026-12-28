@@ -454,7 +454,8 @@ static void hCommand(HTTPRequest *req, HTTPResponse *res)
     }
     if (!irrigationModule->gwRunCommand(cmd)) {
         sendJson(res,
-                 "{\"errors\":[\"comando recusado: zona inexistente, intertravamento ativo, limite de zonas abertas "
+                 "{\"errors\":[\"comando recusado: zona ou saída inexistente, bateria baixa, intertravamento ativo, limite de "
+                 "zonas abertas "
                  "atingido ou rádio indisponível\"]}",
                  400);
         return;
@@ -535,10 +536,18 @@ static void hSensorsGet(HTTPRequest *req, HTTPResponse *res)
     }
     const IrrigationGateway &g = irrigationModule->gwState();
 
-    GwStationSensors views[StationTelemetryCache::MAX];
+    GwStationSensors views[StationTelemetryCache::MAX + 1]; // + o próprio gateway
     size_t nViews = 0;
 
-    for (size_t i = 0; i < StationTelemetryCache::MAX && nViews < StationTelemetryCache::MAX; i++) {
+    GwStationSensors &own = views[0];
+    own.node = irrigationModule->gwSelfNode();
+    own.stationName = "Gateway (local)";
+    own.tamper = false;
+    own.count = irrigationModule->gwOwnSensors(own.itens, IrrigationProto::HB_MAX_SENSORS);
+    if (own.count)
+        nViews = 1;
+
+    for (size_t i = 0; i < StationTelemetryCache::MAX; i++) {
         const StationTelemetry *t = g.telemetry.entryAt(i);
         if (!t || !t->node)
             continue;

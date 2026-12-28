@@ -142,6 +142,46 @@ def test_sensor_interlock_closes_and_blocks(make_farm, since_sync_s):
     farm.until(lambda: st.valve_open[0], 30, "the valve to open once the sensor is back")
 
 
+def test_zone_on_an_output_the_board_lacks_is_refused(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    for node in (gw, st):
+        zone = {"id": 5, "name": "Teste", "node": node.num, "tipo": 0, "index": 7, "maxMin": 30, "padraoMin": 15}
+        status, body = gw.http("POST", "/api/gateway/zones", zone)
+        assert status != 200, node.name
+        assert "válvula 8" in str(body)
+    assert gw.ok("GET", "/api/gateway/zones") == []
+
+
+def test_local_valve_that_cannot_open_is_refused_at_once(make_farm):
+    """A zone kept by an older firmware on an output the board no longer has."""
+    farm = make_farm(0)
+    gw = farm.nodes[0]
+    farm.zone(gw, 1, gw, 1)
+    gw.ok("POST", "/api/node/node/restore", {"numValves": 1})
+    farm.run(30)
+    assert command(farm, "open", 1, 600)[0] != 200, "the panel says a refused command was accepted"
+    farm.run(30)
+    assert gw.ok("GET", "/api/gateway/overview")["alertCount"] == 0
+
+
+def test_gateway_lists_and_obeys_its_own_sensor(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    sensor_interlock(farm, gw, gw, [1], action=1)
+    gw.ok("POST", "/api/gateway/sensors/name", {"node": gw.num, "sensor": 0, "nome": "Boia"})
+    own = [s for s in gw.ok("GET", "/api/gateway/sensors") if s["node"] == gw.num]
+    assert [(i["idx"], i["tipo"], i["nome"]) for i in own[0]["sensores"]] == [(0, 0, "Boia")]
+    idle = own[0]["sensores"][0]["valor"]
+    assert command(farm, "open", 1, 600)[0] == 200
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+    gw.set_input(SENSOR[0], False)
+    farm.until(lambda: not st.valve_open[0], 60, "the gateway's own sensor to close the valve")
+    own = [s for s in gw.ok("GET", "/api/gateway/sensors") if s["node"] == gw.num]
+    assert own[0]["sensores"][0]["valor"] != idle
+
+
 def test_button_does_not_say_ok_while_the_pump_is_blocked(make_farm):
     farm, gw, st, pump = pump_farm(make_farm)
     sensor_interlock(farm, gw, st, [3], action=1)
