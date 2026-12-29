@@ -1,0 +1,67 @@
+# Conexões por endereço de origem. Uma fazenda inteira pode sair por um IP só: daí a folga.
+limit_req_zone $binary_remote_addr zone=mqtt_novas:1m rate=30r/m;
+limit_conn_zone $binary_remote_addr zone=mqtt_abertas:1m;
+
+# Quem chega por outro nome ou só varrendo IPs não recebe nada.
+server {
+    listen 443 ssl@PADRAO_RECUSA@;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen 443 ssl@PADRAO_APP@;
+    server_name @NOMES@;
+    server_tokens off;
+
+    ssl_certificate /etc/letsencrypt/live/irrigacao/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/irrigacao/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:irrigacao:2m;
+    ssl_session_tickets off;
+
+    # A política de conteúdo completa vem na própria página do app; frame-ancestors só vale no cabeçalho.
+    add_header Content-Security-Policy "frame-ancestors 'none'" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Cross-Origin-Opener-Policy same-origin always;
+    # Sempre confere se há versão nova; sem mudança a resposta é um 304 vazio.
+    add_header Cache-Control no-cache always;
+
+    root /var/www/irrigacao;
+    index index.html;
+
+    location = /mqtt {
+        limit_req zone=mqtt_novas burst=20 nodelay;
+        limit_conn mqtt_abertas 40;
+        proxy_pass http://127.0.0.1:9001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr; # substitui o que o cliente mandou, para não poder ser forjado
+        proxy_read_timeout 300s; # acima do keepalive do app
+        proxy_send_timeout 300s;
+        proxy_buffering off;
+    }
+
+    location = /manifest.webmanifest {
+        default_type application/manifest+json;
+    }
+
+    location ~ /\. {
+        return 404;
+    }
+
+    location / {
+        if ($host ~ ^mqtt\.) {
+            return 404;
+        }
+        limit_except GET {
+            deny all;
+        }
+        try_files $uri $uri/ =404;
+    }
+}
