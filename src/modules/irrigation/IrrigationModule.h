@@ -15,6 +15,9 @@
 #include "modules/irrigation/IrrigationSettings.h"
 #include "modules/irrigation/LedPattern.h"
 #include "modules/irrigation/LittleFsProfileStore.h"
+#include "modules/irrigation/MqttConfig.h"
+#include "modules/irrigation/MqttPolicy.h"
+#include "modules/irrigation/MqttSummary.h"
 #include "modules/irrigation/LittleFsSegmentStore.h"
 #include "modules/irrigation/Pairing.h"
 #include "modules/irrigation/PortalSession.h"
@@ -45,11 +48,20 @@
 #else
 #define IRRIGATION_GPIO 0
 #endif
+// Acesso remoto: precisa da tabela de rotas do painel, que os testes nativos não compilam.
+// Nas placas ESP32 só há esp-mqtt onde o platformio.ini não o ignora: ver [irrigation_s3_psram].
+#if (defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER && __has_include(<mqtt_client.h>)) || defined(IRRIGATION_SIM)
+#define IRRIGATION_REMOTE 1
+#else
+#define IRRIGATION_REMOTE 0
+#endif
 #if defined(ARCH_ESP32) || defined(IRRIGATION_SIM)
 #define IRRIGATION_PULSE_TIMER 1
 #else
 #define IRRIGATION_PULSE_TIMER 0
 #endif
+
+class MqttGateway;
 
 // Forward-decl da cola web (definida em IrrigationWebApi.h, incluída só no .cpp).
 namespace IrrigationWeb
@@ -143,6 +155,24 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwPairingPending() const;
     uint32_t gwPairingNode() const;
     uint16_t gwPairingSecondsLeft() const;
+    // Acesso remoto (MQTT). A senha entra por gwApplyMqtt e nunca volta.
+    size_t gwBuildMqttStatus(char *buf, size_t cap) const;
+    const char *gwApplyMqtt(const char *json, size_t n); // nullptr = salvo e reconectando; senão o motivo
+    void gwFillSummary(MqttSummary &s) const;
+    void auditRemotePaused();
+    // Enquanto existe, o que o painel faria é auditado como App.
+    class RemoteScope
+    {
+      public:
+        RemoteScope(IrrigationModule &m, const MqttPolicy::Request &r);
+        ~RemoteScope();
+        void done(int status); // pedido aceito que não deixou registro próprio ganha um
+
+      private:
+        IrrigationModule &m;
+        const MqttPolicy::Request &r;
+    };
+    void gwFillOverview(IrrigationWeb::OverviewCtx &c) const;
     void gwFillRemoved(IrrigationWeb::OverviewCtx &c) const; // removidas que não confirmaram a saída
     // false = recusado, com o motivo em err (>= 96 bytes): saída presa a um ciclo de grupo, zona em uso, tabela cheia.
     bool gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap);
@@ -315,6 +345,21 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     FlashAuditRing auditFlash{auditFlashStore, 1024}; // 16 segmentos x 1024 registros
 
     FlashWriter flashWriter;
+    // Grava a tabela e, se o conteúdo mudou, sobe a versão que o app consulta (MqttSummary::rev).
+    bool saveTable(MqttSummary::Table t, const char *path, const char *tmp, const void *buf, size_t n);
+    uint16_t tableRev[MqttSummary::TABLES] = {0};
+    struct TableCrc {
+        const char *path = nullptr;
+        uint32_t crc = 0;
+    };
+    TableCrc tableCrc[8];
+    MqttConfig mqttConfig;
+    MqttGateway *mqtt = nullptr;
+    bool remoteActor = false, remoteAudited = false;
+    AuditOrigin actor(AuditOrigin o) const
+    {
+        return remoteActor && (o == AuditOrigin::PAINEL || o == AuditOrigin::MODO_REMOTO) ? AuditOrigin::APP : o;
+    }
     BatteryCutoff batteryCutoff;
     bool factoryResetDone = false; // reset feito, à espera do reboot: o módulo fica parado
     int persistAll(void *);

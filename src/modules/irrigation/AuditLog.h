@@ -9,7 +9,8 @@ enum class AuditOrigin : uint8_t {
     GRUPO_HIDRAULICO, // = 9 (append-only ABI; rótulo JS no 7b)
     NIVEL,            // = 10 (controle de nível por boia) — append-only
     CLIMA,            // = 11 (supressão por previsão meteorológica) — append-only
-    MODO_REMOTO       // = 12 (botoeira remota / toggle por botão de campo) — append-only
+    MODO_REMOTO,      // = 12 (botoeira remota / toggle por botão de campo) — append-only
+    APP               // = 13 (pedido vindo pelo acesso remoto) — append-only
 };
 // Valores são ABI persistida (log em flash) e contrato com os rótulos do JS (portal/app.js):
 // só APPEND no fim, nunca reordenar/remover. FACTORY_RESET (log é apagado no reset, não se
@@ -34,6 +35,7 @@ enum class AuditAction : uint8_t {
     CMD_SUPRIMIDO, // abertura suprimida por regra meteorológica (target = zoneId)
     OTA_ARM,       // entrou em modo atualização (OTA/BLE) pelo portal — para o app, força-fecha antes
     PEDIDO_PAREAR, // nó novo pediu para entrar na fazenda e espera a aprovação no painel
+    REMOTO_PAUSADO, // acesso remoto desligado por falta de memória; volta sozinho
 };
 enum class AuditResult : uint8_t { OK = 0, NACK, TIMEOUT };
 

@@ -2,10 +2,11 @@ const ROLE_ESTACAO = 0, ROLE_GATEWAY = 1, ROLE_REPETIDOR = 2, ROLE_SERVICO = 3;
 const ROLES = ["Estação", "Gateway", "Repetidor", "Serviço"];
 // Índices = enums persistidos do firmware (AuditOrigin / AuditAction / AuditResult / NackReason): só acrescentar no fim.
 const ORIGENS = ["Sistema", "Programa", "Painel", "Este portal", "Botão físico", "Entrada física", "Intertravamento",
-  "Limite de segurança", "Serviço", "Grupo hidráulico", "Nível", "Meteorologia", "Botoeira remota"];
+  "Limite de segurança", "Serviço", "Grupo hidráulico", "Nível", "Meteorologia", "Botoeira remota", "App"];
 const ACOES = ["Abrir", "Fechar", "Teste de pulso", "Ligar saída", "Desligar saída", "Parear", "Reset de fábrica",
   "Configuração alterada", "Entrou em modo seguro", "Saiu do modo seguro", "Violação", "Reinício", "Entrou em hibernação",
-  "Saiu da hibernação", "Comando rejeitado", "Acionamento", "Suspenso pela meteorologia", "Modo atualização"];
+  "Saiu da hibernação", "Comando rejeitado", "Acionamento", "Suspenso pela meteorologia", "Modo atualização",
+  "Pedido de pareamento", "Acesso remoto pausado (pouca memória)"];
 const RESULTADOS = ["", "recusado", "sem resposta"];
 const MOTIVOS = ["", "bateria baixa", "excesso de comandos", "saída inexistente", "não autorizado", "versão incompatível",
   "pedido inválido", "modo seguro", "dados corrompidos", "configuração grande demais", "fragmento inválido",

@@ -1,3 +1,4 @@
+#include "modules/irrigation/MqttGateway.h"
 #include "modules/irrigation/IrrigationModule.h"
 #include "FSCommon.h"
 #include "airtime.h"
@@ -53,6 +54,16 @@ static_assert(MAX_RX_TOPHONE >= 32 && WARM_NODE_COUNT >= 2000 && MAX_SATELLITE_N
 extern "C" bool testSPIRAM(void)
 {
     return false;
+}
+#endif
+
+#ifdef IRRIGATION_BENCH_PSRAM_KB
+// First thing in setup(): takes the PSRAM that the board of the farm does not have, counting what is already in use.
+void earlyInitVariant()
+{
+    const size_t total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM), keep = IRRIGATION_BENCH_PSRAM_KB * 1024;
+    if (total > keep)
+        heap_caps_malloc(total - keep, MALLOC_CAP_SPIRAM); // never freed
 }
 #endif
 
@@ -154,6 +165,8 @@ static const char *GW_LEAVES_PATH = "/prefs/irrigation-leaves.dat"; // removidas
 static const char *GW_LEAVES_TMP = "/prefs/irrigation-leaves.tmp";
 static const char *GW_FARM_PATH = "/prefs/irrigation-farm.dat"; // nome da fazenda, só para o painel
 static const char *GW_FARM_TMP = "/prefs/irrigation-farm.tmp";
+static const char *GW_MQTT_PATH = "/prefs/irrigation-mqtt.dat"; // tem a senha: fora do backup e apagado no reset
+static const char *GW_MQTT_TMP = "/prefs/irrigation-mqtt.tmp";
 
 // Persistência do mini-log de auditoria (§8.9) — staged-write.
 static const char *AUDIT_LOG_PATH = "/prefs/irrigation_log.dat";
@@ -510,6 +523,14 @@ IrrigationModule::IrrigationModule()
         if (stagedFileLoad(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)) != sizeof(farmName))
             farmName[0] = '\0';
         farmName[sizeof(farmName) - 1] = '\0';
+#if IRRIGATION_REMOTE
+        {
+            uint8_t buf[MqttConfig::SERIALIZED];
+            mqttConfig.deserialize(buf, stagedFileLoad(GW_MQTT_PATH, GW_MQTT_TMP, buf, sizeof(buf)));
+            mqtt = new MqttGateway(this);
+            mqtt->configure(mqttConfig);
+        }
+#endif
         loadGatewayState();
         loadInterlocks();            // Fase 6b: carrega regras de intertravamento salvas
         loadSensorNames();           // Fase 6b Task 18: carrega nomes de sensores salvos
@@ -1920,7 +1941,7 @@ void IrrigationModule::eraseFarmFiles()
         GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
         ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH,
         GW_LEAVES_PATH,     GW_LEAVES_TMP,      GW_FARM_PATH,      GW_FARM_TMP,          RXSEQ_PATH,
-        RXSEQ_TMP};
+        RXSEQ_TMP,          GW_MQTT_PATH,       GW_MQTT_TMP};
     for (const char *path : files) {
         concurrency::LockGuard g(spiLock);
         if (FSCom.exists(path))
@@ -2795,7 +2816,8 @@ void IrrigationModule::auditEvent(AuditOrigin o, AuditAction a, uint8_t target, 
 {
     AuditRecord r = {};
     computeLocalSecs(r.tsSecs); // 0 se sem RTC no momento (tolerado pela spec)
-    r.origin = (uint8_t)o;
+    r.origin = (uint8_t)actor(o);
+    remoteAudited |= r.origin == (uint8_t)AuditOrigin::APP;
     r.action = (uint8_t)a;
     r.target = target;
     r.result = (uint8_t)res;
@@ -2903,6 +2925,21 @@ bool IrrigationModule::loadGatewayState()
     return ok;
 }
 
+bool IrrigationModule::saveTable(MqttSummary::Table t, const char *path, const char *tmp, const void *buf, size_t n)
+{
+    const uint32_t crc = crc32((const uint8_t *)buf, n);
+    for (TableCrc &c : tableCrc) {
+        if (c.path && c.path != path)
+            continue;
+        if (!c.path || c.crc != crc)
+            tableRev[t]++;
+        c.path = path;
+        c.crc = crc;
+        break;
+    }
+    return flashWriter.save(path, tmp, buf, n);
+}
+
 bool IrrigationModule::saveGatewayState()
 {
     bool ok = true;
@@ -2913,15 +2950,15 @@ bool IrrigationModule::saveGatewayState()
         return false;
     {
         size_t n = gateway.stations.serialize(buf, StationRegistry::SERIALIZED_MAX);
-        ok &= flashWriter.save(GW_STATIONS_PATH, GW_STATIONS_TMP, buf, n);
+        ok &= saveTable(MqttSummary::EST, GW_STATIONS_PATH, GW_STATIONS_TMP, buf, n);
     }
     {
         size_t n = gateway.zones.serialize(buf, 6 + ZoneTable::MAX * 27);
-        ok &= flashWriter.save(GW_ZONES_PATH, GW_ZONES_TMP, buf, n);
+        ok &= saveTable(MqttSummary::ZONAS, GW_ZONES_PATH, GW_ZONES_TMP, buf, n);
     }
     {
         size_t n = gateway.scheduler.serialize(buf, ProgramScheduler::SERIALIZED_MAX);
-        ok &= flashWriter.save(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, n);
+        ok &= saveTable(MqttSummary::PROG, GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, n);
     }
     free(buf);
     ok &= saveRemoteButtons(); // Modo Remoto: persiste associações botoeira→saída
@@ -2945,7 +2982,7 @@ bool IrrigationModule::saveInterlocks()
 {
     uint8_t buf[6 + InterlockTable::MAX * 48];
     size_t n = gateway.interlocks.serialize(buf, sizeof(buf));
-    return flashWriter.save(GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP, buf, n);
+    return saveTable(MqttSummary::REGRAS, GW_INTERLOCKS_PATH, GW_INTERLOCKS_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -2987,7 +3024,7 @@ bool IrrigationModule::saveGroups()
 {
     uint8_t buf[6 + HydraulicGroupTable::MAX * 41 + 4];
     size_t n = gateway.groups.serialize(buf, sizeof(buf));
-    return flashWriter.save(GW_GRUPOS_PATH, GW_GRUPOS_TMP, buf, n);
+    return saveTable(MqttSummary::GRUPOS, GW_GRUPOS_PATH, GW_GRUPOS_TMP, buf, n);
 }
 
 // Persistência da tabela de controle de nível (arquivo separado). Espelha loadGroups/saveGroups.
@@ -3004,7 +3041,7 @@ bool IrrigationModule::saveLevels()
 {
     uint8_t buf[6 + LevelControlTable::MAX * sizeof(LevelRule) + 4];
     size_t n = gateway.levels.serialize(buf, sizeof(buf));
-    return flashWriter.save(GW_NIVEIS_PATH, GW_NIVEIS_TMP, buf, n);
+    return saveTable(MqttSummary::REGRAS, GW_NIVEIS_PATH, GW_NIVEIS_TMP, buf, n);
 }
 
 // Persistência de clima (config + regras). Espelha loadLevels/saveLevels.
@@ -3036,7 +3073,7 @@ bool IrrigationModule::saveWeatherRules()
 {
     uint8_t buf[4 + 2 + WeatherRuleTable::MAX * sizeof(WeatherRule) + 4];
     size_t n = gateway.weatherRules.serialize(buf, sizeof(buf));
-    return flashWriter.save(GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, buf, n);
+    return saveTable(MqttSummary::REGRAS, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP, buf, n);
 }
 
 // Gate de supressão climática: retorna veredito para a zona (OR zona-direta + grupo-dono).
@@ -3473,6 +3510,7 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
 {
     // Entrada que segue o nível renova o ABRIR a cada 60 s: só o que abre a zona entra no log.
     const bool renewal = origin == AuditOrigin::MODO_REMOTO && action == 1 && gwZoneIsOpen(zoneId);
+    origin = actor(origin); // aqui e não só no registro: a falta de resposta, mais tarde, também é do App
     if (action == 1 &&
         (restartSeq.active() || (origin != AuditOrigin::GRUPO_HIDRAULICO && gwGroupOwnsOutput(node, tipo, index)))) {
         auditEvent(origin, AuditAction::CMD_REJEITADO, zoneId, AuditResult::NACK, node);
@@ -3700,6 +3738,135 @@ const char *IrrigationModule::gwWeatherRefresh()
     if (!weatherClient.startPoll(gateway.weatherConfig))
         return "sem memória para a consulta agora: tente mais tarde";
     return nullptr;
+}
+
+// --- Acesso remoto (MQTT) ---
+size_t IrrigationModule::gwBuildMqttStatus(char *buf, size_t cap) const
+{
+#if IRRIGATION_REMOTE
+    static const char *const NAMES[] = {"desligado",      "sem_wifi",          "sem_hora",             "conectando",     "conectado",
+                                        "senha_recusada", "servidor_ausente", "certificado_invalido", "conexao_perdida", "sem_memoria"};
+    IrrigationWeb::JsonWriter w(buf, cap);
+    w.beginObject();
+    w.keyBool("ativo", mqttConfig.enabled);
+    w.keyStr("servidor", mqttConfig.host);
+    w.keyNum("porta", mqttConfig.port);
+    w.keyStr("usuario", mqttConfig.user);
+    w.keyBool("temSenha", mqttConfig.pass[0] != 0);
+    w.keyStr("estado", mqtt ? NAMES[(uint8_t)mqtt->connection().state()] : NAMES[0]);
+    w.keyNum("haS", mqtt ? mqtt->connection().stateSinceS() : 0);
+    w.endObject();
+    return w.done();
+#else
+    (void)buf;
+    (void)cap;
+    return 0;
+#endif
+}
+
+const char *IrrigationModule::gwApplyMqtt(const char *json, size_t n)
+{
+    MqttConfig c = mqttConfig;
+    if (const char *err = c.applyJson(json, n))
+        return err;
+    uint8_t buf[MqttConfig::SERIALIZED];
+    if (!flashWriter.save(GW_MQTT_PATH, GW_MQTT_TMP, buf, c.serialize(buf, sizeof(buf))))
+        return "não foi possível salvar a configuração";
+    mqttConfig = c;
+#if IRRIGATION_REMOTE
+    if (mqtt)
+        mqtt->configure(c);
+#endif
+    auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, AuditResult::OK);
+    return nullptr;
+}
+
+void IrrigationModule::auditRemotePaused()
+{
+    auditEvent(AuditOrigin::SISTEMA, AuditAction::REMOTO_PAUSADO, 0, AuditResult::OK);
+}
+
+void IrrigationModule::gwFillOverview(IrrigationWeb::OverviewCtx &c) const
+{
+    c = IrrigationWeb::OverviewCtx{};
+    const IrrigationGateway &g = gateway;
+    c.hasRtc = gwHasRtc();
+    c.stationCount = (uint16_t)g.stations.count();
+    c.running = g.scheduler.running() ? 1 : 0;
+    c.runningZoneId = g.scheduler.currentZone();
+    c.runningRemainS = g.scheduler.remainingS(gwLocalSecs());
+    ZoneLive live[ZoneTable::MAX];
+    c.openCount = gwFillZonesLive(live);
+    c.nowEpoch = getValidTime(RTCQualityDevice, false);
+    c.alertCount = gwUnackedAlertCount(); // pendentes (não o total do ring)
+    // Fase 9: estado de pareamento pendente (§6) — announce recebido com a janela fechada.
+    c.pairingPending = gwPairingPending();
+    c.pairingNodeId = gwPairingNode();
+    c.pairingSecondsLeft = gwPairingSecondsLeft();
+    c.selfNode = gwSelfNode();
+    c.farmName = gwFarmName();
+    c.self = IrrigationWeb::hardwareOf(settings);
+    gwFillRemoved(c);
+}
+
+void IrrigationModule::gwFillSummary(MqttSummary &s) const
+{
+    gwFillOverview(s.overview);
+    s.nowEpoch = s.overview.nowEpoch;
+    ZoneLive live[ZoneTable::MAX];
+    gwFillZonesLive(live);
+    s.zoneCount = 0;
+    for (size_t i = 0; i < gateway.zones.count(); i++)
+        if (const Zone *z = gateway.zones.zoneAt(i)) {
+            MqttSummary::ZoneItem &it = s.zones[s.zoneCount++];
+            it.id = z->id;
+            it.open = live[i].open;
+            it.remainS = live[i].remainS;
+        }
+    s.stationCount = 0;
+    const uint32_t nowMs = millis();
+    for (size_t i = 0; i < gateway.stations.count(); i++)
+        if (const StationEntry *e = gateway.stations.nodeAt(i)) {
+            const StationTelemetry *tel = gateway.telemetry.byNode(e->node);
+            const uint32_t heard = gateway.monitor.lastHeardMs(e->node);
+            MqttSummary::StationItem &it = s.stations[s.stationCount++];
+            it.node = e->node;
+            it.heard = heard != 0;
+            it.secs = heard ? (nowMs - heard) / 1000 : 0;
+            it.vbatCentiV = tel ? tel->vbatCentiV : 0;
+        }
+    memcpy(s.rev, tableRev, sizeof(s.rev));
+}
+
+IrrigationModule::RemoteScope::RemoteScope(IrrigationModule &m, const MqttPolicy::Request &r) : m(m), r(r)
+{
+    m.remoteActor = true;
+    m.remoteAudited = false;
+}
+
+IrrigationModule::RemoteScope::~RemoteScope()
+{
+    m.remoteActor = false;
+}
+
+void IrrigationModule::RemoteScope::done(int status)
+{
+    if (!r.post || status != 200 || m.remoteAudited)
+        return;
+    AuditAction a = AuditAction::CONFIG_EPOCH;
+    uint8_t target = 0;
+    if (strcmp(r.route, "command") == 0) { // zona de grupo ou "fechar tudo": a abertura em si é registrada depois, pelo motor
+        IrrigationWeb::WebCommand c;
+        IrrigationWeb::parseCommand(r.body, r.bodyLen, c);
+        if (c.kind == IrrigationWeb::CmdKind::ACK_ALERT)
+            return;
+        const bool open = c.kind == IrrigationWeb::CmdKind::OPEN || c.kind == IrrigationWeb::CmdKind::PULSE_TEST;
+        a = open ? AuditAction::ABRIR : AuditAction::FECHAR;
+        target = c.zoneId;
+    } else if (strcmp(r.route, "weather/refresh") == 0) {
+        return;
+    }
+    m.auditEvent(AuditOrigin::APP, a, target, AuditResult::OK);
 }
 
 // --- Serviço do painel web (gateway). Ponte entre a cola HTTP (Task 10) e o estado do gateway. ---
@@ -5841,7 +6008,7 @@ bool IrrigationModule::saveRemoteButtons()
 {
     uint8_t buf[6 + RemoteButtonTable::MAX * 27];
     size_t n = gateway.remoteButtons.serialize(buf, sizeof(buf));
-    return flashWriter.save(GW_REMOTE_PATH, GW_REMOTE_TMP, buf, n);
+    return saveTable(MqttSummary::REGRAS, GW_REMOTE_PATH, GW_REMOTE_TMP, buf, n);
 }
 
 // ---------------------------------------------------------------------------

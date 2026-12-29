@@ -1,5 +1,6 @@
 #include "modules/irrigation/WeatherClient.h"
 #include "configuration.h" // LOG_*, ARCH_ESP32
+#include "modules/irrigation/TlsGate.h"
 #include "modules/irrigation/WeatherParse.h"
 
 #if defined(ARCH_ESP32)
@@ -140,6 +141,7 @@ void WeatherClient::taskMain(void *self)
 #if defined(ARCH_ESP32)
     WeatherClient *c = static_cast<WeatherClient *>(self);
     c->fetch(); // objetos locais destruídos antes do vTaskDelete, que não retorna
+    TlsGate::leave();
     c->state.store(State::DONE, std::memory_order_release);
     vTaskDelete(nullptr);
 #else
@@ -158,6 +160,10 @@ bool WeatherClient::startPoll(const WeatherConfig &cfg)
                  (unsigned)heap_caps_get_largest_free_block(caps));
         return false;
     }
+    if (!TlsGate::tryEnter()) { // o acesso remoto está a conectar: fica para um próximo tick
+        schedule.request();
+        return true;
+    }
     snprintf(path, sizeof(path),
              "/v1/forecast?latitude=%.5f&longitude=%.5f"
              "&current=temperature_2m,relative_humidity_2m,precipitation,wind_gusts_10m"
@@ -168,6 +174,7 @@ bool WeatherClient::startPoll(const WeatherConfig &cfg)
     state.store(State::RUNNING, std::memory_order_release);
     if (xTaskCreatePinnedToCore(taskMain, "weather", TASK_STACK, this, 1, nullptr, 0) != pdPASS) {
         state.store(State::IDLE, std::memory_order_release);
+        TlsGate::leave();
         LOG_WARN("Weather: could not start poll task");
         return false;
     }

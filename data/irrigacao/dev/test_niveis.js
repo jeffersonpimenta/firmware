@@ -78,6 +78,7 @@ const ad = { zones, stations, programs: [{ id: 4, startMinute: 390 }], self: 0xa
 const alvo = (origem, acao, v, node) => L.auditTarget({ origem, acao, alvo: v, node }, ad);
 const st0 = 0xa1b2c3d4;
 t(alvo(2, 1, 3, st0) === 'Pastagem' && alvo(2, 1, 3, ad.self) === 'válvula 4', 'alvo: painel fecha zona (rádio) ou válvula local');
+t(alvo(13, 0, 1, st0) === 'Horta' && alvo(13, 0, 1, 0) === '' && alvo(13, 0, 2, ad.self) === 'válvula 3', 'alvo: pedido do App');
 t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === '', 'alvo: grupo, ambíguo no gateway');
 t(alvo(6, 1, 1, st0) === 'Horta' && alvo(6, 1, 1, 0) === 'válvula 2', 'alvo: intertravamento por zona ou local');
 t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 4, st0) === '', 'alvo: rejeitado');

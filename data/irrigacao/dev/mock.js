@@ -550,6 +550,15 @@ let timeState = {
   manualSetAtMs: null,
 };
 
+// Espelha MqttConfig::applyJson() e gwBuildMqttStatus(): a senha nunca volta.
+const mqttState = { ativo: false, servidor: '', porta: 8883, usuario: '', senha: '', since: Date.now() };
+function mqttView() {
+  const { ativo, servidor, porta, usuario, senha, since } = mqttState;
+  const haS = Math.floor((Date.now() - since) / 1000);
+  const estado = !ativo ? 'desligado' : haS < 2 ? 'conectando' : 'conectado';
+  return { ativo, servidor, porta, usuario, temSenha: !!senha, estado, haS: estado === 'conectado' ? haS - 2 : haS };
+}
+
 // Espelha buildTimeStatus() do backend (IrrigationWebApi.cpp).
 function mockTimeStatus() {
   const nowEpoch =
@@ -747,6 +756,7 @@ window.fetch = async function (url, opts) {
 
   // GET
   if (path.startsWith('/time')) return mockResponse(mockTimeStatus());
+  if (path === '/mqtt') return mockResponse(mqttView());
   if (path.startsWith('/zones')) return mockResponse(zonesView());
   if (path.startsWith('/stations')) return mockResponse(STATE.stations);
   if (path.startsWith('/overview')) return mockResponse(overviewView());
@@ -922,8 +932,25 @@ function zoneInUse(id) {
 }
 
 const intIn = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+function mqttApply(b) {
+  const err = (m) => mockResponse({ errors: [m] }, 400);
+  if (typeof b.ativo !== 'boolean') return err('campo ativo ausente');
+  if (typeof b.servidor !== 'string') return err('servidor inválido');
+  if (typeof b.usuario !== 'string') return err('usuário inválido');
+  if (!intIn(b.porta, 1, 65535)) return err('porta inválida');
+  const ip = /^[\d.]+$/.test(b.servidor);
+  const okHost = ip ? /^\d{1,3}(\.\d{1,3}){3}$/.test(b.servidor) && b.servidor.split('.').every((n) => n <= 255) : /^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(b.servidor);
+  if ((b.ativo || b.servidor) && !okHost) return err('servidor inválido: só o nome, sem https:// nem barras');
+  if ((b.ativo || b.usuario) && !/^[a-z0-9_]{3,32}$/.test(b.usuario)) return err('usuário inválido: 3 a 32 letras minúsculas, números ou _');
+  const same = ['servidor', 'porta', 'usuario'].every((k) => b[k] === mqttState[k]);
+  const senha = b.senha || (same ? mqttState.senha : '');
+  if (b.ativo && !senha) return err('digite a senha');
+  Object.assign(mqttState, { ativo: b.ativo, servidor: b.servidor, porta: b.porta, usuario: b.usuario, senha, since: Date.now() });
+  return mockResponse(mqttView());
+}
 
 function handlePost(path, body) {
+  if (path === '/mqtt') return mqttApply(body);
   // Horário (relógio do gateway) — espelha hTimeSet/hTimezone/hTimeSync do backend.
   if (path === '/time/sync') {
     if (!wifiState.connectedSsid) return mockResponse({ ok: false, reason: 'sem WiFi' }, 409);

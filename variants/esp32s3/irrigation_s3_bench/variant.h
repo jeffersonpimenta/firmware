@@ -35,6 +35,19 @@
 
 #define IRRIGATION_MEMORY_LOG_MS 60000
 
+// The farm board is an ESP32-S3-WROOM-1-N16R2: leave the firmware its 2 MB of PSRAM, and its node limit of a 16 MB flash.
+#ifndef IRRIGATION_BENCH_NO_PSRAM
+#define IRRIGATION_BENCH_PSRAM_KB 2048
+#ifndef MAX_NUM_NODES
+#define MAX_NUM_NODES 250
+#endif
+#endif
+
+// Authority of the test MQTT server on the PC, never in git. Without it only public authorities are trusted.
+#if __has_include("bench_mqtt_ca.h")
+#include "bench_mqtt_ca.h"
+#endif
+
 #define USERPREFS_CONFIG_LORA_REGION meshtastic_Config_LoRaConfig_RegionCode_ANZ
 #define USERPREFS_LORACONFIG_USE_PRESET true
 #define USERPREFS_LORACONFIG_MODEM_PRESET meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST

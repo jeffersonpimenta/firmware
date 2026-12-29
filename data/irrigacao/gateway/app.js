@@ -309,7 +309,8 @@ async function post(path, body, okMsg) {
   const b = r.body || {};
   const ok = !!r.ok && b.ok !== false;
   const errors = ok ? [] : arr(b.errors).length ? b.errors : [b.reason || b.error || 'o gateway recusou (' + r.status + ')'];
-  toast(ok ? (typeof okMsg === 'function' ? okMsg(b) : okMsg) : 'Falha: ' + errors.join('; '), !ok);
+  // `aviso` só vem do aplicativo: o comando pode ter sido executado, não é uma falha.
+  toast(ok ? (typeof okMsg === 'function' ? okMsg(b) : okMsg) : b.aviso || 'Falha: ' + errors.join('; '), !ok);
   if (ok) Object.values(cache).forEach((c) => (c.at = 0)); // algo mudou: reler tudo
   return { ok, errors, live: g === gen };
 }
@@ -1199,10 +1200,10 @@ function programForm(p) {
 }
 
 // ===== Rótulos de auditoria — contrato com AuditLog.h (append-only; não reordenar) =====
-// AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12
-const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota'];
-// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17,PEDIDO_PAREAR=18
-const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização', 'Pedido de pareamento'];
+// AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12,APP=13
+const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota', 'App'];
+// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17,PEDIDO_PAREAR=18,REMOTO_PAUSADO=19
+const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização', 'Pedido de pareamento', 'Acesso remoto pausado (pouca memória)'];
 // AuditResult: OK=0,NACK=1,TIMEOUT=2
 const RESULTADOS_LABEL = ['OK', 'Recusado', 'Sem resposta'];
 
@@ -1773,6 +1774,7 @@ function auditTarget(r, d) {
   if (o === 9) return local ? '' : zone;
   if (o === 3) return a === 0 ? zone : v ? '' : valve;
   if (o === 2 && !node) return 'grupo ' + v;
+  if (o === 13 && !node) return ''; // pode ser zona ou grupo
   return local ? valve : known && v ? zone : '';
 }
 function paintLog(d) {
@@ -1822,6 +1824,7 @@ const MENU = [
   ['auditlog', 'Histórico de ações e eventos'],
   ['radio', 'Sinal de rádio das estações e cobertura'],
   ['wifi', 'Conectar o gateway a uma rede local'],
+  ['remoto', 'Controlar a fazenda de longe pelo aplicativo'],
   ['horario', 'Fonte da hora e fuso'],
   ['sistema', 'Backup, restauração e Bluetooth'],
 ];
@@ -2090,6 +2093,89 @@ async function paintWifi() {
   else wfRender({});
 }
 
+// ===== Acesso remoto (MQTT) =====
+// `estado` de /mqtt → [cor do chip, rótulo, o que fazer].
+const REMOTO_ESTADO = {
+  desligado: ['gray', 'Desligado', ''],
+  sem_wifi: ['amber', 'Sem Wi-Fi', 'O gateway precisa de uma rede Wi-Fi com internet (Mais › Rede Wi-Fi).'],
+  sem_hora: ['amber', 'Sem hora certa', 'Sem a hora certa não dá para conferir o certificado do servidor. Conecta sozinho quando a hora chegar.'],
+  conectando: ['amber', 'Conectando…', ''],
+  conectado: ['green', 'Conectado', ''],
+  senha_recusada: ['red', 'Senha recusada', 'O servidor não aceitou o usuário ou a senha.'],
+  servidor_ausente: ['red', 'Servidor não encontrado', 'Confira o endereço, a porta e a internet do gateway.'],
+  certificado_invalido: ['red', 'Certificado inválido', 'O certificado do servidor venceu ou é de outro endereço. O gateway não envia a senha.'],
+  conexao_perdida: ['amber', 'Conexão perdida', 'O gateway tenta de novo sozinho.'],
+  sem_memoria: ['red', 'Pausado por pouca memória', 'A irrigação continua. O gateway tenta de novo em 10 min.'],
+};
+// Endereço colado inteiro: tira wss:// e o que vem depois da barra.
+const cleanHost = (v) => String(v || '').trim().replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '');
+// Nome ou IPv4, como MqttConfig::validHost(). Devolve o erro ou ''.
+function hostError(h) {
+  if (/:.*:|[[\]]/.test(h)) return 'Servidor: IPv6 não é aceito. Use um nome ou um IP como 192.168.0.10.';
+  if (h.includes(':')) return 'Servidor: tire o ":" e o número do fim. A porta tem um campo próprio.';
+  if (/^[\d.]+$/.test(h)) return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) && h.split('.').every((n) => n <= 255) ? '' : 'Servidor: IP inválido. São 4 números de 0 a 255, como 192.168.0.10.';
+  return h.length < 64 && /^[a-z0-9][a-z0-9.-]*$/i.test(h) ? '' : 'Servidor: use só o nome ou o IP, sem espaços.';
+}
+const RAW = 'autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off"';
+const remotoBody = (r) => ({ ativo: !!r.ativo, servidor: cleanHost(r.servidor), porta: num(r.porta), usuario: String(r.usuario || '').trim() });
+
+function paintRemoto(r) {
+  const [cls, txt, tip] = REMOTO_ESTADO[r.estado] || ['gray', 'Estado desconhecido', ''];
+  const kv = (k, v) => `<div class="fp-kv"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+  const ready = r.servidor && r.usuario && r.temSenha;
+  const html = `<p class="screen-sub">Controla a fazenda de qualquer lugar, pelo aplicativo no celular. Sem internet, a irrigação e este painel continuam funcionando.</p>
+    <div class="card form">
+      <div class="mt-cardhdr"><h2 class="name">Conexão com o servidor</h2>${switchBtn('data-rmtog', 'Acesso remoto ligado', r.ativo)}</div>
+      <div role="status"><span class="chip ${cls}">${txt}${r.estado === 'conectado' ? ' ' + fmtSince(r.haS) : ''}</span>${tip ? `<div class="sub mt10">${tip}</div>` : ''}</div>
+    </div>
+    <div class="card form">
+      ${kv('Servidor', r.servidor ? esc(r.servidor) + ' · porta ' + num(r.porta) : '—')}${kv('Usuário', esc(r.usuario || '—'))}${kv('Senha', r.temSenha ? 'salva' : 'nenhuma')}
+      <button class="btn ${ready ? 'ghost sm' : 'solid big'}" data-rmcfg>${ready ? 'Alterar' : 'Configurar'}</button>
+    </div>`;
+  if (!put(html)) return;
+  on('[data-rmcfg]', () => remotoForm(data));
+  on('[data-rmtog]', () => {
+    if (!data.ativo && !ready) return remotoForm(data);
+    return run('/mqtt', { ...remotoBody(data), ativo: !data.ativo }, data.ativo ? 'Acesso remoto desligado.' : 'Acesso remoto ligado.');
+  });
+}
+
+function remotoForm(r) {
+  const old = remotoBody(r);
+  // Outro servidor, porta ou usuário: o gateway descarta a senha guardada.
+  const needsPass = (st) => {
+    const b = remotoBody(st);
+    return !r.temSenha || ['servidor', 'porta', 'usuario'].some((k) => b[k] !== old[k]);
+  };
+  const hint = (st) => (needsPass(st) ? (r.temSenha ? 'Digite a senha de novo: o servidor, a porta ou o usuário mudou.' : 'Digite a senha.') : 'Há uma senha salva. Deixe em branco para mantê-la.');
+  openForm({
+    back: 'Acesso remoto',
+    title: 'Configurar acesso remoto',
+    st: { ...old, porta: old.porta || 8883, ativo: r.ativo || !r.temSenha, senha: '' },
+    html: (st) => `<div class="card form">
+        ${togRow('data-tog="ativo"', 'Acesso remoto ligado', st.ativo)}
+        ${field('Servidor (nome ou IP)', 'servidor', st.servidor, RAW + ' inputmode="url" placeholder="Ex.: mqtt.minhafazenda.com.br"')}
+        ${field('Porta', 'porta', st.porta, numAttr(1, 65535))}
+        ${field('Usuário', 'usuario', st.usuario, RAW + ' maxlength="32"')}
+        ${field('Senha', 'senha', st.senha, 'type="password" autocomplete="new-password" data-maxb="64"')}
+        <div class="sub" id="rmHint">${hint(st)}</div>
+      </div>
+      <p class="screen-sub">Use o mesmo usuário e a mesma senha no aplicativo. Ao trocar a senha, mude primeiro aqui e depois em cada celular.</p>`,
+    wire: (draw, st) => on('[data-f]', () => ($('rmHint').textContent = hint(st)), 'input'),
+    check(st) {
+      const b = remotoBody(st);
+      const e = [];
+      if (b.ativo && !b.servidor) e.push('Informe o servidor.');
+      else if (b.servidor && hostError(b.servidor)) e.push(hostError(b.servidor));
+      if (!Number.isInteger(b.porta) || b.porta < 1 || b.porta > 65535) e.push('A porta deve ficar entre 1 e 65535.');
+      if ((b.ativo || b.usuario) && !/^[a-z0-9_]{3,32}$/.test(b.usuario)) e.push('Usuário: 3 a 32 letras minúsculas, números ou _.');
+      if (b.ativo && !st.senha && needsPass(st)) e.push('Digite a senha.');
+      return e;
+    },
+    save: (st) => ['/mqtt', { ...remotoBody(st), ...(st.senha ? { senha: st.senha } : {}) }, 'Acesso remoto salvo.'],
+  });
+}
+
 // ===== Horário =====
 const TZ_PRESETS = [
   ['Brasília / São Paulo', '<-03>3'],
@@ -2164,6 +2250,7 @@ const SCREENS = {
   auditlog: { sub: 'Registro de eventos', load: loadLog, paint: paintLog },
   radio: { sub: 'Sinal de rádio', load: loadRadio, paint: paintRadio, every: 3000, wide: 1 },
   wifi: { sub: 'Rede Wi-Fi', paint: paintWifi },
+  remoto: { sub: 'Acesso remoto', load: () => getJson('/mqtt'), paint: paintRemoto, every: 3000 },
   horario: { sub: 'Horário', load: loadHorario, paint: paintHorario },
   sistema: { sub: 'Sistema', paint: paintSistema },
 };
