@@ -1170,7 +1170,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 {
     // First, only PKC encrypt packets we are originating
     return isFromUs(p) &&
-#if ARCH_PORTDUINO
+#if ARCH_PORTDUINO && !defined(IRRIGATION_SIM)
            // Sim radio via the cli flag skips PKC
            !portduino_config.force_simradio &&
 #endif
@@ -1185,8 +1185,9 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && p->decoded.portnum != meshtastic_PortNum_NODEINFO_APP &&
            p->decoded.portnum != meshtastic_PortNum_ROUTING_APP && p->decoded.portnum != meshtastic_PortNum_POSITION_APP &&
 #ifdef CUSTOM_IRRIGATION
-           // Irrigation commands and acks use the channel PSK: a missing peer key must never drop them
-           p->decoded.portnum != meshtastic_PortNum_PRIVATE_APP &&
+           // Irrigation commands and acks use the channel PSK: a missing peer key must never drop them.
+           // PKC only when the sender asked for it (MSG_FARM_LEAVE).
+           (p->pki_encrypted || p->decoded.portnum != meshtastic_PortNum_PRIVATE_APP) &&
 #endif
            // We allow Key Verification messages to be sent without a known destination key, since the point of those messages is
            // to exchange keys. The first exchange (no usable key yet) falls through to channel encryption; the follow-on packet
@@ -1218,7 +1219,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 static bool ackNeedsPkcFallback(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
 {
     return isFromUs(p) &&
-#if ARCH_PORTDUINO
+#if ARCH_PORTDUINO && !defined(IRRIGATION_SIM)
            !portduino_config.force_simradio &&
 #endif
            !owner.is_licensed && config.security.private_key.size == 32 && haveDestKey && !isBroadcast(p->to) &&

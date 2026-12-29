@@ -333,11 +333,13 @@ ParseResult parseStationConfig(const char *json, size_t len, IrrigationSettings 
     Slice arr;
     if (IrrigationService::jsonMember(json, len, "sensores", arr)) {
         // A lista é a tabela inteira: o que não vier nela foi removido.
+        const uint8_t valvPumps = groupPumpMask(out, 0), gpoPumps = groupPumpMask(out, 1); // moram nos slots
         for (auto &se : out.sensores)
             se = IrrigationSettings::SensorSlot{};
         SensorCtx sc{out.sensores, 0, 0, true};
         if (!IrrigationService::jsonForEachArray(arr, &sc, sensorCb) || !sc.ok)
             r.fail("sensores: lista inválida, idx repetido ou mais de 4");
+        setGroupPumpMasks(out, valvPumps, gpoPumps);
     }
     if (IrrigationService::jsonMember(json, len, "localInterlocks", arr)) {
         for (auto &il : out.localInterlocks)

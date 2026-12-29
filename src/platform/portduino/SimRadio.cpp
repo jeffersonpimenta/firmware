@@ -1,6 +1,9 @@
 #include "SimRadio.h"
 #include "MeshService.h"
 #include "Router.h"
+#ifdef IRRIGATION_SIM
+#include "irrigation_sim/IrrigationSim.h"
+#endif
 
 SimRadio::SimRadio() : NotifiedWorkerThread("SimRadio")
 {
@@ -124,11 +127,17 @@ bool SimRadio::canSendImmediately()
 
 bool SimRadio::isActivelyReceiving()
 {
+#ifdef IRRIGATION_SIM
+    return irrigationSim::channelBusy();
+#endif
     return receivingPacket != nullptr;
 }
 
 bool SimRadio::isChannelActive()
 {
+#ifdef IRRIGATION_SIM
+    return irrigationSim::channelBusy();
+#endif
     return receivingPacket != nullptr;
 }
 
@@ -208,6 +217,11 @@ void SimRadio::startSend(meshtastic_MeshPacket *txp)
     printPacket("Start low level send", txp);
     isReceiving = false;
     size_t numbytes = beginSending(txp);
+#ifdef IRRIGATION_SIM
+    irrigationSim::transmit(reinterpret_cast<const uint8_t *>(&radioBuffer), numbytes, RadioInterface::getPacketTime(txp),
+                            getFreq());
+    return;
+#endif
     meshtastic_MeshPacket *p = packetPool.allocCopy(*txp);
     if (!p)
         return;
@@ -271,6 +285,41 @@ void SimRadio::startSend(meshtastic_MeshPacket *txp)
     service->sendToPhone(p); // Sending back to simulator
     service->loop();         // Process the send immediately
 }
+
+#ifdef IRRIGATION_SIM
+// Same fields as RadioLibInterface::handleReceiveInterrupt()
+void SimRadio::receiveFrame(const uint8_t *frame, size_t len, float snr, int32_t rssi)
+{
+    if (sendingPacket || len < sizeof(PacketHeader) || len > MAX_LORA_PAYLOAD_LEN)
+        return; // half duplex
+    PacketHeader h;
+    memcpy(&h, frame, sizeof(h));
+    if (h.from == 0)
+        return;
+    meshtastic_MeshPacket *mp = packetPool.allocZeroed();
+    if (!mp)
+        return;
+    mp->from = h.from;
+    mp->to = h.to;
+    mp->id = h.id;
+    mp->channel = h.channel;
+    mp->hop_limit = h.flags & PACKET_FLAGS_HOP_LIMIT_MASK;
+    mp->hop_start = (h.flags & PACKET_FLAGS_HOP_START_MASK) >> PACKET_FLAGS_HOP_START_SHIFT;
+    mp->want_ack = !!(h.flags & PACKET_FLAGS_WANT_ACK_MASK);
+    mp->via_mqtt = !!(h.flags & PACKET_FLAGS_VIA_MQTT_MASK);
+    mp->next_hop = mp->hop_start == 0 ? NO_NEXT_HOP_PREFERENCE : h.next_hop;
+    mp->relay_node = mp->hop_start == 0 ? NO_RELAY_NODE : h.relay_node;
+    mp->rx_snr = snr;
+    mp->rx_rssi = rssi;
+    mp->has_rx_rssi = true;
+    mp->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    mp->encrypted.size = len - sizeof(PacketHeader);
+    memcpy(mp->encrypted.bytes, frame + sizeof(PacketHeader), mp->encrypted.size);
+    rxGood++;
+    airTime->logAirtime(RX_LOG, RadioInterface::getPacketTime(mp, true));
+    deliverToReceiver(mp);
+}
+#endif
 
 // Simulates device received a packet via the LoRa chip
 void SimRadio::unpackAndReceive(meshtastic_MeshPacket &p)

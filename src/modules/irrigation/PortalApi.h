@@ -28,6 +28,9 @@ struct NodeStateCtx {
     uint32_t uptimeS = 0; // segundos desde o boot (millis()/1000)
     uint32_t nowEpoch = 0; // getValidTime local (0 = sem relógio) — display-only (fase 8b)
     bool hasTime = false;
+    int32_t gwHeardS = -1; // há quanto tempo ouviu o gateway; -1 = ainda não ouviu desde o boot
+    int8_t gwSnrQuarterDb = 0;
+    bool hasBle = false; // firmware com Bluetooth: sem ele o portal não oferece a janela nem a atualização
 };
 size_t buildNodeState(const NodeStateCtx &ctx, char *buf, size_t cap);
 
@@ -41,7 +44,7 @@ ParseResult parseValveClose(const char *json, size_t len, uint8_t &outValveId); 
 // --- Provisionamento de 1º boot (wizard de papel, §6) ---
 struct ProvisionReq {
     uint8_t role = 0;        // IrrigationRole 0..3
-    char farmName[13] = {0}; // opcional; vira o nome do canal quando role==GATEWAY
+    char farmName[24] = {0}; // opcional; rótulo do painel quando role==GATEWAY
     bool hasFarmName = false;
 };
 ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out);
@@ -134,7 +137,13 @@ struct WifiConnectReq {
 };
 ParseResult parseWifiConnect(const char *json, size_t len, WifiConnectReq &out);
 
-enum class WifiConnectState : uint8_t { Idle = 0, Connecting = 1, Success = 2, Error = 3 };
+enum class WifiConnectState : uint8_t {
+    Idle = 0,
+    Connecting = 1,
+    Success = 2,
+    Error = 3,
+    Restart = 4
+}; // Restart: rede salva, só conecta após reiniciar
 struct WifiConnectCtx {
     WifiConnectState state = WifiConnectState::Idle;
     char ssid[33] = {0};

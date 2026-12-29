@@ -1,0 +1,14 @@
+# Porta 80: só a renovação do certificado; o resto vai para HTTPS.
+server {
+    listen 80 default_server;
+    server_name @NOMES@;
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}

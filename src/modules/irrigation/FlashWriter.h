@@ -13,7 +13,7 @@ class FlashWriter
   public:
     using SaveFn = bool (*)(const char *path, const char *tmp, const void *buf, size_t n);
     enum class Step : uint8_t { IDLE, DONE, FAILED };
-    static constexpr size_t SLOTS = 14; // um por arquivo persistido, com folga
+    static constexpr size_t SLOTS = 16; // um por arquivo persistido, com folga
     static constexpr uint8_t MAX_ATTEMPTS = 3;
 
     explicit FlashWriter(SaveFn save = stagedFileSave) : saveFn(save) {}

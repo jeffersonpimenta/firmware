@@ -408,6 +408,23 @@ bool decodeRemoteLed(const uint8_t *buf, size_t len, RemoteLed &out)
     return r.ok;
 }
 
+size_t encodeFarmLeave(uint8_t *buf, size_t len, uint32_t seq, const FarmLeave &m)
+{
+    Writer w{buf, len};
+    writeHeader(w, MSG_FARM_LEAVE, seq);
+    w.u8(m.kind);
+    w.u32(m.nonce);
+    return w.ok ? w.pos : 0;
+}
+
+bool decodeFarmLeave(const uint8_t *buf, size_t len, FarmLeave &out)
+{
+    Reader r = bodyReader(buf, len);
+    out.kind = r.u8();
+    out.nonce = r.u32();
+    return r.ok && out.kind <= LEAVE_DONE;
+}
+
 size_t encodeCmdMaint(uint8_t *buf, size_t len, uint32_t seq, const CmdMaint &m)
 {
     Writer w{buf, len};

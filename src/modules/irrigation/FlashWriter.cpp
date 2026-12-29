@@ -105,7 +105,12 @@ bool FlashWriter::save(const char *path, const char *tmp, const void *buf, size_
         drain(); // uma versão antiga na fila não pode sobrescrever esta
     }
     concurrency::LockGuard g(&writeLock);
-    return !closed && saveFn(path, tmp, buf, n); // close() pode ter chegado durante a espera
+    if (closed) // close() pode ter chegado durante a espera
+        return false;
+    if (saveFn(path, tmp, buf, n))
+        return true;
+    lost++;
+    return false;
 }
 
 void FlashWriter::requestRingFlush()

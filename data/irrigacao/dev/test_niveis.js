@@ -20,7 +20,7 @@ global.confirm = () => true; global.alert = () => {};
 
 // Captura as funções puras (eval estrito não vaza declarações; Object.assign no fim, mesmo escopo).
 global.L = {};
-eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, groupAlert, auditTarget, parseDeg, suppressed, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
+eval(appCode + '\nObject.assign(global.L, { fmtDur, sensorName, zoneName, nextId, nextFireMinutes, posixHours, fmtEpoch, fmtLeft, groupAlert, commandAlert, auditTarget, parseDeg, suppressed, nvDigitalSensors, nvCardHtml, nvListHtml, nvEditHtml });');
 
 const stations = [
   { node: 0xa1b2c3d4, name: 'Horta Norte' },
@@ -60,6 +60,11 @@ t(L.nextFireMinutes(127, 360, seg0600) === 1440, 'próxima: já passou, amanhã'
 t(L.nextFireMinutes(2, 300, seg0600) === 7 * 1440 - 60, 'próxima: só segunda, semana que vem');
 t(L.nextFireMinutes(0, 300, seg0600) === Infinity, 'próxima: sem dias nunca roda');
 
+// ---- alerta de comando: arg = zona | motivo << 8 ----
+t(L.commandAlert(1, zones)[0] === 'Comando sem confirmação: ' + L.zoneName(zones, 1), 'commandAlert: ninguém respondeu');
+t(L.commandAlert(1 | (1 << 8), zones)[0].includes('recusado') && L.commandAlert(1 | (1 << 8), zones)[0].includes('bateria baixa'), 'commandAlert: motivo da recusa');
+t(L.commandAlert(200, zones)[0] === 'Comando sem confirmação', 'commandAlert: zona apagada');
+
 // ---- alerta de grupo: arg = código | zona << 8 | grupo << 16 ----
 const groups = [{ id: 2, nome: 'Norte', bombaZoneId: 3 }];
 const ga = (code, zone) => L.groupAlert(code | (zone << 8) | (2 << 16), zones, groups);
@@ -73,10 +78,12 @@ const ad = { zones, stations, programs: [{ id: 4, startMinute: 390 }], self: 0xa
 const alvo = (origem, acao, v, node) => L.auditTarget({ origem, acao, alvo: v, node }, ad);
 const st0 = 0xa1b2c3d4;
 t(alvo(2, 1, 3, st0) === 'Pastagem' && alvo(2, 1, 3, ad.self) === 'válvula 4', 'alvo: painel fecha zona (rádio) ou válvula local');
+t(alvo(13, 0, 1, st0) === 'Horta' && alvo(13, 0, 1, 0) === '' && alvo(13, 0, 2, ad.self) === 'válvula 3', 'alvo: pedido do App');
 t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === '', 'alvo: grupo, ambíguo no gateway');
 t(alvo(6, 1, 1, st0) === 'Horta' && alvo(6, 1, 1, 0) === 'válvula 2', 'alvo: intertravamento por zona ou local');
 t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 4, st0) === '', 'alvo: rejeitado');
 t(alvo(3, 1, 1, 0) === '' && alvo(3, 0, 1, 0) === 'Horta' && alvo(0, 11, 0, 0) === '', 'alvo: portal e reinício');
+t([1, 2, 12].every((o) => alvo(o, 0, 1, st0) === 'Horta' && alvo(o, 4, 1, st0) === 'Horta') && alvo(2, 2, 1, st0) === 'válvula 2', 'alvo: comandos por rádio');
 t(alvo(2, 1, 3, 0x999) === '', 'alvo: nó desconhecido não arrisca');
 
 // ---- meteorologia ----

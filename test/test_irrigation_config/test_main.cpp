@@ -268,6 +268,60 @@ static void test_fallback_minutes_use_former_padding()
     TEST_ASSERT_EQUAL_INT8(-1, s.pinLed);
 }
 
+// The marks that tell a station which outputs are group pumps live in padding bytes of the sensor slots. A blob from
+// older firmware has 0 there and must mean "no pump"; the marks must also survive the file (reboot) without disturbing
+// the sensor they share a slot with.
+static void test_group_pump_marks_use_former_padding()
+{
+    FSCom.mkdir("/prefs");
+    IrrigationSettings s;
+    TEST_ASSERT_EQUAL_UINT8(0, groupPumpMask(s, 0));
+    TEST_ASSERT_EQUAL_UINT8(0, groupPumpMask(s, 1));
+    s.sensores[0].unidade = 2;
+    s.sensores[1].pino = 34;
+    setGroupPumpMasks(s, 0x81, 0x02);
+    TEST_ASSERT_TRUE(saveIrrigationSettings(s));
+    IrrigationSettings r;
+    TEST_ASSERT_TRUE(loadIrrigationSettings(r));
+    TEST_ASSERT_EQUAL_UINT8(0x81, groupPumpMask(r, 0));
+    TEST_ASSERT_EQUAL_UINT8(0x02, groupPumpMask(r, 1));
+    TEST_ASSERT_EQUAL_UINT8(2, r.sensores[0].unidade);
+    TEST_ASSERT_EQUAL_INT8(34, r.sensores[1].pino);
+    TEST_ASSERT_EQUAL_INT8(-1, r.sensores[2].pino);
+    setGroupPumpMasks(s, 0, 0);
+    s.sensores[0].unidade = 0;
+    s.sensores[1].pino = -1;
+    IrrigationSettings def;
+    TEST_ASSERT_EQUAL_MEMORY(&def, &s, sizeof(s)); // clearing leaves no residue: the gateway compares whole blobs
+    FSCom.remove("/prefs/irrigation.dat");
+}
+
+// Only the gateway's group engine opens the valves before the pump. The station portal and button (from = 0), the
+// service device and a remote button's direct command (any other node) used to start the pump against closed valves.
+static void test_group_pump_starts_only_from_the_bound_gateway()
+{
+    const uint32_t GW = 0xAABBCCDD, OTHER = 0x11223344;
+    IrrigationSettings s;
+    s.boundGateway = GW;
+    TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 0, OTHER)); // no mark received yet: as before
+
+    setGroupPumpMasks(s, 0x80, 0x01); // valve output 7 and GPO 0
+    for (uint32_t from : {(uint32_t)0, OTHER}) {
+        TEST_ASSERT_FALSE(groupPumpOpenAllowed(s, 0, 7, from));
+        TEST_ASSERT_FALSE(groupPumpOpenAllowed(s, 1, 0, from));
+        TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 0, from)); // the two kinds do not share marks
+        TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 1, 1, from));
+        TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 8, from)); // not an output: the driver answers "invalid id"
+        TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 255, from));
+    }
+    TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 7, GW));
+    TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 1, 0, GW));
+
+    s.boundGateway = 0; // no gateway: refusing would leave a pump nobody can start
+    TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 0, 7, 0));
+    TEST_ASSERT_TRUE(groupPumpOpenAllowed(s, 1, 0, OTHER));
+}
+
 // Older firmware removed the live file before renaming the staged one; power loss in between left only .tmp.
 static void test_load_recovers_staged_file_left_by_power_loss()
 {
@@ -325,6 +379,7 @@ static void test_factory_reset_keeps_only_the_wiring()
     cur.localInterlocks[0].saidasValvMask = 1;
     cur.btnFallbackNode[0] = 0x11;
     cur.sensores[1].debounceMs = 900;
+    setGroupPumpMasks(cur, 0x05, 0x01); // no gateway any more: nobody else could ever start the output
     IrrigationSettings wiring; // what must be left
     wiring.role = IRRIGATION_ROLE_UNSET;
     for (IrrigationSettings *s : {&cur, &wiring}) {
@@ -376,6 +431,29 @@ static void test_boot_after_reset_waits_for_the_assistant()
     FSCom.remove("/prefs/irrigation.dat");
 }
 
+// Why: a new config used to turn every output off, even when it only changed a button, and the gateway then started the
+// group pump against closed valves.
+static void test_only_wiring_changes_need_the_outputs_off()
+{
+    IrrigationSettings a, b;
+    TEST_ASSERT_FALSE(outputWiringChanged(a, b));
+    b.hbMinutes = 3;
+    b.configEpoch = 9;
+    b.digitalInMode[0] = InputMode::EDGE_TOGGLE;
+    b.btnFallbackNode[0] = 0x1234;
+    setGroupPumpMasks(b, 1, 1);
+    TEST_ASSERT_FALSE(outputWiringChanged(a, b));
+    b = a;
+    b.pinsHbridgeB[1] = 13;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+    b = a;
+    b.pinsGpo[0] = 2;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+    b = a;
+    b.numValves = 1;
+    TEST_ASSERT_TRUE(outputWiringChanged(a, b));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -396,9 +474,12 @@ void setup()
     RUN_TEST(test_digitalInMode_offset_and_size);
     RUN_TEST(test_digitalInLedSlot_still_works);
     RUN_TEST(test_fallback_minutes_use_former_padding);
+    RUN_TEST(test_group_pump_marks_use_former_padding);
+    RUN_TEST(test_group_pump_starts_only_from_the_bound_gateway);
     RUN_TEST(test_load_recovers_staged_file_left_by_power_loss);
     RUN_TEST(test_save_replaces_existing_file);
     RUN_TEST(test_keepLocalCoords);
+    RUN_TEST(test_only_wiring_changes_need_the_outputs_off);
     RUN_TEST(test_factory_reset_keeps_only_the_wiring);
     RUN_TEST(test_boot_after_reset_waits_for_the_assistant);
     exit(UNITY_END());

@@ -1,0 +1,3 @@
+# Alerta de validade do certificado, todo dia às 8h.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 8 * * * root irrigacao-validade.sh 2>/dev/null

@@ -1,6 +1,7 @@
 #pragma once
 #include "modules/irrigation/InputActuationPolicy.h"
 #include <cstddef>
+#include <cstring>
 #include <stdint.h>
 
 enum class IrrigationRole : uint8_t { ESTACAO = 0, GATEWAY = 1, REPETIDOR = 2, SERVICO = 3 };
@@ -69,7 +70,7 @@ struct IrrigationSettings {
         int16_t engMin = 0;      // centi-unidades (1000 = 10,00)
         int16_t engMax = 0;
         uint8_t unidade = 0;     // 0 raw, 1 bar, 2 %, 3 m, 4 °C
-        uint8_t pad = 0;
+        uint8_t pad = 0;         // slots 0 e 1: saídas que são bomba de grupo (ver groupPumpMask)
     };
 
     int8_t pinsGpo[MAX_GPO] = {-1, -1}; // saídas de nível (§8.11)
@@ -207,6 +208,38 @@ inline uint16_t btnFallbackDurationS(const IrrigationSettings &s, uint8_t i)
 {
     uint8_t m = btnFallbackMinuteByte(const_cast<IrrigationSettings &>(s), i);
     return (uint16_t)((m ? m : FALLBACK_DEFAULT_MIN) * 60u);
+}
+
+// Saídas desta estação que são bomba de um grupo hidráulico, marcadas pelo gateway (bit = índice; tipo como em Zone.tipo).
+// Vivem no padding dos slots de sensor, sempre zero em blobs existentes: 0 = nenhuma bomba, e o layout não muda.
+static_assert(offsetof(IrrigationSettings::SensorSlot, pad) == 15 && IrrigationSettings::MAX_SENSORS >= 2,
+              "bytes reutilizados por groupPumpMask");
+inline uint8_t groupPumpMask(const IrrigationSettings &s, uint8_t tipo)
+{
+    return s.sensores[tipo == 1 ? 1 : 0].pad;
+}
+inline void setGroupPumpMasks(IrrigationSettings &s, uint8_t valvMask, uint8_t gpoMask)
+{
+    s.sensores[0].pad = valvMask;
+    s.sensores[1].pad = gpoMask;
+}
+// Só o gateway vinculado liga a bomba de um grupo: só ele garante as válvulas abertas antes. Sem vínculo não há motor de
+// grupos e a marca não vale. `from` = 0: ordem dada na própria estação.
+inline bool groupPumpOpenAllowed(const IrrigationSettings &s, uint8_t tipo, uint8_t index, uint32_t from)
+{
+    if (s.boundGateway == 0 || from == s.boundGateway)
+        return true;
+    return index >= 8 || !((groupPumpMask(s, tipo) >> index) & 1u);
+}
+
+// true = a config nova muda pinos ou limites das saídas: é preciso desligá-las antes de a aplicar. O resto (botões,
+// rotas, sensores, regras, heartbeat) troca com a irrigação em curso.
+inline bool outputWiringChanged(const IrrigationSettings &a, const IrrigationSettings &b)
+{
+    return a.numValves != b.numValves || a.pulseMs != b.pulseMs || a.maxOpenConfigS != b.maxOpenConfigS ||
+           memcmp(a.pinsHbridgeA, b.pinsHbridgeA, sizeof(a.pinsHbridgeA)) != 0 ||
+           memcmp(a.pinsHbridgeB, b.pinsHbridgeB, sizeof(a.pinsHbridgeB)) != 0 ||
+           memcmp(a.pinsGpo, b.pinsGpo, sizeof(a.pinsGpo)) != 0;
 }
 
 // Coordenada informada no portal da própria estação (§8.8): uma config sem coordenada (0,0) não a apaga.

@@ -1,5 +1,10 @@
 #pragma once
 
+#if defined(ARCH_ESP32)
+#include <sdkconfig.h> // o modelo do chip, que decide a classe de memória abaixo
+#endif
+#include "memory/MemClass.h"
+
 #include <stdint.h>
 #include <stddef.h>
 
@@ -23,7 +28,12 @@ struct SchedAction {
 
 class ProgramScheduler {
   public:
-    static constexpr size_t MAX_PROGRAMS = 8;
+#if MESHTASTIC_MEM_CLASS >= MEM_CLASS_LARGE
+    static constexpr size_t MAX_PROGRAMS = 16;
+#else
+    static constexpr size_t MAX_PROGRAMS = 8; // o backup inteiro tem de caber nos 8 KB do ScratchBuffer
+#endif
+    static constexpr size_t SERIALIZED_MAX = 6 + MAX_PROGRAMS * 30;
     static constexpr uint32_t MAGIC = 0x49505231; // "IPR1"
     static constexpr uint32_t CATCHUP_MIN = 5;    // atraso do loop ainda coberto
     static constexpr uint32_t BOOT_CATCHUP_MIN = 2; // idem no 1º tick: cobre um reboot no minuto de início

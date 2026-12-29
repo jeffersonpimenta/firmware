@@ -15,6 +15,9 @@
 #include "modules/irrigation/IrrigationSettings.h"
 #include "modules/irrigation/LedPattern.h"
 #include "modules/irrigation/LittleFsProfileStore.h"
+#include "modules/irrigation/MqttConfig.h"
+#include "modules/irrigation/MqttPolicy.h"
+#include "modules/irrigation/MqttSummary.h"
 #include "modules/irrigation/LittleFsSegmentStore.h"
 #include "modules/irrigation/Pairing.h"
 #include "modules/irrigation/PortalSession.h"
@@ -35,15 +38,40 @@
 #if defined(ARCH_ESP32)
 #include <driver/gpio.h>
 #include <esp_timer.h>
+#elif defined(IRRIGATION_SIM)
+#include "platform/portduino/irrigation_sim/IrrigationSim.h"
 #endif
+
+// Pinos reais, ou os do simulador (test/irrigation_sim). Os testes nativos não têm nenhum dos dois.
+#if !defined(ARCH_PORTDUINO) || defined(IRRIGATION_SIM)
+#define IRRIGATION_GPIO 1
+#else
+#define IRRIGATION_GPIO 0
+#endif
+// Acesso remoto: precisa da tabela de rotas do painel, que os testes nativos não compilam.
+// Nas placas ESP32 só há esp-mqtt onde o platformio.ini não o ignora: ver [irrigation_s3_psram].
+#if (defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER && __has_include(<mqtt_client.h>)) || defined(IRRIGATION_SIM)
+#define IRRIGATION_REMOTE 1
+#else
+#define IRRIGATION_REMOTE 0
+#endif
+#if defined(ARCH_ESP32) || defined(IRRIGATION_SIM)
+#define IRRIGATION_PULSE_TIMER 1
+#else
+#define IRRIGATION_PULSE_TIMER 0
+#endif
+
+class MqttGateway;
 
 // Forward-decl da cola web (definida em IrrigationWebApi.h, incluída só no .cpp).
 namespace IrrigationWeb
 {
 struct WebCommand;
+struct OverviewCtx;
 struct NodeStateCtx;
 struct PortalPulseReq;
 struct NetCommand;
+struct GwSensorItem;
 struct PortalSensorsCtx;
 struct PortalGpoReq;
 struct PortalCoords;
@@ -87,7 +115,7 @@ class GpioValveDriver : public IValveDriver, private IValveCoils
     int8_t pinsA[IrrigationSettings::MAX_VALVES];
     int8_t pinsB[IrrigationSettings::MAX_VALVES];
     ValvePulseQueue queue{*this};
-#if defined(ARCH_ESP32)
+#if IRRIGATION_PULSE_TIMER
     esp_timer_handle_t timer = nullptr;
 #endif
     void drive(uint8_t valve, bool open, bool on) override;
@@ -110,6 +138,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
 
     // --- Serviço do painel web (gateway). Chamados pela cola HTTP (IrrigationWebEndpoints). ---
     bool gwIsGateway() const;
+    bool isProvisioned() const { return provisioned; }
     const IrrigationGateway &gwState() const { return gateway; }
     // Badge "Alertas" do overview: conta pendentes (aplica a mesma régua de reconhecimento de gwBuildAlerts).
     uint16_t gwUnackedAlertCount() const { return (uint16_t)gateway.alerts.unackedCount(); }
@@ -118,11 +147,33 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Supressão meteorológica — wrappers finos para os endpoints /weather.
     bool gwStaConnected() const; // true se WiFi STA conectado (ARCH_ESP32); false caso contrário
     const char *gwNodeLabel() const; // owner.long_name ou "Gateway"
+    const char *gwFarmName() const { return farmName; } // rótulo do painel; "" = sem nome
     uint32_t gwSelfNode() const;     // nodeDB->getNodeNum() — painel oferece "Gateway (local)" no form de zona
+    bool gwOutputExists(uint32_t node, uint8_t tipo, uint8_t index) const;     // saída com pino na placa do nó
+    uint8_t gwOwnSensors(IrrigationWeb::GwSensorItem *out, uint8_t cap) const; // sensores ligados ao próprio gateway
     // Fase 9: estado de pareamento pendente (§6) para o overview/painel.
     bool gwPairingPending() const;
     uint32_t gwPairingNode() const;
     uint16_t gwPairingSecondsLeft() const;
+    // Acesso remoto (MQTT). A senha entra por gwApplyMqtt e nunca volta.
+    size_t gwBuildMqttStatus(char *buf, size_t cap) const;
+    const char *gwApplyMqtt(const char *json, size_t n); // nullptr = salvo e reconectando; senão o motivo
+    void gwFillSummary(MqttSummary &s) const;
+    void auditRemotePaused();
+    // Enquanto existe, o que o painel faria é auditado como App.
+    class RemoteScope
+    {
+      public:
+        RemoteScope(IrrigationModule &m, const MqttPolicy::Request &r);
+        ~RemoteScope();
+        void done(int status); // pedido aceito que não deixou registro próprio ganha um
+
+      private:
+        IrrigationModule &m;
+        const MqttPolicy::Request &r;
+    };
+    void gwFillOverview(IrrigationWeb::OverviewCtx &c) const;
+    void gwFillRemoved(IrrigationWeb::OverviewCtx &c) const; // removidas que não confirmaram a saída
     // false = recusado, com o motivo em err (>= 96 bytes): saída presa a um ciclo de grupo, zona em uso, tabela cheia.
     bool gwApplyZoneUpsert(const Zone &z, char *err, size_t errCap);
     bool gwApplyZoneDelete(uint8_t id, char *err, size_t errCap);
@@ -133,7 +184,9 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwRunCommand(const IrrigationWeb::WebCommand &c);
     // "Fechar tudo": aborta programas e para grupos e zonas; `sent` = zonas mandadas fechar (as remotas saem aos
     // poucos no gwTick). false = há zona remota a fechar e o rádio está desligado.
-    bool gwCloseAll(uint8_t &sent);
+    bool gwCloseAll(uint8_t &sent, bool everything = false);  // everything: também as que constam fechadas
+    bool gwRestarting() const { return restartSeq.active(); } // a fechar para reiniciar: recusar qualquer mudança
+    bool gwNeedsClosing() const;                              // há saída aberta ou de estado incerto
     // live[i] = estado ao vivo de zones.zoneAt(i). Devolve quantas estão abertas.
     uint8_t gwFillZonesLive(ZoneLive (&live)[ZoneTable::MAX]) const;
     // Fase 9: painel de estação. config = muta blob desejado + bump epoch + re-push §5.4.
@@ -155,7 +208,10 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwRunGroupCommand(uint8_t id, bool open, uint16_t durationS);    // controle manual do grupo
     // Controle de nível por boia (Task 5): avaliação, executor e CRUD.
     void gwLevelTick(uint32_t nowMs);
-    bool gwDriveZone(uint8_t zoneId, bool open, uint16_t durS);      // false = abertura recusada (auditada) ou não enviada
+    void auditZoneCommand(AuditOrigin o, uint8_t tipo, uint8_t action, uint8_t zoneId, uint8_t index, AuditResult res,
+                          uint32_t node, uint32_t seq); // comando do gateway a uma estação
+    bool gwDriveZone(uint8_t zoneId, bool open, uint16_t durS,
+                     AuditOrigin origin = AuditOrigin::NIVEL);       // false = abertura recusada (auditada) ou não enviada
     bool gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap); // aloca id se 0; salva
     bool gwApplyLevelDelete(uint8_t id);
     bool gwApplySensorName(uint32_t node, uint8_t sensorIdx, const char *name); // set + saveSensorNames()
@@ -289,6 +345,21 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     FlashAuditRing auditFlash{auditFlashStore, 1024}; // 16 segmentos x 1024 registros
 
     FlashWriter flashWriter;
+    // Grava a tabela e, se o conteúdo mudou, sobe a versão que o app consulta (MqttSummary::rev).
+    bool saveTable(MqttSummary::Table t, const char *path, const char *tmp, const void *buf, size_t n);
+    uint16_t tableRev[MqttSummary::TABLES] = {0};
+    struct TableCrc {
+        const char *path = nullptr;
+        uint32_t crc = 0;
+    };
+    TableCrc tableCrc[8];
+    MqttConfig mqttConfig;
+    MqttGateway *mqtt = nullptr;
+    bool remoteActor = false, remoteAudited = false;
+    AuditOrigin actor(AuditOrigin o) const
+    {
+        return remoteActor && (o == AuditOrigin::PAINEL || o == AuditOrigin::MODO_REMOTO) ? AuditOrigin::APP : o;
+    }
     BatteryCutoff batteryCutoff;
     bool factoryResetDone = false; // reset feito, à espera do reboot: o módulo fica parado
     int persistAll(void *);
@@ -334,28 +405,40 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwHasOpenSlot(const Zone &z);
     // Abertura direta numa saída (pulso, portal): true = proibida por intertravamento ou limite, e já auditada.
     bool gwRefuseOutputOpen(uint32_t node, uint8_t tipo, uint8_t index, AuditOrigin origin);
+    // Mesmo veto para uma saída deste nó, em qualquer papel. `from` = quem manda por rádio; 0 = ordem local.
+    bool refuseOwnOutputOpen(uint8_t tipo, uint8_t index, uint32_t from, AuditOrigin origin, uint32_t seq = 0);
     // Bomba de um grupo, ou válvula de um grupo em ciclo: só o motor de grupos pode abrir esta saída.
     bool gwGroupOwnsOutput(uint32_t node, uint8_t tipo, uint8_t index) const;
     // Fechar a bomba de um grupo em ciclo = parar o grupo na ordem segura. false = não é o caso.
     bool gwStopGroupOfPump(uint8_t zoneId);
     void gwTick(); // chamado no runOnce do GATEWAY 1×/s
+    void gwAutomationTick(); // o que pode abrir saídas: intertravamentos, nível, cronograma, clima, fila de vagas
+    void gwActuationTick();  // o que conclui comandos: grupos, "fechar tudo", reenvios
+    // Reinício pedido (portal, botão): fecha tudo na ordem segura e só então reinicia ou apaga.
+    RestartSequence restartSeq;
+    void gwRequestRestart(RestartSequence::Goal goal);
+    void gwRestartTick();
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;
-    uint32_t gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS,
-                            uint8_t zoneId, uint8_t attempts,
+    uint32_t gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS, uint8_t zoneId,
+                            uint8_t attempts,
                             AuditOrigin origin = AuditOrigin::PAINEL); // decisão §1 — retorna o txSeq usado (0 se falhou)
-                            // node==self ⇒ aciona saída LOCAL (origin usado só nesse caminho de auditoria)
+                                                                       // node==self ⇒ aciona saída LOCAL
     // Fase 7b: ponto único de decisão de roteamento de open/close de UMA zona.
     // Zona de grupo hidráulico => motor (setDesired); zona livre => false (caminho atual).
     bool routeZoneToGroup(uint8_t zoneId, bool open, uint16_t durationS);
     void gwSendMaintWindow(uint32_t node, uint16_t minutes); // Fase 6b Task 15: janela de manutenção do tamper
-    void gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch);
+    void gwReconcileEpoch(uint32_t node, uint32_t remoteEpoch, bool retry = false);
+    void gwRetryConfigPushes();                     // configs que não puderam sair na hora
+    bool gwStationInBusyGroup(uint32_t node) const; // tem saída num grupo com ciclo em curso
     // P2P-fallback: preenche os campos de rota de fallback de `cfg` (config de UMA estação
     // `stationNode`) a partir das botoeiras/zonas/grupos do gateway, no push de SET_CONFIG.
     void gwOverlayFallbackRoute(uint32_t stationNode, IrrigationSettings &cfg);
+    void gwOverlayGroupPumps(uint32_t stationNode, IrrigationSettings &cfg); // marca as saídas que são bomba de grupo
     void gwRefreshFallbackRoutes(bool pushNow); // após mexer em zona, grupo ou associação
     void commitPairing();
-    void factoryReset();
+    void factoryReset();  // no gateway fecha as estações antes; nos outros papéis apaga já
+    void wipeToFactory(); // apaga chave, config e arquivos e agenda o reboot
     void eraseFarmFiles();
     void logFarmKey(); // dumps primary PSK as base64 to serial (spec §11.2)
     void sendEvento(uint8_t code, uint32_t arg = 0);
@@ -368,6 +451,17 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool sendRemoteTrigger(uint8_t i, uint8_t action, uint32_t seq);
     bool loadAllowlist();
     bool saveAllowlist();
+    // Saída de uma estação removida. Só entre o gateway e ela, cifrado com a chave do par: quem só tem a chave da
+    // rede não consegue apagar uma estação.
+    FarmLeaveTracker farmLeaves;     // gateway
+    char farmName[24] = {0};         // gateway
+    FarmLeaveChallenge farmLeaveAsk; // estação
+    bool farmLeaveDue = false;       // estação: apagar-se no próximo runOnce, fora da recepção do pacote
+    bool gwKnowsStation(uint32_t node) const { return allowlist.contains(node) || gateway.stations.byNode(node); }
+    void gwFarmLeaveTick();
+    bool saveFarmLeaves();
+    bool sendFarmLeave(uint32_t node, uint8_t kind, uint32_t nonce);
+    void handleFarmLeave(const meshtastic_MeshPacket &mp);
     bool loadGatewayState();
     bool saveGatewayState(); // persiste stations, zones, programs, mirror
     bool loadInterlocks();      // Fase 6b: carrega tabela de intertravamentos do flash
@@ -427,9 +521,14 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     struct EpochCooldown {
         uint32_t node = 0;
         uint32_t lastMs = 0;
+        uint32_t remoteEpoch = 0; // o último que a estação disse ter
+        uint8_t sent = 0;         // envios seguidos sem notícia da estação
+        bool due = false;         // há config à espera de poder sair ou ser pedida, ou enviada e por confirmar
     };
     EpochCooldown epochCooldowns[StationRegistry::MAX];
+    uint32_t lostWritesSeen = 0; // gateway: gravações perdidas que já viraram alerta
     TxSequence txSeq;
+    void saveSeqTable();
     void reserveTxSeq(); // salva o próximo bloco quando o atual está acabando
     // ACK sintético do drive local: confirmado no próximo gwTick para não reentrar no
     // loop de emissão do motor de grupos (noteSent roda depois de gwSendValveCmd).
@@ -449,6 +548,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     // Enlace (repetidor): última métrica de rx do gateway + ring de histórico p/ o portal.
     int8_t linkSnrQ = 0;
     int16_t linkRssi = 0;
+    uint32_t linkAtS = 0; // Time::getMillisMonotonic() / 1000 da última escuta
     uint8_t linkHist[12] = {0};
     uint8_t linkHistCount = 0;
     uint8_t linkHistHead = 0;
@@ -504,6 +604,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     uint32_t _inputPolicyEpoch = 0xFFFFFFFF;
     // Última `action` resolvida por entrada (p/ o fallback P2P despachar com a mesma intenção).
     uint8_t _inputLastAction[IrrigationSettings::MAX_DIGITAL_IN] = {0};
+    uint8_t _inputAccepted = 0; // estação: bit i = o último acionamento da entrada i teve resposta OK
+    uint32_t inputRenewInterval(uint8_t i) const;
     // Feedback transiente de comando no LED de status (CMD_INFLIGHT/CMD_OK/CMD_FAIL).
     bool _cmdFeedbackActive = false;
     uint32_t _cmdFeedbackSinceMs = 0;
@@ -560,6 +662,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
                                   uint8_t activeLow);
     // Abertura/fechamento pelo caminho manual (extrai helper para reuso sem duplicar coreografia).
     bool gwRunCommandOpen(uint8_t zoneId);
+    static uint16_t gwManualOpenS(const Zone &z);
     bool gwRunCommandClose(uint8_t zoneId);
 };
 

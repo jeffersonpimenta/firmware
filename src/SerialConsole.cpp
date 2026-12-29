@@ -140,6 +140,9 @@ SerialConsole::SerialConsole() : StreamAPI(&Port), RedirectablePrint(&Port), con
 /// Service one serial API iteration and select the next polling interval.
 int32_t SerialConsole::runOnce()
 {
+#ifdef IRRIGATION_BENCH_TRACE
+    return 250; // what arrives here is for benchCommands() of IrrigationModule.cpp
+#endif
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
     // Lockdown (nRF52) builds only. The SerialConsole is a process-lifetime
     // singleton, so its inherited PhoneAPI object - and therefore its entry in

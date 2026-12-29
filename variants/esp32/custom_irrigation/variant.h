@@ -42,8 +42,6 @@
 #define IRRIGATION_PIN_DIN0          38 // entrada digital 0 (input-only, pull-up externo)
 #define IRRIGATION_PIN_DIN1          39 // entrada digital 1 (input-only, pull-up externo)
 #define IRRIGATION_DIN_ACTIVE_LOW    0x03 // entradas 0 e 1 ativo-baixo (pull-up externo)
-#define IRRIGATION_PIN_TAMPER        37 // tamper (input-only)
-#define IRRIGATION_TAMPER_ACTIVE_LOW 1
 #define IRRIGATION_PIN_GPO0          33 // saída de nível (relé/bomba) — livre por não ter GPS
 #define IRRIGATION_PIN_BTN           0  // botão multifunção (PRG onboard)
 #define IRRIGATION_PIN_LED           25 // LED de estado (onboard)
@@ -61,6 +59,9 @@
 #define USERPREFS_LORACONFIG_USE_PRESET true
 #define USERPREFS_LORACONFIG_MODEM_PRESET meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST
 #define USERPREFS_LORACONFIG_TX_POWER 30
+// Frequência do canal público LongFast na ANZ (919,875 MHz): a fazenda e a malha pública repassam os pacotes uma da outra.
+// O conteúdo segue cifrado com a chave do canal "irriga".
+#define USERPREFS_LORACONFIG_CHANNEL_NUM 20
 #define USERPREFS_CONFIG_LORA_HOP_LIMIT 4
 #define USERPREFS_CONFIG_DEVICE_ROLE meshtastic_Config_DeviceConfig_Role_CLIENT
 #define USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE meshtastic_Config_DeviceConfig_RebroadcastMode_ALL

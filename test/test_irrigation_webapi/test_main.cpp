@@ -46,6 +46,34 @@ static void test_buildOverview_json()
     TEST_ASSERT_TRUE(contains(buf, "\"alertCount\":2"));
     TEST_ASSERT_TRUE(contains(buf, "\"pairingPending\":true"));
     TEST_ASSERT_TRUE(contains(buf, "\"pairingNodeId\":43981")); // 0xABCD
+    TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[]"));
+    TEST_ASSERT_TRUE(contains(buf, "\"farmName\":\"\""));
+
+    c.removedCount = 2;
+    c.removedNodes[0] = 0xFFFFFFFE; // node numbers use all 32 bits
+    c.removedNodes[1] = 7;
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
+    TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[4294967294,7]"));
+}
+
+// hOverview() uses a 1120-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
+static void test_buildOverview_worstCaseFitsEndpointBuffer()
+{
+    OverviewCtx c = {};
+    c.hasRtc = c.pairingPending = false; // "false" is the longer literal
+    c.stationCount = c.alertCount = c.pairingSecondsLeft = 0xFFFF;
+    c.running = c.runningZoneId = c.openCount = 0xFF;
+    c.pairingNodeId = c.runningRemainS = c.nowEpoch = c.selfNode = 0xFFFFFFFF;
+    c.removedCount = 16;
+    for (uint32_t &node : c.removedNodes)
+        node = 0xFFFFFFFF;
+    c.farmName = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""; // 23 characters that need escaping
+    c.self.outputCount = BoardHardware::MAX_OUTPUTS;
+    for (uint8_t i = 0; i < BoardHardware::MAX_OUTPUTS; i++)
+        c.self.outputs[i] = {(uint8_t)(i / 8), (uint8_t)(i % 8)};
+    c.self.inputMask = c.self.sensorMask = 0x0F;
+    char buf[1120];
+    TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
 }
 
 static void test_buildOverview_truncationReturnsZero()
@@ -1109,6 +1137,27 @@ static void test_parseLevelDelete_ok()
 
 // ── Fase 9 — painel de estação ───────────────────────────────────────────────
 
+// The panel offers what this lists: a valve beyond numValves, or a pin left at -1, does not exist on the board.
+static void test_hardwareOf_lists_only_wired_pins()
+{
+    IrrigationSettings cfg;
+    cfg.numValves = 3;
+    cfg.pinsHbridgeA[0] = 16;
+    cfg.pinsHbridgeA[2] = 4;
+    cfg.pinsHbridgeA[3] = 5;
+    cfg.pinsGpo[1] = 12;
+    cfg.pinsDigitalIn[0] = 34;
+    cfg.pinsDigitalIn[3] = 35;
+    cfg.sensores[1].pino = 33;
+    const BoardHardware h = hardwareOf(cfg);
+    TEST_ASSERT_EQUAL_UINT8(3, h.outputCount);
+    TEST_ASSERT_TRUE(h.outputs[0].tipo == 0 && h.outputs[0].index == 0);
+    TEST_ASSERT_TRUE(h.outputs[1].tipo == 0 && h.outputs[1].index == 2);
+    TEST_ASSERT_TRUE(h.outputs[2].tipo == 1 && h.outputs[2].index == 1);
+    TEST_ASSERT_EQUAL_UINT8(0x09, h.inputMask);
+    TEST_ASSERT_EQUAL_UINT8(0x02, h.sensorMask);
+}
+
 static void test_buildStations_emits_rssi_config_outputs()
 {
     StationView v = {};
@@ -1411,12 +1460,12 @@ static void test_buildAcionamento_selfNode_first()
     ZoneTable zones;
     RemoteButtonTable rbt;
     IrrigationSettings settings;
+    StationRegistry stations;
     StationTelemetryCache cache;
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
 
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0xDEADBEEFu, "Gateway",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0xDEADBEEFu, "Gateway", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // nodes[] deve existir e selfNode aparecer primeiro com isSelf:true
     TEST_ASSERT_TRUE(contains(buf, "\"nodes\":[{"));
@@ -1442,12 +1491,12 @@ static void test_buildAcionamento_follow_mode_zone()
     settings.digitalInMode[0] = InputMode::FOLLOW; // mode=1
     settings.digitalInActiveLow = 0; // invertido=false
 
+    StationRegistry stations;
     StationTelemetryCache cache;
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {true, false, false, false};
 
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0xABCD0000u, "GW-Test",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0xABCD0000u, "GW-Test", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // nó local primeiro, isSelf=true
     TEST_ASSERT_TRUE(contains(buf, "\"isSelf\":true"));
@@ -1469,7 +1518,9 @@ static void test_buildAcionamento_station_inputCount_zero_omitted()
     ZoneTable zones;
     RemoteButtonTable rbt;
     IrrigationSettings settings;
+    StationRegistry stations;
     StationTelemetryCache cache;
+    TEST_ASSERT_TRUE(stations.registerPaired(0xBBBBu, "", 0));
 
     // Estação com inputCount=0 (não reportou ainda)
     StationTelemetry tel; tel.node = 0xBBBBu; tel.inputCount = 0;
@@ -1477,13 +1528,42 @@ static void test_buildAcionamento_station_inputCount_zero_omitted()
 
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0x1111u, "GW",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // Estação 0xBBBB não deve aparecer (inputCount==0)
     TEST_ASSERT_FALSE(contains(buf, "\"node\":48059")); // 0xBBBB = 48059
     // Apenas o nó local deve estar presente
     TEST_ASSERT_TRUE(contains(buf, "\"isSelf\":true"));
+}
+
+// A board that only asked to pair (or was removed) still reports: its inputs are not offered until it is a station.
+static void test_buildAcionamento_lists_only_paired_stations()
+{
+    ZoneTable zones;
+    RemoteButtonTable rbt;
+    IrrigationSettings settings;
+    StationRegistry stations;
+    StationTelemetryCache cache;
+    StationTelemetry tel;
+    tel.node = 0xBBBBu;
+    tel.inputCount = 2;
+    cache.update(tel);
+    const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
+    char buf[2048];
+
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_FALSE(contains(buf, "\"node\":48059"));
+
+    TEST_ASSERT_TRUE(stations.registerPaired(0xBBBBu, "", 0));
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_TRUE(contains(buf, "\"node\":48059"));
+
+    TEST_ASSERT_TRUE(stations.removeByNode(0xBBBBu));
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_FALSE(contains(buf, "\"node\":48059"));
 }
 
 // ── UI-Task 2 — parseAcionamentoEntrada / parseAcionamentoEntradaDelete ─────────
@@ -1846,8 +1926,8 @@ static void test_stations_at_maximum_are_sent_in_blocks()
     static char whole[16384];
     const size_t n = buildStations(v, StationRegistry::MAX, whole, sizeof(whole));
     printf("stations max = %u bytes\n", (unsigned)n);
-    TEST_ASSERT_GREATER_THAN(ScratchBuffer::SIZE, n); // why it answered 500
-    static char scratch[ScratchBuffer::SIZE];
+    static char scratch[8193];                    // the shared buffer of a board without PSRAM
+    TEST_ASSERT_GREATER_THAN(sizeof(scratch), n); // why it answered 500
     TEST_ASSERT_EQUAL_UINT(0, buildStations(v, StationRegistry::MAX, scratch, sizeof(scratch)));
 
     Collected out;
@@ -1876,6 +1956,7 @@ static void test_acionamento_at_maximum_is_sent_in_blocks()
 {
     static ZoneTable zones;
     static RemoteButtonTable remotes;
+    static StationRegistry stations;
     static StationTelemetryCache cache;
     for (uint8_t i = 0; i < RemoteButtonTable::MAX; i++) {
         Zone z;
@@ -1897,17 +1978,18 @@ static void test_acionamento_at_maximum_is_sent_in_blocks()
         t.node = 0xFFFFFF00u + i;
         t.inputCount = 4;
         cache.update(t);
+        TEST_ASSERT_TRUE(stations.registerPaired(t.node, "", 0));
     }
     IrrigationSettings cfg;
     const bool live[IrrigationSettings::MAX_DIGITAL_IN] = {false};
     static char whole[16384];
-    const size_t n = buildAcionamento(whole, sizeof(whole), 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    const size_t n = buildAcionamento(whole, sizeof(whole), 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, stations, cache, live);
     printf("acionamento max = %u bytes\n", (unsigned)n);
     TEST_ASSERT_GREATER_THAN(0, n);
     Collected out;
     char chunk[512];
     JsonWriter w(chunk, sizeof(chunk), collect, &out);
-    writeAcionamento(w, 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    writeAcionamento(w, 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, stations, cache, live);
     TEST_ASSERT_EQUAL_UINT(n, w.done());
     TEST_ASSERT_TRUE(out.text == whole);
 }
@@ -2021,6 +2103,16 @@ static void test_webpolicy_root_serves_panel_files()
     TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/index.html"));
     TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/gateway/index.html"));
     TEST_ASSERT_TRUE(rootFileAllowed("irrigacao/shared/style.css"));
+}
+
+static void test_webpolicy_home_page_follows_the_role()
+{
+    using WebRequestPolicy::homePage;
+    TEST_ASSERT_EQUAL_STRING("irrigacao/gateway/index.html", homePage(true, true));
+    TEST_ASSERT_EQUAL_STRING("irrigacao/node/index.html", homePage(true, false));
+    TEST_ASSERT_EQUAL_STRING("irrigacao/node/index.html", homePage(false, true)); // first boot: the wizard
+    TEST_ASSERT_TRUE(WebRequestPolicy::rootFileAllowed(homePage(true, true)));
+    TEST_ASSERT_TRUE(WebRequestPolicy::rootFileAllowed(homePage(false, false)));
 }
 
 // Regression: any LittleFS path used to be served, Wi-Fi password and private key included.
@@ -2429,6 +2521,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_computeSync_states);
     RUN_TEST(test_buildOverview_json);
+    RUN_TEST(test_buildOverview_worstCaseFitsEndpointBuffer);
     RUN_TEST(test_buildOverview_truncationReturnsZero);
     RUN_TEST(test_overview_emits_self_node);
     RUN_TEST(test_buildAlerts_filtersAcked);
@@ -2505,6 +2598,7 @@ void setup()
     RUN_TEST(test_parseLevelUpsert_ok);
     RUN_TEST(test_parseLevelUpsert_rejects_no_target);
     RUN_TEST(test_parseLevelDelete_ok);
+    RUN_TEST(test_hardwareOf_lists_only_wired_pins);
     RUN_TEST(test_buildStations_emits_rssi_config_outputs);
     RUN_TEST(test_parseStationConfig_ok);
     RUN_TEST(test_parseStationConfig_rejects_aviso_le_critica);
@@ -2532,6 +2626,7 @@ void setup()
     RUN_TEST(test_buildAcionamento_selfNode_first);
     RUN_TEST(test_buildAcionamento_follow_mode_zone);
     RUN_TEST(test_buildAcionamento_station_inputCount_zero_omitted);
+    RUN_TEST(test_buildAcionamento_lists_only_paired_stations);
     // UI-Task 2 — parseAcionamentoEntrada / parseAcionamentoEntradaDelete
     RUN_TEST(test_parseAcionamentoEntrada_ok);
     RUN_TEST(test_parseAcionamentoEntrada_rejects_bad_mode);
@@ -2557,6 +2652,7 @@ void setup()
     RUN_TEST(test_acionamento_at_maximum_is_sent_in_blocks);
     RUN_TEST(test_other_lists_at_maximum_fit_scratch_buffer);
     RUN_TEST(test_webpolicy_root_serves_panel_files);
+    RUN_TEST(test_webpolicy_home_page_follows_the_role);
     RUN_TEST(test_webpolicy_root_hides_everything_else);
     RUN_TEST(test_webpolicy_root_rejects_traversal);
     RUN_TEST(test_webpolicy_same_origin_accepted);

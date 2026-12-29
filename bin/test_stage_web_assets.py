@@ -47,6 +47,30 @@ class StageTest(unittest.TestCase):
         self.assertEqual(["irrigacao/gateway/app.js.gz"], list(out))
         self.assertEqual(body, gzip.decompress(out["irrigacao/gateway/app.js.gz"]))
 
+    def test_styles_and_scripts_go_inside_the_page(self):
+        self.put("irrigacao/shared/style.css", b".hidden{display:none}")
+        self.put("irrigacao/a/app.js", b"run()\\1\n")
+        self.put("irrigacao/a/other.js", b"unused()" * 50)
+        self.put(
+            "irrigacao/a/index.html",
+            b'<link rel="stylesheet" href="/irrigacao/shared/style.css" />\n'
+            b"<script>w('<script src=\"/irrigacao/dev/mock.js\"><\\/script>')</script>\n"
+            b'<script src="/irrigacao/a/app.js"></script>\n' + b" " * 200,
+        )
+        stage(self.src, self.dst)
+        out = tree(self.dst)
+        self.assertEqual({"irrigacao/a/index.html.gz", "irrigacao/a/other.js.gz"}, set(out))
+        page = gzip.decompress(out["irrigacao/a/index.html.gz"])
+        self.assertIn(b"<style>\n.hidden{display:none}</style>", page)
+        self.assertIn(b"<script>\nrun()\\1\n</script>", page)
+        self.assertIn(b"/irrigacao/dev/mock.js", page)
+
+    def test_script_that_would_close_its_tag_is_refused(self):
+        self.put("irrigacao/app.js", b"x='</script>'")
+        self.put("irrigacao/index.html", b'<script src="/irrigacao/app.js"></script>')
+        with self.assertRaises(ValueError):
+            stage(self.src, self.dst)
+
     def test_dev_folder_and_hidden_files_stay_out(self):
         self.put("irrigacao/dev/mock.js", b"x" * 500)
         self.put("irrigacao/gateway/.claude/settings.local.json", b"{}")
@@ -55,6 +79,14 @@ class StageTest(unittest.TestCase):
         stage(self.src, self.dst)
         self.assertEqual(["irrigacao/index.html.gz"], list(tree(self.dst)))
         self.assertTrue(os.path.isdir(os.path.join(self.dst, "static")))
+
+    def test_remote_app_stays_out_of_the_flash(self):
+        self.put("irrigacao/app/index.html", b"<html></html>" * 50)
+        self.put("irrigacao/app/vendor/mqtt.min.js", b"x" * 500)
+        self.put("static/app/a.js", b"1")
+        stage(self.src, self.dst)
+        self.assertEqual(["static/app/a.js"], list(tree(self.dst)))
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "irrigacao", "app")))
 
     def test_other_folders_are_copied_unchanged(self):
         self.put("static/index.html", b"<p>a</p>" * 100)
@@ -89,11 +121,15 @@ class StageTest(unittest.TestCase):
         stage(REPO_DATA, self.dst)
         self.assertEqual(before, tree(REPO_DATA))
         out = tree(self.dst)
-        self.assertIn("irrigacao/gateway/app.js.gz", out)
+        pages = {"irrigacao/index.html", "irrigacao/gateway/index.html", "irrigacao/node/index.html"}
+        self.assertEqual({p + ".gz" for p in pages}, {p for p in out if p.startswith("irrigacao/")})
         self.assertFalse([p for p in out if "/dev/" in p or "/." in p])
         for path, data in out.items():
             if path.endswith(".gz"):
-                self.assertEqual(before[path[:-3]], gzip.decompress(data))
+                self.assertNotIn(b'href="/irrigacao/shared', gzip.decompress(data))
+        node = gzip.decompress(out["irrigacao/node/index.html.gz"])
+        self.assertIn(before["irrigacao/node/app.js"], node)
+        self.assertIn(before["irrigacao/shared/style.css"], node)
 
 
 if __name__ == "__main__":

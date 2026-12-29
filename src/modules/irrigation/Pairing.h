@@ -39,12 +39,15 @@ class GatewayPairing
     // "pendente" para o painel mostrar "nó novo detectado". O usuário aprova (openWindow) e o
     // nó — que reanuncia a cada 10 s enquanto a janela dele está aberta — é concedido.
     static constexpr uint32_t PENDING_TTL_MS = 2 * 60 * 1000; // vida do pendente (= janela do nó)
-    void notePending(uint32_t nodeId, uint32_t nowMs)
+    // true = pedido novo; false = o mesmo nó repetindo o anúncio.
+    bool notePending(uint32_t nodeId, uint32_t nowMs)
     {
         if (nodeId == 0)
-            return;
+            return false;
+        const bool fresh = !hasPending(nowMs) || pendingNodeId != nodeId;
         pendingNodeId = nodeId;
         pendingAtMs = nowMs;
+        return fresh;
     }
     void clearPending() { pendingNodeId = 0; }
     bool hasPending(uint32_t nowMs) const { return pendingNodeId != 0 && (nowMs - pendingAtMs) < PENDING_TTL_MS; }
@@ -66,4 +69,48 @@ class GatewayPairing
         uint32_t atMs = 0;
     };
     Recent recent[8];
+};
+
+// Gateway: estações removidas que ainda não confirmaram que se apagaram. O pedido é repetido até a confirmação.
+class FarmLeaveTracker
+{
+  public:
+    static constexpr size_t MAX = 16;
+    static constexpr size_t SERIALIZED_MAX = 6 + MAX * 4;
+    static constexpr uint32_t FIRST_RETRY_MS = 30 * 1000, MAX_RETRY_MS = 60 * 60 * 1000;
+
+    void add(uint32_t node); // pedido devido já; lista cheia: descarta a mais antiga
+    bool remove(uint32_t node);
+    bool contains(uint32_t node) const;
+    size_t count() const { return n; }
+    uint32_t nodeAt(size_t i) const { return i < n ? slots[i].node : 0; }
+    uint32_t takeDue(uint32_t nowMs); // nó a quem pedir agora (e agenda a próxima vez); 0 = nenhum
+
+    size_t serialize(uint8_t *buf, size_t cap) const; // bytes gravados; 0 = buffer pequeno
+    bool deserialize(const uint8_t *buf, size_t len);
+
+  private:
+    static constexpr uint32_t MAGIC = 0x314C5249; // "IRL1"
+    struct Slot {
+        uint32_t node = 0;
+        uint32_t sentMs = 0;
+        uint32_t waitMs = 0; // 0 = nunca pedido neste boot
+    };
+    Slot slots[MAX];
+    size_t n = 0;
+};
+
+// Estação: só se apaga se o gateway devolver o número sorteado aqui. Assim um pedido gravado do ar e repetido depois
+// de um novo pareamento não apaga nada.
+class FarmLeaveChallenge
+{
+  public:
+    static constexpr uint32_t VALID_MS = 2 * 60 * 1000;
+
+    uint32_t issue(uint32_t random, uint32_t nowMs); // pedido repetido dentro do prazo recebe o mesmo número
+    bool confirm(uint32_t value, uint32_t nowMs);    // vale uma vez
+
+  private:
+    uint32_t nonce = 0; // 0 = nenhum em aberto
+    uint32_t issuedMs = 0;
 };

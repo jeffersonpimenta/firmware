@@ -4,12 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Irrigação</title>
-    <link rel="stylesheet" href="/irrigacao/shared/style.css" />
+    <link rel="icon" href="data:," />
   </head>
   <body>
     <!-- Bootstrap: consulta o papel do device e redireciona para a SPA certa.
          Nenhuma SPA pesada carrega aqui. route.js preserva a query string. -->
-    <main class="view"><p class="muted" style="padding:1rem">A carregar…</p></main>
+    <main><p style="padding:1rem;font-family:sans-serif">A carregar…</p></main>
     <script>if(new URLSearchParams(location.search).has('mock')){document.write('<script src="/irrigacao/dev/mock.js"><\/script>');}</script>
     <script src="/irrigacao/shared/route.js"></script>
   </body>

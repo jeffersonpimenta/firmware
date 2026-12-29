@@ -1498,6 +1498,15 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         size_t numbytes = beginSending(txp);
 
         int res = launchTransmit(numbytes);
+#ifdef IRRIGATION_BENCH_TRACE // test/irrigation_sim/board_station.py hands these frames to the simulated gateway
+        {
+            static char hex[2 * MAX_LORA_PAYLOAD_LEN + 1];
+            for (size_t i = 0; i < numbytes && i < MAX_LORA_PAYLOAD_LEN; i++)
+                snprintf(hex + 2 * i, 3, "%02x", ((const uint8_t *)&radioBuffer)[i]);
+            LOG_INFO("BENCH TX %d", res);
+            Serial.printf("\nBENCH FRAME %s\n", hex);
+        }
+#endif
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("startTransmit failed, error=%d", res);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);

@@ -3,8 +3,8 @@
 bool SeqTable::checkAndUpdate(uint32_t sender, uint32_t seq)
 {
     Entry *empty = nullptr;
-    Entry *lowest = &entries[0];
-    for (auto &e : entries) {
+    Entry *lowest = &table[0];
+    for (auto &e : table) {
         if (e.node == sender) {
             if (seq <= e.seq)
                 return false;
@@ -24,8 +24,16 @@ bool SeqTable::checkAndUpdate(uint32_t sender, uint32_t seq)
 
 uint32_t SeqTable::lastSeq(uint32_t sender) const
 {
-    for (const auto &e : entries)
+    for (const auto &e : table)
         if (e.node == sender)
             return e.seq;
     return 0;
+}
+
+void SeqTable::restart(uint32_t sender, uint32_t seq)
+{
+    for (auto &e : table)
+        if (e.node == sender)
+            e = Entry();
+    checkAndUpdate(sender, seq);
 }

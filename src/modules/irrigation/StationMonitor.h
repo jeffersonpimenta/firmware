@@ -15,7 +15,8 @@ enum class AlertType : uint8_t {
     CMD_FAIL,
     CONFIG_ADOPTED,
     NIVEL_BOIA_MUDA, // = 10 — boia muda além do timeout (fail-safe desligou a bomba)
-    GRUPO            // = 11 — problema num grupo hidráulico; node = 0, arg = HydraulicGroupEngine::alertArg
+    GRUPO,           // = 11 — problema num grupo hidráulico; node = 0, arg = HydraulicGroupEngine::alertArg
+    GRAVACAO         // = 12 — algo não foi salvo na flash e some se a placa reiniciar; node = 0
 };
 
 struct Alert {
@@ -25,6 +26,12 @@ struct Alert {
     uint32_t atMs = 0;
     bool acked = false; // reconhecido individualmente pelo painel (ack por-alerta)
 };
+
+// arg de CMD_FAIL: zona, e o motivo da recusa (0 = ninguém respondeu).
+inline uint32_t cmdFailArg(uint8_t zoneId, uint8_t reason)
+{
+    return zoneId | (uint32_t)reason << 8;
+}
 
 class AlertCenter {
   public:

@@ -147,6 +147,7 @@ static void test_without_a_task_saves_are_immediate_and_report_failure()
     TEST_ASSERT_EQUAL_UINT32(1, writes.size());
     failNext = 1000;
     TEST_ASSERT_FALSE(put(w, "/a", "y"));
+    TEST_ASSERT_EQUAL_UINT32(1, w.lostWrites()); // becomes the alert on the panel
 }
 
 static void test_empty_save_is_rejected()

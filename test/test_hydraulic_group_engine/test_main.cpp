@@ -1204,6 +1204,27 @@ static void test_blocked_pump_never_starts()
     TEST_ASSERT_TRUE(r.out[9].on);
 }
 
+// The gateway fails a waiting button only for zones still asked to open: a close must not be reported as refused.
+static void test_wants_follows_open_requests_only()
+{
+    HydraulicGroupEngine e;
+    e.reset();
+    TEST_ASSERT_FALSE(e.wants(1, 1));
+    TEST_ASSERT_FALSE(e.wants(1, 0));
+    TEST_ASSERT_FALSE(e.wants(0, 1));
+    e.setDesired(1, 1, true, 600);
+    TEST_ASSERT_TRUE(e.wants(1, 1));
+    TEST_ASSERT_FALSE(e.wants(1, 2));
+    e.setDesired(1, 1, false, 0);
+    TEST_ASSERT_FALSE(e.wants(1, 1));
+
+    Rig r(grp());
+    r.e.setDesired(1, 1, true, 600);
+    r.e.setPumpBlocked(1, true);
+    r.run(1);
+    TEST_ASSERT_FALSE(r.e.wants(1, 1)); // given up by the engine
+}
+
 // Blocked at any point of the cycle: the pump goes off at once, minimum run or not, then the valves close.
 static void test_block_mid_cycle_stops_and_drains()
 {
@@ -1500,6 +1521,7 @@ void setup()
     RUN_TEST(test_unanswered_pump_start_is_switched_off);
     RUN_TEST(test_waits_for_min_open_zones);
     RUN_TEST(test_blocked_pump_never_starts);
+    RUN_TEST(test_wants_follows_open_requests_only);
     RUN_TEST(test_block_mid_cycle_stops_and_drains);
     RUN_TEST(test_max_open_one_runs_zones_in_turn);
     RUN_TEST(test_max_open_close_first_never_exceeds);

@@ -591,6 +591,27 @@ void test_cmdValvula_toggle_action_roundtrip()
     TEST_ASSERT_EQUAL_UINT8(ACTION_TOGGLE, out.action);
 }
 
+// MSG_FARM_LEAVE makes a station erase itself: a truncated or unknown message must never decode.
+static void test_farmLeave_roundTripAndRejectsBadInput()
+{
+    using namespace IrrigationProto;
+    uint8_t buf[32];
+    size_t n = encodeFarmLeave(buf, sizeof(buf), 9, FarmLeave{LEAVE_CONFIRM, 0xDEADBEEF});
+    TEST_ASSERT_EQUAL_UINT(HEADER_LEN + 5, n);
+    TEST_ASSERT_EQUAL_UINT(0, encodeFarmLeave(buf, n - 1, 9, FarmLeave{LEAVE_CONFIRM, 1}));
+    n = encodeFarmLeave(buf, sizeof(buf), 9, FarmLeave{LEAVE_CONFIRM, 0xDEADBEEF});
+    Header h;
+    TEST_ASSERT_TRUE(decodeHeader(buf, n, h));
+    TEST_ASSERT_EQUAL_UINT8(MSG_FARM_LEAVE, h.type);
+    FarmLeave out;
+    TEST_ASSERT_TRUE(decodeFarmLeave(buf, n, out));
+    TEST_ASSERT_EQUAL_UINT8(LEAVE_CONFIRM, out.kind);
+    TEST_ASSERT_EQUAL_HEX32(0xDEADBEEF, out.nonce);
+    TEST_ASSERT_FALSE(decodeFarmLeave(buf, n - 1, out));
+    buf[HEADER_LEN] = LEAVE_DONE + 1;
+    TEST_ASSERT_FALSE(decodeFarmLeave(buf, n, out));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -631,6 +652,7 @@ void setup()
     RUN_TEST(test_remoteLed_roundTrip);
     RUN_TEST(test_cmdValvula_toggle_action_roundtrip);
     RUN_TEST(test_p2p_toggle_peer_needs_service_flag_to_authorize);
+    RUN_TEST(test_farmLeave_roundTripAndRejectsBadInput);
     exit(UNITY_END());
 }
 

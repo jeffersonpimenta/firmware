@@ -6,13 +6,24 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-static void test_arm_then_clear_before_timeout_no_fire()
+// A REMOTE_LED push only reports zone state. It used to disarm the input, so the NACK that followed it was no
+// longer recognised and a press refused by an interlock kept showing OK.
+static void test_led_push_stops_the_direct_command_but_not_the_answer()
 {
-    RemoteFallbackTracker t(2000);
-    t.arm(1, 1000);
-    t.clear(1); // REMOTE_LED chegou
+    RemoteFallbackTracker t(5000);
+    t.arm(1, 1000, 77);
+    t.cancelDirect();
+    TEST_ASSERT_EQUAL_UINT8(1, t.answer(77));
+
+    t.arm(1, 10000, 78);
+    t.cancelDirect();
+    uint32_t seq = 0;
+    TEST_ASSERT_EQUAL_UINT8(1, t.takeResend(12500, seq)); // the trigger itself may have been lost
     uint8_t out[4];
-    TEST_ASSERT_EQUAL_UINT(0, t.takeExpired(4000, out, 4));
+    TEST_ASSERT_EQUAL_UINT(0, t.takeExpired(15000, out, 4));
+
+    t.arm(1, 20000, 79); // the next press falls back again
+    TEST_ASSERT_EQUAL_UINT(1, t.takeExpired(25000, out, 4));
 }
 
 static void test_arm_expires_fires_once()
@@ -127,7 +138,7 @@ static void test_answer_cache_drops_the_oldest_when_full()
 void setup()
 {
     UNITY_BEGIN();
-    RUN_TEST(test_arm_then_clear_before_timeout_no_fire);
+    RUN_TEST(test_led_push_stops_the_direct_command_but_not_the_answer);
     RUN_TEST(test_arm_expires_fires_once);
     RUN_TEST(test_rearm_same_index_resets_deadline);
     RUN_TEST(test_gateway_answer_cancels_the_direct_command);

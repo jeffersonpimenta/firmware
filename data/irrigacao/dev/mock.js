@@ -15,7 +15,9 @@ const MOCK_DATA = {
     pairingPending: true,
     pairingNodeId: 0xc0ffee01,
     pairingSecondsLeft: 90,
+    farmName: 'Fazenda Bela Vista',
     selfNode: 0x0a0a0a0a, // "Gateway (local)" — saída na própria placa do gateway
+    self: { outputs: [{ tipo: 0, index: 0 }, { tipo: 0, index: 1 }, { tipo: 1, index: 0 }, { tipo: 1, index: 1 }], inputMask: 15, sensorMask: 3 },
   },
   stations: [
     {
@@ -39,6 +41,8 @@ const MOCK_DATA = {
         { tipo: 0, index: 0, label: 'Válvula 1' },
         { tipo: 0, index: 1, label: 'Válvula 2' },
       ],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0xe5f6a7b8,
@@ -61,6 +65,8 @@ const MOCK_DATA = {
         { tipo: 0, index: 0, label: 'Válvula 1' },
         { tipo: 1, index: 0, label: 'GPO 1' },
       ],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0x12345678,
@@ -80,6 +86,8 @@ const MOCK_DATA = {
       vbatAvisoCentiV: 1220,
       vbatCriticaCentiV: 1180,
       outputs: [{ tipo: 1, index: 0, label: 'GPO 1' }],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0x0badcafe, // cadastrada, mas nunca ouvida desde o boot do gateway
@@ -99,6 +107,8 @@ const MOCK_DATA = {
       vbatAvisoCentiV: 1220,
       vbatCriticaCentiV: 1180,
       outputs: [{ tipo: 0, index: 0, label: 'Válvula 1' }],
+      inputMask: 15,
+      sensorMask: 3,
     },
   ],
   zones: [
@@ -170,6 +180,15 @@ const MOCK_DATA = {
     },
   ],
   sensors: [
+    {
+      node: 0x0a0a0a0a,
+      nome: 'Gateway (local)',
+      tamper: false,
+      sensores: [
+        { idx: 0, nome: 'Boia poço', tipo: 0, valor: 1 },
+        { idx: 1, nome: 'Pressão', tipo: 1, valor: 210 },
+      ],
+    },
     {
       node: 0xa1b2c3d4,
       nome: 'Estação Horta',
@@ -279,8 +298,10 @@ const MOCK_DATA = {
   // Fonte de Acionamento — entradas físicas de qualquer nó acionam zonas.
   // Chave: "<node>:<i>" → { node, i, mode, invertido, targetZoneId, active, driving }
   acInputs: {
-    '168430090:0': { node: 168430090, i: 0, mode: 1, invertido: false, active: true, targetZoneId: 1, driving: true },
-    '168430090:1': { node: 168430090, i: 1, mode: 0, invertido: false, active: false, targetZoneId: 0, driving: false },
+    '168430090:0': { node: 168430090, i: 0, mode: 1, invertido: true, active: true, targetZoneId: 1, driving: true },
+    '168430090:1': { node: 168430090, i: 1, mode: 0, invertido: true, active: false, targetZoneId: 0, driving: false },
+    '168430090:2': { node: 168430090, i: 2, mode: 3, invertido: true, active: false, targetZoneId: 0, driving: false },
+    '168430090:3': { node: 168430090, i: 3, mode: 0, invertido: true, active: false, targetZoneId: 0, driving: false },
     '2712847316:0': { node: 2712847316, i: 0, mode: 2, invertido: true, active: false, targetZoneId: 2, driving: false },
   },
 
@@ -300,6 +321,7 @@ const MOCK_DATA = {
     uptimeS: 1234567,
     nowEpoch: Math.floor(Date.now() / 1000),
     hasTime: true,
+    gwHeardS: 120, gwSnrQuarterDb: 26, hasBle: false,
   },
   portalSensors: {
     sensors: [
@@ -528,6 +550,15 @@ let timeState = {
   manualSetAtMs: null,
 };
 
+// Espelha MqttConfig::applyJson() e gwBuildMqttStatus(): a senha nunca volta.
+const mqttState = { ativo: false, servidor: '', porta: 8883, usuario: '', senha: '', since: Date.now() };
+function mqttView() {
+  const { ativo, servidor, porta, usuario, senha, since } = mqttState;
+  const haS = Math.floor((Date.now() - since) / 1000);
+  const estado = !ativo ? 'desligado' : haS < 2 ? 'conectando' : 'conectado';
+  return { ativo, servidor, porta, usuario, temSenha: !!senha, estado, haS: estado === 'conectado' ? haS - 2 : haS };
+}
+
 // Espelha buildTimeStatus() do backend (IrrigationWebApi.cpp).
 function mockTimeStatus() {
   const nowEpoch =
@@ -725,6 +756,7 @@ window.fetch = async function (url, opts) {
 
   // GET
   if (path.startsWith('/time')) return mockResponse(mockTimeStatus());
+  if (path === '/mqtt') return mockResponse(mqttView());
   if (path.startsWith('/zones')) return mockResponse(zonesView());
   if (path.startsWith('/stations')) return mockResponse(STATE.stations);
   if (path.startsWith('/overview')) return mockResponse(overviewView());
@@ -900,8 +932,25 @@ function zoneInUse(id) {
 }
 
 const intIn = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+function mqttApply(b) {
+  const err = (m) => mockResponse({ errors: [m] }, 400);
+  if (typeof b.ativo !== 'boolean') return err('campo ativo ausente');
+  if (typeof b.servidor !== 'string') return err('servidor inválido');
+  if (typeof b.usuario !== 'string') return err('usuário inválido');
+  if (!intIn(b.porta, 1, 65535)) return err('porta inválida');
+  const ip = /^[\d.]+$/.test(b.servidor);
+  const okHost = ip ? /^\d{1,3}(\.\d{1,3}){3}$/.test(b.servidor) && b.servidor.split('.').every((n) => n <= 255) : /^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(b.servidor);
+  if ((b.ativo || b.servidor) && !okHost) return err('servidor inválido: só o nome, sem https:// nem barras');
+  if ((b.ativo || b.usuario) && !/^[a-z0-9_]{3,32}$/.test(b.usuario)) return err('usuário inválido: 3 a 32 letras minúsculas, números ou _');
+  const same = ['servidor', 'porta', 'usuario'].every((k) => b[k] === mqttState[k]);
+  const senha = b.senha || (same ? mqttState.senha : '');
+  if (b.ativo && !senha) return err('digite a senha');
+  Object.assign(mqttState, { ativo: b.ativo, servidor: b.servidor, porta: b.porta, usuario: b.usuario, senha, since: Date.now() });
+  return mockResponse(mqttView());
+}
 
 function handlePost(path, body) {
+  if (path === '/mqtt') return mqttApply(body);
   // Horário (relógio do gateway) — espelha hTimeSet/hTimezone/hTimeSync do backend.
   if (path === '/time/sync') {
     if (!wifiState.connectedSsid) return mockResponse({ ok: false, reason: 'sem WiFi' }, 409);
@@ -984,30 +1033,32 @@ function handlePost(path, body) {
     if (body.kind === 'approve_pairing') {
       // §6: aprova → abre janela; simula o nó pareando (vira estação nova "pendente").
       const node = STATE.overview.pairingNodeId;
-      STATE.overview.pairingPending = false;
-      STATE.overview.pairingSecondsLeft = 0;
-      if (node && !STATE.stations.some((s) => s.node === node)) {
-        STATE.stations.push({
-          node,
-          name: 'Nova estação',
-          sync: 'pendente',
-          heard: false,
-          secsSinceHeard: 0,
-          vbatCentiV: 0,
-          vpanelCentiV: 0,
-          snrQuarterDb: 0,
-          rssiDbm: 0,
-          rebootCount: 0,
-          flags: 0,
-          lat: 0,
-          lon: 0,
-          hbMinutes: 10,
-          vbatAvisoCentiV: 1220,
-          vbatCriticaCentiV: 1180,
-          outputs: [],
-        });
-        STATE.overview.stationCount = STATE.stations.length;
-      }
+      setTimeout(() => { // a estação só pergunta de novo a cada 10 s
+        STATE.overview.pairingPending = false;
+        STATE.overview.pairingSecondsLeft = 0;
+        if (node && !STATE.stations.some((s) => s.node === node)) {
+          STATE.stations.push({
+            node,
+            name: 'Nova estação',
+            sync: 'pendente',
+            heard: false,
+            secsSinceHeard: 0,
+            vbatCentiV: 0,
+            vpanelCentiV: 0,
+            snrQuarterDb: 0,
+            rssiDbm: 0,
+            rebootCount: 0,
+            flags: 0,
+            lat: 0,
+            lon: 0,
+            hbMinutes: 10,
+            vbatAvisoCentiV: 1220,
+            vbatCriticaCentiV: 1180,
+            outputs: [],
+          });
+          STATE.overview.stationCount = STATE.stations.length;
+        }
+      }, 6000);
       return mockResponse({ ok: true });
     }
     if (body.kind === 'ack') {
@@ -1240,7 +1291,7 @@ function handlePost(path, body) {
     const node = Number(body.node);
     const i = Number(body.i);
     const key = node + ':' + i;
-    delete STATE.acInputs[key];
+    if (STATE.acInputs[key]) Object.assign(STATE.acInputs[key], { mode: 0, invertido: false, targetZoneId: 0, driving: false }); // como o gateway: a entrada continua na lista
     return mockResponse({ ok: true });
   }
   // Importar backup (restaurar)

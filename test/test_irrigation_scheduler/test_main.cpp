@@ -201,6 +201,26 @@ static void test_serializeRoundTrip()
     TEST_ASSERT_EQUAL(T::OPEN, c.tick(MONDAY + 480 * 60).type);
 }
 
+// The file on flash is written with SERIALIZED_MAX: a full table must fit, and files of the 8-program firmware still load.
+static void test_full_table_fits_its_file()
+{
+    ProgramScheduler s;
+    for (uint8_t i = 1; i <= ProgramScheduler::MAX_PROGRAMS; i++)
+        TEST_ASSERT_TRUE(s.upsert(mkProg(i, 480, 2)));
+    TEST_ASSERT_FALSE(s.upsert(mkProg(ProgramScheduler::MAX_PROGRAMS + 1, 480, 2)));
+    uint8_t buf[ProgramScheduler::SERIALIZED_MAX];
+    const size_t n = s.serialize(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_UINT(sizeof(buf), n);
+    ProgramScheduler c;
+    TEST_ASSERT_TRUE(c.deserialize(buf, n));
+    TEST_ASSERT_EQUAL_UINT(ProgramScheduler::MAX_PROGRAMS, c.count());
+
+    const size_t eight = 6 + 8 * 30;
+    buf[5] = 8;
+    TEST_ASSERT_TRUE(c.deserialize(buf, eight));
+    TEST_ASSERT_EQUAL_UINT(8, c.count());
+}
+
 static void test_remaining_time_of_the_current_step()
 {
     ProgramScheduler s;
@@ -278,6 +298,7 @@ void setup()
     RUN_TEST(test_disabledAndZeroTimeIgnored);
     RUN_TEST(test_abortStopsRun);
     RUN_TEST(test_serializeRoundTrip);
+    RUN_TEST(test_full_table_fits_its_file);
     RUN_TEST(test_remaining_time_of_the_current_step);
     RUN_TEST(test_dropped_queue_does_not_start_another_program);
     RUN_TEST(test_openZoneOf_running_program);

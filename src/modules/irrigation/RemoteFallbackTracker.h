@@ -3,7 +3,7 @@
 #include "IrrigationSettings.h" // MAX_DIGITAL_IN
 
 // Rastreia, por entrada-botão, um gatilho pendente que vira comando direto (P2P
-// fallback) se o gateway não responder (ACK/NACK do gatilho ou REMOTE_LED) dentro de windowMs. Puro.
+// fallback) se o gateway não responder (ACK/NACK do gatilho) dentro de windowMs. Puro.
 class RemoteFallbackTracker {
   public:
     static constexpr uint8_t NONE = 0xFF;
@@ -16,6 +16,7 @@ class RemoteFallbackTracker {
         if (idx >= IrrigationSettings::MAX_DIGITAL_IN)
             return;
         slots[idx].armed = true;
+        slots[idx].noDirect = false;
         slots[idx].dueMs = nowMs + window;
         slots[idx].resendMs = nowMs + window / 2;
         slots[idx].resend = seq != 0;
@@ -42,10 +43,11 @@ class RemoteFallbackTracker {
             }
         return NONE;
     }
-    void clear(uint8_t idx)
+    // O gateway está vivo (REMOTE_LED): nenhum comando direto sai, mas a resposta ao gatilho segue esperada.
+    void cancelDirect()
     {
-        if (idx < IrrigationSettings::MAX_DIGITAL_IN)
-            slots[idx].armed = false;
+        for (auto &s : slots)
+            s.noDirect = true;
     }
     // Preenche out[] com índices expirados (dispara 1×), limpando-os. Retorna a contagem.
     size_t takeExpired(uint32_t nowMs, uint8_t *out, size_t cap)
@@ -54,7 +56,7 @@ class RemoteFallbackTracker {
         for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
             if (slots[i].armed && (int32_t)(nowMs - slots[i].dueMs) >= 0) {
                 slots[i].armed = false;
-                if (k < cap)
+                if (!slots[i].noDirect && k < cap)
                     out[k++] = i;
             }
         }
@@ -65,6 +67,7 @@ class RemoteFallbackTracker {
     struct Slot {
         bool armed = false;
         bool resend = false;
+        bool noDirect = false; // vencido o prazo, só desarma
         uint32_t dueMs = 0;
         uint32_t resendMs = 0;
         uint32_t seq = 0;

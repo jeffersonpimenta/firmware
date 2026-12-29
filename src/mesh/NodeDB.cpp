@@ -780,6 +780,12 @@ NodeDB::NodeDB()
     moduleConfig.neighbor_info.update_interval =
         Default::getConfiguredOrMinimumValue(moduleConfig.neighbor_info.update_interval, min_neighbor_info_broadcast_secs);
 
+#if defined(CUSTOM_IRRIGATION) && defined(USERPREFS_LORACONFIG_CHANNEL_NUM)
+    // A board set up by an older firmware derives its slot from the channel name and would not hear the updated ones
+    if (config.lora.channel_num == 0)
+        config.lora.channel_num = USERPREFS_LORACONFIG_CHANNEL_NUM;
+#endif
+
     // Don't let licensed users to rebroadcast encrypted packets
     if (owner.is_licensed) {
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY;

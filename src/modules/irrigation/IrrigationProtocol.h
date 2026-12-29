@@ -39,6 +39,7 @@ enum MsgType : uint8_t {
     MSG_CMD_MAINT = 13, // janela de manutenção do tamper (panel → gateway → estação)
     MSG_REMOTE_TRIGGER = 14, // entrada digital remota (painel → gateway)
     MSG_REMOTE_LED = 15,     // estado de LEDs remoto (gateway → painel)
+    MSG_FARM_LEAVE = 16,     // estação removida: apagar tudo da fazenda; só vale cifrado com a chave do par (PKI)
 };
 
 enum AckStatus : uint8_t { ACK_OK = 0, ACK_NACK = 1 };
@@ -194,6 +195,18 @@ struct ResyncSeq {
     uint32_t lastSeq; // válido só no REPLY: last_seq registrado p/ o remetente do REQUEST
 };
 
+enum FarmLeaveKind : uint8_t {
+    LEAVE_REQUEST = 0,   // gateway → estação
+    LEAVE_CHALLENGE = 1, // estação → gateway: devolva este número
+    LEAVE_CONFIRM = 2,   // gateway → estação, com o número
+    LEAVE_DONE = 3,      // estação → gateway: vai se apagar agora
+};
+
+struct FarmLeave {
+    uint8_t kind;
+    uint32_t nonce; // 0 no REQUEST
+};
+
 struct PingSurvey {
     uint8_t kind;         // 0 = PROBE (sonda, req), 1 = REPLY
     uint8_t role;         // IrrigationRole (válido no REPLY)
@@ -219,6 +232,7 @@ size_t encodeCmdMaint(uint8_t *buf, size_t len, uint32_t seq, const CmdMaint &m)
 size_t encodeRemoteTrigger(uint8_t *buf, size_t len, uint32_t seq, const RemoteTrigger &m);
 size_t encodeRemoteLed(uint8_t *buf, size_t len, uint32_t seq, const RemoteLed &m);
 size_t encodeResyncSeq(uint8_t *buf, size_t len, uint32_t seq, const ResyncSeq &m);
+size_t encodeFarmLeave(uint8_t *buf, size_t len, uint32_t seq, const FarmLeave &m);
 size_t encodePingSurvey(uint8_t *buf, size_t len, uint32_t seq, const PingSurvey &m);
 
 // decodeHeader primeiro; depois o decode do corpo conforme header.type.
@@ -236,6 +250,7 @@ bool decodeCmdMaint(const uint8_t *buf, size_t len, CmdMaint &out);
 bool decodeRemoteTrigger(const uint8_t *buf, size_t len, RemoteTrigger &out);
 bool decodeRemoteLed(const uint8_t *buf, size_t len, RemoteLed &out);
 bool decodeResyncSeq(const uint8_t *buf, size_t len, ResyncSeq &out);
+bool decodeFarmLeave(const uint8_t *buf, size_t len, FarmLeave &out);
 bool decodePingSurvey(const uint8_t *buf, size_t len, PingSurvey &out);
 
 // Marca um pacote já codificado como originado pelo nó de serviço (§11.5); flags no offset 2 (LE).

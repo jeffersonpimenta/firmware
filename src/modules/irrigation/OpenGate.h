@@ -114,3 +114,54 @@ class CloseQueue
     uint32_t lastRadioMs = 0;
     bool sentAny = false;
 };
+
+// Reinício ou reset de fábrica do gateway: fecha tudo antes, com teto de tempo. Só RAM: uma queda de energia
+// cancela o pedido e o gateway volta inteiro, ainda com a chave para comandar as estações.
+class RestartSequence
+{
+  public:
+    static constexpr uint32_t UNSURE_MS = 30000; // só faltam respostas de quem não consta aberto (3 envios a 8 s)
+    static constexpr uint32_t HURRY_MS = 60000;  // a drenagem de um grupo pode ir a 600 s: daqui em diante não se espera
+    static constexpr uint32_t LIMIT_MS = 120000; // estação que não responde não impede o reinício
+    enum class Goal : uint8_t { NONE, REBOOT, FACTORY_RESET };
+    enum class Step : uint8_t { NONE, WAIT, CLOSE_AGAIN, HURRY, FINISH };
+
+    // true = começou agora: quem chama manda fechar tudo. Repetir não reinicia o prazo; o reset prevalece sobre o reboot.
+    bool request(Goal g, uint32_t nowMs)
+    {
+        const bool first = wanted == Goal::NONE && g != Goal::NONE;
+        if (first)
+            sinceMs = nowMs;
+        if (g > wanted) {
+            wanted = g;
+            finished = false;
+        }
+        return first;
+    }
+    bool active() const { return wanted != Goal::NONE; } // até o reboot: nada pode abrir
+    Goal goal() const { return wanted; }
+    bool hurried() const { return hurry; }
+
+    // open = há saída que consta aberta, ou grupo em ciclo; busy = há fechamento na fila ou sem resposta.
+    Step tick(uint32_t nowMs, bool open, bool busy)
+    {
+        if (!active() || finished)
+            return Step::NONE;
+        const uint32_t elapsed = nowMs - sinceMs;
+        if (elapsed >= LIMIT_MS || (!open && (!busy || elapsed >= UNSURE_MS))) {
+            finished = true;
+            return Step::FINISH;
+        }
+        if (!hurry && elapsed >= HURRY_MS) {
+            hurry = true;
+            return Step::HURRY;
+        }
+        return busy ? Step::WAIT : Step::CLOSE_AGAIN;
+    }
+
+  private:
+    Goal wanted = Goal::NONE;
+    bool finished = false;
+    bool hurry = false;
+    uint32_t sinceMs = 0;
+};

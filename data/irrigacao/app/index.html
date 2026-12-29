@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta http-equiv="Content-Security-Policy" content="@CSP@" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1f211d" media="(prefers-color-scheme: dark)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Irrigação" />
+    <title>Irrigação</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <link rel="stylesheet" href="../shared/style.css" />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <div class="farm" id="farmName">Irrigação</div>
+        <select class="farm hidden" id="farmPick" aria-label="Controlador mostrado"></select>
+        <div class="sub" id="linkState"></div>
+      </div>
+      <button id="timeBadge" class="chip neutral timebadge hidden" aria-label="Horário do gateway"></button>
+    </header>
+    <div id="appbar" class="netbar hidden" role="status"></div>
+    <div id="netbar" class="netbar hidden"><span role="status" id="netMsg"></span><span id="netAge"></span></div>
+    <div id="subbar" class="subbar hidden">
+      <button class="subback" id="subBack">‹ Mais</button>
+      <h1 class="subtitle" id="subTitle"></h1>
+    </div>
+    <main id="view" class="view"></main>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <nav class="tabs gwtabs">
+      <button data-tab="overview" class="tab"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9h-6v-6H9v6H3z"/></svg>Visão&nbsp;Geral</button>
+      <button data-tab="stations" class="tab"><svg viewBox="0 0 24 24"><path d="M12 13v8M8 16a6 6 0 010-8M16 8a6 6 0 010 8M5 19A10 10 0 015 5M19 5a10 10 0 010 14"/></svg>Estações</button>
+      <button data-tab="zones" class="tab"><svg viewBox="0 0 24 24"><path d="M12 3s7 7.5 7 12a7 7 0 01-14 0c0-4.5 7-12 7-12z"/></svg>Zonas</button>
+      <button data-tab="programs" class="tab"><svg viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/></svg>Programas</button>
+      <button data-tab="mais" class="tab"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Mais</button>
+    </nav>
+    <script src="vendor/mqtt.min.js"></script>
+    <script src="site-config.js"></script>
+    <script src="mqtt-transport.js"></script>
+    <script src="login.js"></script>
+    <script src="../shared/api.js"></script>
+    <script src="../gateway/app.js"></script>
+    <script src="avisos.js"></script>
+    <script src="extras.js"></script>
+    <script src="config.js"></script>
+  </body>
+</html>

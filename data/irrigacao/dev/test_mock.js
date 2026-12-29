@@ -181,6 +181,17 @@ async function testLiveState() {
     }
     check((await post(url, { ...b, id: 200 })).ok === true, url + ': id válido aceito');
   }
+  // Acesso remoto: a senha nunca volta e não vale para outro servidor, porta ou usuário.
+  const rm = { ativo: true, servidor: 'mqtt.a.com', porta: 8883, usuario: 'sitio' };
+  check((await post('/api/gateway/mqtt', rm)).status === 400, 'mqtt: ligar sem senha recusado');
+  let m = await post('/api/gateway/mqtt', { ...rm, senha: 'segredo' });
+  check(m.status === 200 && m.temSenha && !JSON.stringify(m).includes('segredo'), 'mqtt: salva e não devolve a senha');
+  check((await post('/api/gateway/mqtt', rm)).status === 200, 'mqtt: sem senha mantém a guardada');
+  check((await post('/api/gateway/mqtt', { ...rm, porta: 8884 })).status === 400, 'mqtt: outra porta exige a senha');
+  check((await post('/api/gateway/mqtt', { ...rm, servidor: '1.2.3.999', senha: 'x' })).status === 400, 'mqtt: IPv4 malformado');
+  clockMs += 5000;
+  m = await get('/api/gateway/mqtt');
+  check(m.estado === 'conectado' && m.haS === 3 && m.servidor === 'mqtt.a.com', 'mqtt: estado e tempo');
   // Meteorologia: desligada de fábrica; recusas como no firmware.
   const wx = () => get('/api/gateway/weather');
   const wxPost = (p, b) => post('/api/gateway/weather' + p, b);

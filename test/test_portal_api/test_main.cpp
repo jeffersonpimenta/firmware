@@ -30,7 +30,9 @@ static void test_buildNodeState_json()
     c.vbatCentiV = 1250;
     c.flags = 0;
     c.apSecondsLeft = 540;
-    char buf[512];
+    c.gwHeardS = 90;
+    c.gwSnrQuarterDb = -14;
+    char buf[640];
     size_t n = buildNodeState(c, buf, sizeof(buf));
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_TRUE(contains(buf, "\"role\":0"));
@@ -40,6 +42,9 @@ static void test_buildNodeState_json()
     TEST_ASSERT_TRUE(contains(buf, "\"valveStates\":1"));
     TEST_ASSERT_TRUE(contains(buf, "\"vbatCentiV\":1250"));
     TEST_ASSERT_TRUE(contains(buf, "\"apSecondsLeft\":540"));
+    TEST_ASSERT_TRUE(contains(buf, "\"gwHeardS\":90"));
+    TEST_ASSERT_TRUE(contains(buf, "\"gwSnrQuarterDb\":-14"));
+    TEST_ASSERT_TRUE(contains(buf, "\"hasBle\":false"));
 }
 
 static void test_buildNodeState_truncationReturnsZero()
@@ -474,8 +479,11 @@ static void test_wifiConnectProgress_always_ends()
     a = runningAttempt();
     a.canReconnect = false; // nothing will retry before a reboot
     WifiConnectCtx c = progressOf(a);
-    TEST_ASSERT_TRUE(c.state == WifiConnectState::Error);
-    TEST_ASSERT_EQUAL_STRING("Rede salva. Reinicie o gateway para conectar.", c.error); // fits error[48]
+    TEST_ASSERT_TRUE(c.state == WifiConnectState::Restart); // saved, not a failure
+    TEST_ASSERT_EQUAL_STRING("", c.error);
+    char buf[160];
+    TEST_ASSERT_TRUE(buildWifiConnect(c, buf, sizeof(buf)) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"state\":\"restart\""));
 }
 static void test_wifiAttemptFailure_ignores_previous_attempt()
 {
@@ -624,10 +632,10 @@ static void test_parseValveClose()
 static void test_parseProvision_long_farm_name_is_cut_between_characters()
 {
     ProvisionReq p = {};
-    const char *j = "{\"role\":1,\"farmName\":\"Fazenda São João\"}";
+    const char *j = "{\"role\":1,\"farmName\":\"Fazenda Nossa Senhora São João\"}";
     TEST_ASSERT_TRUE(parseProvision(j, strlen(j), p).ok);
     TEST_ASSERT_TRUE(p.hasFarmName);
-    TEST_ASSERT_EQUAL_STRING("Fazenda Sã", p.farmName); // a channel name holds 11 bytes; this is 11
+    TEST_ASSERT_EQUAL_STRING("Fazenda Nossa Senhora S", p.farmName); // 23 bytes, and the next character does not fit
 }
 
 void setup()

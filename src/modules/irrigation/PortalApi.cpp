@@ -30,6 +30,9 @@ size_t buildNodeState(const NodeStateCtx &ctx, char *buf, size_t cap)
     w.keyNum("uptimeS", (int64_t)ctx.uptimeS);
     w.keyNum("nowEpoch", (int64_t)ctx.nowEpoch);
     w.keyBool("hasTime", ctx.hasTime);
+    w.keyNum("gwHeardS", ctx.gwHeardS);
+    w.keyNum("gwSnrQuarterDb", ctx.gwSnrQuarterDb);
+    w.keyBool("hasBle", ctx.hasBle);
     w.endObject();
     return w.done();
 }
@@ -71,9 +74,9 @@ ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out)
         return r;
     }
     out.role = (uint8_t)role;
-    // farmName é opcional; ausência não é erro (só usado no papel GATEWAY p/ nomear o canal).
-    char fn[13] = {0};
-    if (rd.getText("farmName", fn, 12)) { // nome de canal: 11 bytes + NUL
+    // farmName é opcional; ausência não é erro (só o papel GATEWAY o usa).
+    char fn[sizeof(out.farmName)] = {0};
+    if (rd.getText("farmName", fn, sizeof(fn))) {
         memcpy(out.farmName, fn, sizeof(out.farmName));
         out.hasFarmName = fn[0] != '\0';
     }
@@ -302,6 +305,9 @@ size_t buildWifiConnect(const WifiConnectCtx &ctx, char *buf, size_t cap)
     case WifiConnectState::Connecting: s = "connecting"; break;
     case WifiConnectState::Success:    s = "success";    break;
     case WifiConnectState::Error:      s = "error";      break;
+    case WifiConnectState::Restart:
+        s = "restart";
+        break;
     default:                           s = "idle";       break;
     }
     JsonWriter w(buf, cap);
@@ -321,7 +327,7 @@ void wifiConnectProgress(const WifiAttempt &a, WifiConnectCtx &out)
     else if (a.begun && a.connected && a.ssidMatches)
         out.state = WifiConnectState::Success;
     else if (!a.canReconnect)
-        error = "Rede salva. Reinicie o gateway para conectar.";
+        out.state = WifiConnectState::Restart;
     else if (a.failure)
         error = a.failure;
     else if (a.timedOut)

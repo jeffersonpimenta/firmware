@@ -4,6 +4,7 @@
 namespace
 {
 constexpr size_t PROG_ENTRY = 1 + 1 + 1 + 2 + 1 + 8 * 3; // 30 B
+static_assert(ProgramScheduler::SERIALIZED_MAX == 6 + ProgramScheduler::MAX_PROGRAMS * PROG_ENTRY, "SERIALIZED_MAX");
 
 // serialização compartilhada: magic(4)+ver(1)+count(1)+entries
 size_t writeHeader(uint8_t *buf, size_t cap, uint32_t magic, uint8_t count, size_t entrySize)

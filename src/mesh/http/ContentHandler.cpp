@@ -50,6 +50,7 @@ using namespace httpsserver;
 #include "mesh/http/ContentHandler.h"
 #if !MESHTASTIC_EXCLUDE_IRRIGATION
 #include "modules/irrigation/AccessWindowPolicy.h" // WebRequestPolicy
+#include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/IrrigationPortalEndpoints.h"
 #include "modules/irrigation/IrrigationWebEndpoints.h"
 #include "modules/irrigation/ServicePortalEndpoints.h"
@@ -483,6 +484,14 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
             parameter1 = reqPath;
         }
 
+#if !MESHTASTIC_EXCLUDE_IRRIGATION
+        // "/" entrega direto a tela do papel da placa. No portal cativo, só para quem digitou o endereço dela: as
+        // sondas do celular, que pedem "/" a outros nomes, seguem para o redirect abaixo.
+        if (parameter1.empty() && irrigationModule &&
+            (!webServerPortalMode || irrigationIsOwnHost(req->getHeader("Host").c_str())))
+            parameter1 = WebRequestPolicy::homePage(irrigationModule->isProvisioned(), irrigationModule->gwIsGateway());
+#endif
+
         // Assets de irrigacao mudam a cada reflash; forca revalidacao para nao servir
         // app.js/index.html/css velhos do cache do browser (portal cativo).
         if (parameter1.rfind("irrigacao", 0) == 0)
@@ -508,7 +517,12 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
         // NÃO seja um arquivo existente (raiz "/", sondas de captive-portal tipo /generate_204 e
         // /hotspot-detect.html, path desconhecido) redireciona pro portal. Assets reais (/irrigacao/*,
         // /static/*) seguem servidos normalmente abaixo. Dispara o popup de "entrar na rede" no celular.
-        if (webServerPortalMode) {
+        // Quem digitou o endereço da placa com um caminho errado recebe 404: da rede da casa, o IP do portal não abre.
+        bool captive = webServerPortalMode;
+#if !MESHTASTIC_EXCLUDE_IRRIGATION
+        captive = captive && !irrigationIsOwnHost(req->getHeader("Host").c_str());
+#endif
+        if (captive) {
             bool haveFile = false;
             if (!parameter1.empty() && parameter1 != "/") {
                 concurrency::LockGuard g(spiLock);
@@ -587,6 +601,8 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
             has_set_content_type = true;
             res->setHeader("Content-Type", "text/html");
             if (!available) {
+                res->setStatusCode(404);
+                res->setStatusText("Not Found");
                 res->println("Web server is running.<br><br>The content you are looking for can't be found. Please see: <a "
                              "href=https://meshtastic.org/docs/software/web-client/>FAQ</a>.<br><br><a "
                              "href=/admin>admin</a>");

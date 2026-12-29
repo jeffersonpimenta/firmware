@@ -50,6 +50,12 @@ inline bool rootFileAllowed(const char *path)
     return strncmp(path, "irrigacao/", 10) == 0 && !strstr(path, "..") && !strstr(path, "//") && !strpbrk(path, "\\%");
 }
 
+// A tela que abre em "/": o assistente de 1º boot e os papéis que não são gateway usam a do nó.
+inline const char *homePage(bool provisioned, bool gateway)
+{
+    return provisioned && gateway ? "irrigacao/gateway/index.html" : "irrigacao/node/index.html";
+}
+
 struct HostPort {
     const char *name = nullptr;
     size_t nameLen = 0;

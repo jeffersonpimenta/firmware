@@ -44,6 +44,31 @@ static void boundedBodyMiddleware(HTTPRequest *req, HTTPResponse *res, std::func
                        req->getRequestString());
 }
 
+// O pedido foi feito ao endereço desta placa: um dos seus IPs ou o nome dela na rede.
+bool irrigationIsOwnHost(const char *host)
+{
+    if (WebRequestPolicy::isPanelMdnsHost(host))
+        return true;
+    bool known = false;
+#ifndef IRRIGATION_SIM // no simulador não há interface de rede
+    const IPAddress ips[] = {
+        WiFi.softAPIP(),
+        WiFi.localIP(),
+#if HAS_ETHERNET && defined(USE_WS5500)
+        ETH.localIP(),
+#elif HAS_ETHERNET && defined(USE_CH390D)
+        CH390.localIP(),
+#endif
+    };
+    for (const IPAddress &ip : ips) {
+        const String text = ip.toString();
+        const char *name = text.c_str();
+        known = known || (ip != IPAddress(0, 0, 0, 0) && WebRequestPolicy::hostAllowed(host, &name, 1));
+    }
+#endif
+    return known;
+}
+
 // Sem senha local, quem está na rede opera tudo; aqui só se barra o que outro site manda pelo navegador dele.
 static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
 {
@@ -54,29 +79,35 @@ static void requestGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::fun
         sendJson(res, "{\"ok\":false,\"errors\":[\"pedido de outro site recusado\"]}", 403);
         return;
     }
-    if (WebRequestPolicy::needsKnownHost(req->getRequestString().c_str()) && !WebRequestPolicy::isPanelMdnsHost(host.c_str())) {
-        const IPAddress ips[] = {
-            WiFi.softAPIP(),
-            WiFi.localIP(),
-#if HAS_ETHERNET && defined(USE_WS5500)
-            ETH.localIP(),
-#elif HAS_ETHERNET && defined(USE_CH390D)
-            CH390.localIP(),
-#endif
-        };
-        bool known = false;
-        for (const IPAddress &ip : ips) {
-            const String text = ip.toString();
-            const char *name = text.c_str();
-            known = known || (ip != IPAddress(0, 0, 0, 0) && WebRequestPolicy::hostAllowed(host.c_str(), &name, 1));
-        }
-        if (!known) {
-            res->setStatusText("Forbidden");
-            sendJson(res, "{\"ok\":false,\"errors\":[\"abra o painel por irrigacao.local ou pelo IP do aparelho\"]}", 403);
-            return;
-        }
+    if (WebRequestPolicy::needsKnownHost(req->getRequestString().c_str()) && !irrigationIsOwnHost(host.c_str())) {
+        res->setStatusText("Forbidden");
+        sendJson(res, "{\"ok\":false,\"errors\":[\"abra o painel por irrigacao.local ou pelo IP do aparelho\"]}", 403);
+        return;
     }
     next();
+}
+
+// Gateway a fechar tudo para reiniciar: só leitura, e repetir o pedido de reset ou de reinício.
+static void restartGuardMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
+{
+    const std::string method = req->getMethod(), path = req->getRequestString();
+    if (irrigationModule && irrigationModule->gwRestarting() && method != "GET" && method != "OPTIONS" &&
+        path != "/api/node/node/reset" && path != "/api/node/node/reboot") {
+        res->setStatusText("Service Unavailable");
+        sendJson(res, "{\"ok\":false,\"errors\":[\"o gateway está fechando as válvulas para reiniciar: aguarde\"]}", 503);
+        return;
+    }
+    next();
+}
+
+// Resposta a reset e reinício: closing = o gateway ainda vai fechar bombas e válvulas, até maxS segundos.
+static void sendRestarting(HTTPResponse *res)
+{
+    char out[64];
+    const bool closing = irrigationModule->gwIsGateway() && irrigationModule->gwNeedsClosing();
+    snprintf(out, sizeof(out), "{\"ok\":true,\"reboot\":true,\"closing\":%s,\"maxS\":%u}", closing ? "true" : "false",
+             closing ? (unsigned)(RestartSequence::LIMIT_MS / 1000) : 0u);
+    sendJson(res, out);
 }
 
 static void hNode(HTTPRequest *req, HTTPResponse *res)
@@ -88,7 +119,7 @@ static void hNode(HTTPRequest *req, HTTPResponse *res)
     }
     NodeStateCtx c = {};
     irrigationModule->portalFillNodeState(c);
-    char buf[512];
+    char buf[640];
     if (!buildNodeState(c, buf, sizeof(buf))) {
         res->setStatusCode(500);
         return;
@@ -111,7 +142,7 @@ static void hNodePulse(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->portalPulse(p)) {
-        sendJson(res, "{\"errors\":[\"pulso rejeitado\"]}", 400);
+        sendJson(res, "{\"errors\":[\"pulso rejeitado (bateria, bloqueio ou bomba de grupo)\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -241,7 +272,7 @@ static void hGpo(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     if (!irrigationModule->portalGpo(g)) {
-        sendJson(res, "{\"errors\":[\"gpo rejeitado (modo seguro, id invalido ou biestavel sem confirmacao)\"]}", 400);
+        sendJson(res, "{\"errors\":[\"gpo rejeitado (modo seguro, bloqueio, bomba de grupo, id invalido ou biestavel sem confirmacao)\"]}", 400);
         return;
     }
     sendJson(res, "{\"ok\":true}");
@@ -421,7 +452,7 @@ static void hNodeRestore(HTTPRequest *req, HTTPResponse *res)
         return;
     uint32_t epoch = 0;
     if (!irrigationModule->portalRestoreConfig(sb.data(), nb, epoch)) {
-        sendJson(res, "{\"ok\":false,\"errors\":[\"backup invalido\"]}", 400);
+        sendJson(res, "{\"ok\":false,\"errors\":[\"backup invalido ou memoria cheia\"]}", 400);
         return;
     }
     char out[64];
@@ -433,7 +464,7 @@ static void hNodeReboot(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!irrigationModule) { res->setStatusCode(404); return; }
-    sendJson(res, "{\"ok\":true,\"reboot\":true}"); // responde antes do reboot
+    sendRestarting(res); // responde antes do reboot
     irrigationModule->portalReboot();
 }
 
@@ -441,7 +472,7 @@ static void hNodeReset(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
     if (!irrigationModule) { res->setStatusCode(404); return; }
-    sendJson(res, "{\"ok\":true,\"reboot\":true}"); // responde antes do reboot
+    sendRestarting(res); // responde antes do reboot
     irrigationModule->portalFactoryReset();
 }
 
@@ -610,6 +641,7 @@ void registerIrrigationPortalHandlers(HTTPServer *server)
 {
     server->addMiddleware(&boundedBodyMiddleware); // vale para todas as rotas deste servidor
     server->addMiddleware(&requestGuardMiddleware); // depois: a de cima ainda esvazia o corpo do pedido recusado
+    server->addMiddleware(&restartGuardMiddleware);
     server->registerNode(new ResourceNode("/api/node/provision", "POST", &hProvision));
     server->registerNode(new ResourceNode("/api/node/node", "GET", &hNode));
     server->registerNode(new ResourceNode("/api/node/node/backup", "GET", &hNodeBackup));

@@ -50,6 +50,11 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
 
     int16_t getCurrentRSSI() override;
 
+#ifdef IRRIGATION_SIM
+    /** A frame as it came over the air: header and ciphertext */
+    void receiveFrame(const uint8_t *frame, size_t len, float snr, int32_t rssi);
+#endif
+
     /**
      * Debugging counts
      */

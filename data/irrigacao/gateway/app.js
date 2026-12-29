@@ -67,6 +67,7 @@ function fmtEpoch(ts) {
 }
 
 function setClock(ov, time) {
+  if (ov.farmName != null) $('farmName').textContent = ov.farmName || 'Gateway'; // /time não traz o nome
   if (time && time.tz != null) tzH = posixHours(time.tz);
   if (ov.nowEpoch) {
     const off = num(ov.nowEpoch) * 1000 - Date.now();
@@ -308,7 +309,8 @@ async function post(path, body, okMsg) {
   const b = r.body || {};
   const ok = !!r.ok && b.ok !== false;
   const errors = ok ? [] : arr(b.errors).length ? b.errors : [b.reason || b.error || 'o gateway recusou (' + r.status + ')'];
-  toast(ok ? (typeof okMsg === 'function' ? okMsg(b) : okMsg) : 'Falha: ' + errors.join('; '), !ok);
+  // `aviso` só vem do aplicativo: o comando pode ter sido executado, não é uma falha.
+  toast(ok ? (typeof okMsg === 'function' ? okMsg(b) : okMsg) : b.aviso || 'Falha: ' + errors.join('; '), !ok);
   if (ok) Object.values(cache).forEach((c) => (c.at = 0)); // algo mudou: reler tudo
   return { ok, errors, live: g === gen };
 }
@@ -354,11 +356,42 @@ function ask(btn, text, yes, fn) {
 // data-tog="campo", data-has="lista:valor". `campo` aceita caminho ("steps.0.zoneId").
 const pill = (attr, label, sel) => `<button type="button" class="pill${sel ? ' active' : ''}" ${attr}>${label}</button>`;
 const seg = (attr, label, sel) => `<button type="button" class="seg${sel ? ' active' : ''}" ${attr}>${label}</button>`;
-const field = (label, key, val, attrs) =>
-  `<label class="fld"><span class="flbl">${label}</span><input class="finput" data-f="${key}" value="${esc(val)}" ${attrs || ''}></label>`;
+// Explicações dos campos que não são óbvios: um "i" ao lado do nome abre o texto; só um aberto por vez.
+const INFO = {
+  padrao: 'Quanto a zona fica aberta quando você abre sem escolher um tempo.',
+  limite: 'Tempo máximo de cada abertura. Pedido maior, até de um programa, é cortado neste limite. A estação fecha sozinha, mesmo sem sinal do gateway.',
+  tipo: 'Válvula latch recebe um pulso para abrir e outro para fechar. Motor/relé fica energizado enquanto está ligado.',
+  minOpen: 'A bomba só liga com esse número de zonas abertas. Se ficar abaixo, ela desliga.',
+  espera: 'Espera entre a válvula e a bomba, para a bomba nunca empurrar água contra válvula fechada.',
+  overlap: 'Tempo em que a zona atual e a próxima ficam abertas juntas.',
+  minRun: 'Evita liga e desliga rápido. A última zona pode ficar aberta um pouco mais para completar esse tempo.',
+  partidas: 'Protege o motor. Atingido o limite, a próxima irrigação espera.',
+  folga: 'Evita que a regra fique ligando e desligando. Ex.: bloqueia abaixo de 2,0; com folga 0,3, só libera em 2,3.',
+  acao: 'Bloquear abertura impede novas aberturas, mas não fecha o que já está aberto. Fechar e bloquear faz os dois.',
+  semSinal: 'Desliga a bomba se a leitura da boia parar de chegar. Se o valor for menor que o intervalo de contato da estação permite, o sistema usa um prazo maior.',
+  contato: 'De quanto em quanto tempo a estação manda notícias. Menor: painel mais atualizado e mais gasto de bateria.',
+  critica: 'Abaixo desta tensão a estação fecha as válvulas e não abre outras.',
+  sinal: 'SNR é a clareza do sinal; maior é melhor. RSSI é a força; quanto mais perto de zero, mais forte.',
+};
+let openInfo = '';
+const infoBtn = (k) => (k ? `<button type="button" class="ibtn" data-info="${k}" aria-expanded="${openInfo === k}" aria-label="Explicação">i</button>` : '');
+const infoTxt = (k) => (k ? `<div class="itxt${openInfo === k ? '' : ' hidden'}" data-infotxt="${k}">${INFO[k]}</div>` : '');
+function toggleInfo(k) {
+  openInfo = openInfo === k ? '' : k;
+  document.querySelectorAll('[data-info]').forEach((b) => b.setAttribute('aria-expanded', String(b.dataset.info === openInfo)));
+  document.querySelectorAll('[data-infotxt]').forEach((d) => d.classList.toggle('hidden', d.dataset.infotxt !== openInfo));
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest && e.target.closest('[data-info]');
+  if (!b) return;
+  e.preventDefault(); // dentro de <label>: não leva o foco ao campo
+  toggleInfo(b.dataset.info);
+});
+const field = (label, key, val, attrs, info) =>
+  `<label class="fld"><span class="flbl">${label}${infoBtn(info)}</span><input class="finput" data-f="${key}" aria-label="${label}" value="${esc(val)}" ${attrs || ''}></label>${infoTxt(info)}`;
 const numAttr = (min, max) => `type="number" min="${min}" max="${max}"`;
-const group = (label, inner, cls) =>
-  `<div class="fld" role="group" aria-label="${label}"><span class="flbl">${label}</span><div class="${cls || 'pills'}">${inner}</div></div>`;
+const group = (label, inner, cls, info) =>
+  `<div class="fld" role="group" aria-label="${label}"><span class="flbl">${label}${infoBtn(info)}</span>${infoTxt(info)}<div class="${cls || 'pills'}">${inner}</div></div>`;
 const none = (txt) => `<span class="sub">${txt}</span>`;
 const knob = (on) => `<span class="switch${on ? ' on' : ''}"><span class="knob"></span></span>`;
 const togRow = (attr, label, on) =>
@@ -415,7 +448,7 @@ function openForm(o) {
       toast(e[0], true);
       fail(e);
     });
-    on('[data-del]', (el) => ask(el, o.del[1], 'Excluir', () => send([o.del[2], { id: num(st.id) }, o.del[3]])));
+    on('[data-del]', (el) => ask(el, o.del[1], o.del[5] || 'Excluir', () => send([o.del[2], o.del[4] || { id: num(st.id) }, o.del[3]])));
     if (o.wire) o.wire(draw, st);
   };
   const fail = (e) => {
@@ -440,7 +473,7 @@ function nextId(list) {
 }
 
 // ===== Nomes (devolvem HTML já escapado) =====
-const TIPO_LABEL = ['Válvula', 'Motor/relé'];
+const TIPO_LABEL = ['Válvula latch', 'Motor/relé'];
 const stationByNode = (list, node) => arr(list).find((x) => num(x.node) === num(node));
 function stationName(stations, node) {
   const s = stationByNode(stations, node);
@@ -452,6 +485,9 @@ function zoneName(zones, id) {
   const z = byId(zones, id);
   return z && z.name ? esc(z.name) : 'zona ' + num(id);
 }
+// Estações mais o próprio gateway, quando ele tem sensores: as regras também aceitam os dele.
+const withSensorOwners = (stations, sensors) =>
+  arr(stations).concat(arr(sensors).filter((s) => !stationByNode(stations, s.node)).map((s) => ({ node: s.node, name: s.nome })));
 function stationSensors(sensors, node) {
   const s = stationByNode(sensors, node);
   return s ? arr(s.sensores) : [];
@@ -461,6 +497,21 @@ function sensorName(sensors, node, idx) {
   return s && s.nome ? esc(s.nome) : 'Sensor ' + (num(idx) + 1);
 }
 const outName = (z) => TIPO_LABEL[num(z.tipo) ? 1 : 0] + ' ' + (num(z.index) + 1);
+// O que cada placa tem ligado a pinos. null = a estação ainda não mandou a configuração.
+function hardware(stations, ov, node) {
+  const h = num(node) === num(ov.selfNode) ? ov.self : stationByNode(stations, node);
+  return h && arr(h.outputs).length + num(h.inputMask) + num(h.sensorMask) ? h : null;
+}
+const maskCount = (m) => [0, 1, 2, 3].filter((i) => (num(m) >> i) & 1).length;
+function hardwareTxt(h) {
+  if (!h) return 'A estação ainda não informou o que a placa tem.';
+  const n = (count, one, many) => (count ? [`${count} ${count > 1 ? many : one}`] : []);
+  const outs = (tipo) => arr(h.outputs).filter((o) => num(o.tipo) === tipo).length;
+  return [
+    ...n(outs(0), 'válvula latch', 'válvulas latch'), ...n(outs(1), 'motor/relé', 'motores/relés'),
+    ...n(maskCount(h.inputMask), 'entrada', 'entradas'), ...n(maskCount(h.sensorMask), 'sensor', 'sensores'),
+  ].join(' · ');
+}
 const zoneMeta = (z, stations, self) => placeName(stations, z.node, self) + ' · ' + outName(z);
 const stationPills = (stations, key, sel) =>
   arr(stations).map((s) => pill(`data-set="${key}:${num(s.node)}"`, s.name ? esc(s.name) : nodeHex(s.node), num(s.node) === num(sel))).join('') ||
@@ -488,10 +539,19 @@ const ALERT_INFO = {
   5: ['Estação silenciosa', 'red'],
   6: ['Estação voltou ao ar', 'green'],
   7: ['Reinícios anormais', 'amber'],
-  8: ['Comando sem confirmação', 'red'],
   9: ['Configuração alterada na estação e adotada aqui', 'amber'],
   10: ['Boia sem sinal — bomba desligada', 'red'],
+  12: ['Alteração não foi salva', 'red', 'Memória cheia ou com defeito. Some se o gateway reiniciar'],
 };
+// Alerta 8 (comando): arg = zona | motivo da recusa << 8 (IrrigationProtocol.h); sem motivo = ninguém respondeu.
+function commandAlert(arg, zones) {
+  const z = byId(zones, arg & 255);
+  const where = z ? `: ${zoneName(zones, z.id)}` : '';
+  const reason = (arg >> 8) & 255;
+  if (!reason) return [`Comando sem confirmação${where}`, 'red'];
+  const why = { 1: 'bateria baixa', 3: 'a estação não tem essa saída', 7: 'estação em modo seguro', 12: 'bloqueado por intertravamento' }[reason];
+  return [`Comando recusado${where}${why ? ` (${why})` : ''}`, 'red'];
+}
 // Alerta 11 (grupo hidráulico): arg = código | zona << 8 | grupo << 16 (HydraulicGroupEngine::AlertCode).
 function groupAlert(arg, zones, groups) {
   const code = arg & 255;
@@ -562,7 +622,7 @@ function paintOverview({ ov, alerts, zones, stations, programs, time, groups }) 
   if (ov.pairingPending) {
     html += `<div class="card amberbox pair-goto" data-goto ${BTN}>
       <div class="pair-body">
-        <span class="pair-title">Pareamento pendente</span>
+        <span class="pair-title">${approved && approved === num(ov.pairingNodeId) ? 'Pareando…' : 'Pareamento pendente'}</span>
         <span class="sub">${nodeHex(ov.pairingNodeId)} · expira em ${num(ov.pairingSecondsLeft)} s</span>
       </div>
       <span class="chev">›</span>
@@ -575,7 +635,8 @@ function paintOverview({ ov, alerts, zones, stations, programs, time, groups }) 
   if (alerts.length) {
     html += `<section><div class="sec-hdr"><h2>Alertas</h2><span class="sub">${alerts.length} não reconhecido${alerts.length > 1 ? 's' : ''}</span></div>
       <div class="list">${alerts.map((a, i) => {
-        const info = num(a.type) === 11 ? groupAlert(num(a.arg), zones, groups) : ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
+        const info = num(a.type) === 11 ? groupAlert(num(a.arg), zones, groups)
+          : num(a.type) === 8 ? commandAlert(num(a.arg), zones) : ALERT_INFO[num(a.type)] || ['Alerta', 'amber'];
         return `<div class="list-row">
           <span class="dot ${info[1]}"></span>
           <div class="ainfo"><div class="amsg">${info[0]}</div><div class="asub">${info[2] || placeName(stations, a.node, ov.selfNode)} · ${fmtSince(a.ageS)}</div></div>
@@ -631,7 +692,6 @@ const rssiTxt = (s) => (s.heard === false || s.rssiDbm == null ? '—' : num(s.r
 function stationChips(s) {
   const p = [];
   const f = num(s.flags);
-  if (f & 1) p.push(['red', 'Violação']);
   if (f & 2) p.push(['red', 'Modo seguro']);
   if (f & 4) p.push(['amber', 'Hibernando']);
   const vb = num(s.vbatCentiV);
@@ -646,14 +706,48 @@ async function loadStations() {
   return { list: arr(list), ov: ov || {} };
 }
 
+// Aprovado aqui, mas a chave só vai quando a estação pergunta de novo (a cada 10 s): a tela mostra essa espera.
+// O pedido some antes do prazo só quando a chave foi entregue; a lista de estações pode chegar um instante depois.
+let approved = 0;
+let approvedLeft = 0; // último prazo lido, em s
+function pairingStep(ov) {
+  if (!approved) return '';
+  if (ov.pairingPending && num(ov.pairingNodeId) === approved) {
+    approvedLeft = num(ov.pairingSecondsLeft);
+    return 'wait';
+  }
+  if (approvedLeft > 5) toast(`Estação ${nodeHex(approved)} pareada.`);
+  else toast('A estação não respondeu a tempo. Inicie o pareamento nela de novo.', true);
+  approved = 0;
+  return '';
+}
+async function approvePairing(node) {
+  approved = node;
+  paint(true);
+  const r = await run('/command', { kind: 'approve_pairing', node }, 'Aprovado. Esperando a estação.');
+  if (r.ok) return;
+  approved = 0;
+  if (r.live) paint(true);
+}
+
 function paintStations({ list, ov }) {
   let html = '';
-  if (ov.pairingPending) {
+  if (pairingStep(ov)) {
+    html = `<div class="card greenbox full" role="status">
+      <div class="pairhdr"><div class="name">Pareando…</div><div class="pairsec">${num(ov.pairingSecondsLeft)} s</div></div>
+      <div class="sub">${nodeHex(approved)} aprovado. A estação recebe a chave na próxima vez que chamar, em geral em 10 s. A lista atualiza sozinha.</div>
+    </div>`;
+  } else if (ov.pairingPending) {
     html = `<div class="card pairbox full">
       <div class="pairhdr"><div class="pairtitle">Nó novo detectado</div><div class="pairsec">${num(ov.pairingSecondsLeft)} s</div></div>
       <div class="pairsub">${nodeHex(ov.pairingNodeId)} quer entrar na rede</div>
       <button class="btn solid big" data-pair>Aprovar pareamento</button>
     </div>`;
+  }
+  const removed = arr(ov.removedUnconfirmed);
+  if (removed.length) {
+    html += `<div class="card full"><div class="name">Removidas sem confirmar a saída</div>
+      <div class="sub">${removed.map(nodeHex).join(', ')} · ainda têm a configuração e a chave da rede. O gateway repete o pedido até elas confirmarem.</div></div>`;
   }
   html += list.map((s) => {
     const [cls, txt] = stationSyncLabel(s.sync);
@@ -669,7 +763,7 @@ function paintStations({ list, ov }) {
   }).join('') || '<div class="empty">Nenhuma estação registrada.</div>';
 
   if (put(html)) {
-    on('[data-pair]', () => run('/command', { kind: 'approve_pairing', node: num(ov.pairingNodeId) }, 'Pareamento aprovado.'));
+    on('[data-pair]', () => approvePairing(num(ov.pairingNodeId)));
     on('.card.station', (el) => openStationSheet(num(el.dataset.node)));
   }
   // Ficha aberta em leitura acompanha os dados novos; em edição, o que foi digitado fica.
@@ -754,6 +848,7 @@ function sheetView(s) {
       ${box('Sinal (SNR)', snrTxt(s))}${box('Potência (RSSI)', rssiTxt(s))}
     </div>
     <div class="sg-kv-list">
+      ${kv('Placa', hardwareTxt(hardware([s], {}, s.node)))}
       ${kv('Coordenadas', lat || lon ? fmtCoord(lat / 1e5, lon / 1e5) : '—')}
       ${kv('Contato', num(s.hbMinutes) ? 'a cada ' + num(s.hbMinutes) + ' min' : '—')}
       ${kv('Limites de bateria', num(s.vbatAvisoCentiV) ? `aviso ${fmtVolts(s.vbatAvisoCentiV)} · crítica ${fmtVolts(s.vbatCriticaCentiV)}` : '—')}
@@ -775,8 +870,8 @@ function sheetEdit(s) {
     ${errBox(sheet.errors)}
     <div class="card form sheet-form">
       ${field('Nome', 'name', d.name, 'data-maxb="15" id="edNome"')}
-      ${field('Contato a cada (min)', 'hb', d.hb, numAttr(1, 1440))}
-      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.01"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.01"')}</div>
+      ${field('Contato a cada (min)', 'hb', d.hb, numAttr(1, 1440), 'contato')}
+      <div class="frow">${field('Bateria: aviso (V)', 'aviso', d.aviso, 'type="number" step="0.01"')}${field('Bateria: crítica (V)', 'critica', d.critica, 'type="number" step="0.01"', 'critica')}</div>
       <div class="frow">${field('Latitude', 'lat', d.lat, 'type="number" step="0.00001"')}${field('Longitude', 'lon', d.lon, 'type="number" step="0.00001"')}</div>
     </div>
     <div class="sheet-actions-grid">
@@ -822,7 +917,7 @@ function drawSheet() {
     drawSheet();
   });
   tap('stEditSave', saveStation);
-  tap('stDelReq', (b) => ask(b, 'Remover esta estação? Esta ação não pode ser desfeita.', 'Remover', removeStation));
+  tap('stDelReq', (b) => ask(b, 'Remover esta estação? Ela volta à configuração de fábrica e terá de ser pareada de novo.', 'Remover', removeStation));
   tap('stPulse', runPulse);
   box.querySelectorAll('[data-f]').forEach((el) => (el.oninput = () => (sheet.draft[el.dataset.f] = el.value)));
   box.querySelectorAll('[data-out]').forEach((el) => (el.onclick = () => {
@@ -950,27 +1045,54 @@ function zoneForm(z) {
   const self = num(data.ov.selfNode);
   // O próprio gateway no topo: irriga sem depender de estação (motor na placa do gateway).
   const targets = (self ? [{ node: self, name: 'Gateway (local)' }] : []).concat(arr(data.stations));
+  // Sem a configuração da estação, oferece 1 e 2 e quem decide é ela.
+  const unknown = [0, 1].flatMap((tipo) => [0, 1].map((index) => ({ tipo, index })));
+  const outsOf = (st) => arr((hardware(data.stations, data.ov, st.node) || { outputs: unknown }).outputs);
+  const at = (list, o) => list.find((x) => num(x.tipo) === num(o.tipo) && num(x.index) === num(o.index));
+  const users = (o) => data.zones.filter((x) => num(x.id) !== num(z && z.id) && num(x.node) === num(o.node) && at([x], o));
+  // Primeira saída livre da placa, de preferência do tipo já escolhido.
+  const pickOutput = (st) => {
+    const outs = outsOf(st);
+    const free = outs.filter((o) => !users({ node: st.node, ...o }).length);
+    const same = (l) => l.find((o) => num(o.tipo) === num(st.tipo));
+    const o = same(free) || same(outs) || free[0] || outs[0];
+    if (o) Object.assign(st, { tipo: num(o.tipo), index: num(o.index) });
+    return st;
+  };
   openForm({
     back: 'Zonas',
     title: z ? 'Editar zona' : 'Nova zona',
     st: z
       ? { ...z }
-      : { id: nextId(data.zones), name: '', node: num((targets[1] || targets[0] || {}).node), tipo: 0, index: 0, maxMin: 30, padraoMin: 15 },
-    html: (st) => `<div class="card form">
+      : pickOutput({ id: nextId(data.zones), name: '', node: num((targets[1] || targets[0] || {}).node), tipo: 0, index: 0, maxMin: 30, padraoMin: 15 }),
+    change: (k, st) => {
+      if (k === 'node' || k === 'tipo') pickOutput(st);
+    },
+    html(st) {
+      const outs = outsOf(st);
+      const shown = at(outs, st) ? outs : outs.concat({ tipo: num(st.tipo), index: num(st.index) });
+      const tipos = [0, 1].filter((t) => shown.some((o) => num(o.tipo) === t));
+      const used = users(st);
+      return `<div class="card form">
         ${field('Nome', 'name', st.name, 'data-maxb="15" placeholder="Ex.: Horta"')}
-        <div class="frow">${field('Tempo padrão (min)', 'padraoMin', st.padraoMin, numAttr(1, 120))}${field('Limite de segurança (min)', 'maxMin', st.maxMin, numAttr(1, 120))}</div>
+        <div class="frow">${field('Tempo padrão (min)', 'padraoMin', st.padraoMin, numAttr(1, 120), 'padrao')}${field('Limite de segurança (min)', 'maxMin', st.maxMin, numAttr(1, 120), 'limite')}</div>
       </div>
       <div class="card form">
         ${group('Estação', stationPills(targets, 'node', st.node))}
-        ${group('Tipo de saída', TIPO_LABEL.map((l, i) => seg(`data-set="tipo:${i}"`, l, num(st.tipo) === i)).join(''), 'segrow')}
-        ${group('Saída física', [0, 1, 2, 3, 4, 5, 6, 7].map((i) => seg(`data-set="index:${i}"`, i + 1, num(st.index) === i)).join(''), 'segrow')}
-      </div>`,
+        ${num(st.node) ? `<div class="sub">${hardwareTxt(hardware(data.stations, data.ov, st.node))}</div>` : ''}
+        ${group('Tipo de saída', tipos.map((t) => seg(`data-set="tipo:${t}"`, TIPO_LABEL[t], num(st.tipo) === t)).join(''), 'segrow', 'tipo')}
+        ${group('Saída física', shown.filter((o) => num(o.tipo) === num(st.tipo)).map((o) => seg(`data-set="index:${num(o.index)}"`, num(o.index) + 1, num(st.index) === num(o.index))).join(''), 'segrow')}
+        ${used.length ? `<div class="sub">Esta saída já é usada por ${used.map((x) => zoneName(data.zones, x.id)).join(', ')}.</div>` : ''}
+      </div>`;
+    },
     check(st) {
       const e = [];
       const max = num(st.maxMin);
       if (!st.id) e.push('Limite de zonas atingido.');
       if (!st.name.trim()) e.push('Dê um nome à zona.');
       if (!num(st.node)) e.push('Escolha a estação.');
+      const moved = !z || num(z.node) !== num(st.node) || !at([z], st);
+      if (num(st.node) && moved && !at(outsOf(st), st)) e.push('A placa escolhida não tem esta saída.');
       if (max < 1 || max > 120) e.push('O limite de segurança deve ficar entre 1 e 120 min.');
       else if (num(st.padraoMin) < 1 || num(st.padraoMin) > max) e.push('O tempo padrão deve ficar entre 1 min e o limite de segurança.');
       return e;
@@ -1078,10 +1200,10 @@ function programForm(p) {
 }
 
 // ===== Rótulos de auditoria — contrato com AuditLog.h (append-only; não reordenar) =====
-// AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12
-const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota'];
-// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17
-const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização'];
+// AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12,APP=13
+const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota', 'App'];
+// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17,PEDIDO_PAREAR=18,REMOTO_PAUSADO=19
+const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização', 'Pedido de pareamento', 'Acesso remoto pausado (pouca memória)'];
 // AuditResult: OK=0,NACK=1,TIMEOUT=2
 const RESULTADOS_LABEL = ['OK', 'Recusado', 'Sem resposta'];
 
@@ -1091,7 +1213,7 @@ const fmtSensorVal = (s) => (num(s.tipo) === 0 ? (num(s.valor) ? 'ativo' : 'inat
 
 function paintSensores(rows) {
   const html = arr(rows).map((st) => `<div class="card">
-      <div class="sens-hdr"><span class="name">${stationTitle(st)}</span><span class="sub">${nodeHex(st.node)}</span>${st.tamper ? '<span class="chip red">Violação</span>' : ''}</div>
+      <div class="sens-hdr"><span class="name">${stationTitle(st)}</span><span class="sub">${nodeHex(st.node)}</span></div>
       <div class="sn-row sn-hdr"><span>#</span><span>Nome</span><span>Tipo</span><span class="sn-val">Valor</span></div>
       ${arr(st.sensores).map((s) => `<div class="sn-row">
         <span>${num(s.idx) + 1}</span>
@@ -1118,30 +1240,14 @@ function patchSensores(rows) {
   }));
 }
 
-// ===== Saídas auxiliares (zonas do tipo motor/relé) =====
+// ===== Saídas auxiliares (relés e válvulas latch) =====
 function paintGpo(d) {
   setEnds(d.zones, d.ov);
-  const html = d.zones.filter((z) => num(z.tipo) === 1).map((z) => zoneCard(z, d, null)).join('');
-  if (put(html || '<div class="empty">Nenhuma zona do tipo Motor/relé configurada.</div>')) wireZoneButtons();
-}
-
-// ===== Violação e manutenção =====
-function paintTamper(rows) {
-  put(arr(rows).map((st) => `<div class="card">
-      <div class="sens-hdr"><div><div class="name">${stationTitle(st)}</div><div class="sub">${nodeHex(st.node)}</div></div>
-        <span class="chip ${st.tamper ? 'red">Violação' : 'green">Normal'}</span></div>
-      <div class="maint-row">
-        <label class="fld"><span class="flbl">Janela (min)</span><input class="finput" ${numAttr(1, 60)} value="10" id="mw${num(st.node)}"></label>
-        <button class="btn outline sm" data-mopen="${num(st.node)}">Abrir janela</button>
-        <button class="btn ghost sm" data-mclose="${num(st.node)}">Fechar agora</button>
-      </div>
-    </div>`).join('') || '<div class="empty">Nenhuma estação registrada.</div>');
-  on('[data-mopen]', (b) => {
-    const minutes = num($('mw' + b.dataset.mopen).value);
-    if (minutes < 1 || minutes > 60) return toast('A janela deve ficar entre 1 e 60 min.', true);
-    return post('/maint', { node: num(b.dataset.mopen), minutes }, `Janela de manutenção de ${minutes} min enviada.`);
-  });
-  on('[data-mclose]', (b) => post('/maint', { node: num(b.dataset.mclose), minutes: 0 }, 'Fechamento da janela enviado.'));
+  const sec = (tipo, title) => {
+    const cards = d.zones.filter((z) => (num(z.tipo) === 1) === (tipo === 1)).map((z) => zoneCard(z, d, null)).join('');
+    return cards && `<div class="sec-hdr"><h2>${title}</h2></div>` + cards;
+  };
+  if (put(sec(1, 'Motores e relés') + sec(0, 'Válvulas latch') || '<div class="empty">Nenhuma zona configurada.</div>')) wireZoneButtons();
 }
 
 // ===== Grupos hidráulicos e intertravamentos =====
@@ -1166,7 +1272,7 @@ async function loadGrupos() {
     get('/stations', [], 30000),
     get('/sensors', [], 30000),
   ]);
-  return { groups: arr(groups), status, zones: arr(zones), interlocks: arr(interlocks), weather, stations, sensors };
+  return { groups: arr(groups), status, zones: arr(zones), interlocks: arr(interlocks), weather, stations: withSensorOwners(stations, sensors), sensors };
 }
 
 // Condição de uma regra em uma linha (HTML já escapado).
@@ -1217,7 +1323,7 @@ function patchGrupos(status) {
 
 function groupForm(g) {
   const zs = data.zones;
-  const n = (label, key, st, min) => field(label, key, st[key], `type="number" min="${min || 0}"`);
+  const n = (label, key, st, min, info) => field(label, key, st[key], `type="number" min="${min || 0}"`, info);
   openForm({
     back: 'Grupos',
     title: g ? 'Editar grupo' : 'Novo grupo hidráulico',
@@ -1232,10 +1338,10 @@ function groupForm(g) {
         ${num(st.bombaZoneId) ? '' : group('Troca de zona', ['Abrir a próxima antes de fechar', 'Fechar antes de abrir a próxima'].map((l, i) => seg(`data-set="transicao:${i}"`, l, num(st.transicao) === i)).join(''), 'segrow')}
       </div>
       <div class="card form">
-        <div class="frow">${n('Mín. de zonas com a bomba ligada', 'minOpen', st, 1)}${n('Máx. de zonas abertas (0 = sem limite)', 'maxOpen', st)}</div>
-        <div class="frow">${n('Bomba liga após abrir (s)', 'startAfterOpenS', st)}${n('Bomba desliga antes de fechar (s)', 'stopBeforeCloseS', st)}</div>
-        <div class="frow">${n('Sobreposição na troca (s)', 'overlapS', st)}${n('Tempo mínimo ligada (min)', 'minRunMin', st)}</div>
-        ${n('Máx. de partidas por hora (até 8)', 'maxStartsHour', st)}
+        <div class="frow">${n('Mín. de zonas com a bomba ligada', 'minOpen', st, 1, 'minOpen')}${n('Máx. de zonas abertas (0 = sem limite)', 'maxOpen', st)}</div>
+        <div class="frow">${n('Bomba liga após abrir (s)', 'startAfterOpenS', st, 0, 'espera')}${n('Bomba desliga antes de fechar (s)', 'stopBeforeCloseS', st)}</div>
+        <div class="frow">${n('Sobreposição na troca (s)', 'overlapS', st, 0, 'overlap')}${n('Tempo mínimo ligada (min)', 'minRunMin', st, 0, 'minRun')}</div>
+        ${n('Máx. de partidas por hora (até 8)', 'maxStartsHour', st, 0, 'partidas')}
       </div>`,
     check: (st) => (st.zonas.length ? [] : ['Escolha ao menos uma zona.']),
     save(st) {
@@ -1267,8 +1373,8 @@ function interlockForm(r) {
         ${group('Estação', stationPills(stations, 'node', st.node))}
         ${group('Sensor', stationSensors(sensors, st.node).map((s) => pill(`data-set="sensor:${num(s.idx)}"`, sensorName(sensors, st.node, s.idx), num(s.idx) === num(st.sensor))).join('') || none('Esta estação não informou sensores.'))}
         ${group('Condição', INTERLOCK_COND.map((l, i) => pill(`data-set="condicao:${i}"`, l, c === i)).join(''))}
-        ${c >= 2 ? `<div class="frow">${field('Valor', 'valor', st.valor, 'type="number" step="0.01"')}${field('Folga para liberar', 'histerese', st.histerese, 'type="number" step="0.01" min="0"')}</div>` : ''}
-        ${group('Ação', INTERLOCK_ACAO.map((l, i) => seg(`data-set="acao:${i}"`, l, num(st.acao) === i)).join(''), 'segrow')}
+        ${c >= 2 ? `<div class="frow">${field('Valor', 'valor', st.valor, 'type="number" step="0.01"')}${field('Folga para liberar', 'histerese', st.histerese, 'type="number" step="0.01" min="0"', 'folga')}</div>` : ''}
+        ${group('Ação', INTERLOCK_ACAO.map((l, i) => seg(`data-set="acao:${i}"`, l, num(st.acao) === i)).join(''), 'segrow', 'acao')}
         ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Reservatório baixo"')}`}
         ${togRow('data-tog="todas"', 'Todas as zonas', st.todas)}
         ${st.todas ? '' : group(num(st.tipo) ? 'Zonas (nenhuma = todas)' : 'Zonas afetadas', zonePills(zones, 'data-has="zonas', (id) => st.zonas.includes(id)))}
@@ -1305,7 +1411,7 @@ function nvCardHtml(r, d) {
 }
 function nvListHtml(d) {
   const full = d.rules.length >= NV_MAX_RULES;
-  return '<p class="screen-sub">Liga e desliga a bomba conforme a boia do reservatório.</p>' +
+  return '<p class="screen-sub">Liga e desliga a bomba conforme a boia do reservatório. Usa boia de contato (liga/desliga). Sensor analógico de nível: use Intertravamentos.</p>' +
     (full ? `<p class="screen-sub">Limite de ${NV_MAX_RULES} regras atingido.</p>` : '<button class="btn dashed" data-nnew>+ Nova regra</button>') +
     (d.rules.map((r) => nvCardHtml(r, d)).join('') || '<div class="empty">Nenhuma regra de nível.</div>');
 }
@@ -1319,14 +1425,14 @@ function nvEditHtml(st, d) {
     </div>
     <details class="card"${st.adv ? ' open' : ''}><summary data-adv>Ajustes avançados</summary><div class="form">
       <div class="frow">${field('Mínimo ligada (s)', 'minOnS', st.minOnS, 'type="number" min="0"')}${field('Mínimo desligada (s)', 'minOffS', st.minOffS, 'type="number" min="0"')}</div>
-      ${field('Desligar após ficar sem sinal por (s)', 'staleTimeoutS', st.staleTimeoutS, 'type="number" min="1"')}
+      ${field('Desligar após ficar sem sinal por (s)', 'staleTimeoutS', st.staleTimeoutS, 'type="number" min="1"', 'semSinal')}
       ${field('Mensagem de alerta', 'mensagem', st.mensagem, 'data-maxb="23" placeholder="Ex.: Cisterna baixa"')}
     </div></details>`;
 }
 
 async function loadNiveis() {
   const [rules, stations, zones, sensors] = await Promise.all([getJson('/levels'), getJson('/stations'), getJson('/zones'), getJson('/sensors')]);
-  return { rules: arr(rules), stations: arr(stations), zones: arr(zones), sensors: arr(sensors) };
+  return { rules: arr(rules), stations: withSensorOwners(stations, sensors), zones: arr(zones), sensors: arr(sensors) };
 }
 function paintNiveis(d) {
   put(nvListHtml(d));
@@ -1506,49 +1612,131 @@ function meteoForm(r) {
 }
 
 // ===== Acionamento (entradas físicas → zonas) =====
-// InputMode (InputActuationPolicy.h).
-const AC_MODES = ['Desabilitada', 'Segue o nível da entrada', 'Ao ligar abre, ao desligar fecha', 'Botão: alterna abre/fecha', 'Botão: só abre', 'Botão: só fecha'];
+// InputMode (InputActuationPolicy.h): [o que está ligado, rótulo do botão, frase com a zona].
+const AC_MODES = [
+  null,
+  ['chave', 'Enquanto durar', (z, inp) => `${inp.invertido ? 'Contato fechado ou nível alto' : 'Contato aberto ou nível baixo'}: ${z} aberta. Senão, fechada`],
+  // Quase igual ao de cima: só aparece onde já estava salvo.
+  ['chave', 'Pelo tempo padrão', (z, inp) => `Contato ${inp.invertido ? 'fecha' : 'abre'}: abre ${z} pelo tempo padrão. Contato ${inp.invertido ? 'abre' : 'fecha'}: fecha ${z}`],
+  ['botao', 'Alterna', (z) => `Cada toque abre ou fecha ${z}`],
+  ['botao', 'Só abre', (z) => `Cada toque abre ${z}`],
+  ['botao', 'Só fecha', (z) => `Cada toque fecha ${z}`],
+];
+const AC_WIRED = [['botao', 'Botão'], ['chave', 'Chave, boia ou sinal']];
+const acMode = (inp) => AC_MODES[num(inp.mode)];
+const acWired = (inp) => (AC_WIRED.find((w) => w[0] === acMode(inp)[0]) || [])[1];
+// O que a entrada faz, em uma frase. Já escapada.
+const acPhrase = (inp, zones) =>
+  byId(zones, inp.targetZoneId) ? acMode(inp)[2](zoneName(zones, inp.targetZoneId), inp) : acWired(inp) + ' sem zona: não faz nada';
 
 async function loadAcionamento() {
-  const [d, zones] = await Promise.all([getJson('/acionamento'), get('/zones', [], 30000)]);
+  const [d, zones, stations, ov] = await Promise.all([getJson('/acionamento'), get('/zones', [], 30000), get('/stations', [], 30000), get('/overview', {}, 30000)]);
+  // Só as entradas que existem na placa; a estação manda sempre 4.
+  arr(d && d.nodes).forEach((n) => {
+    const h = hardware(stations, ov || {}, n.node);
+    const st = stationByNode(stations, n.node);
+    if (h) n.inputs = arr(n.inputs).filter((inp) => (num(h.inputMask) >> num(inp.i)) & 1);
+    if (!n.isSelf && st) n.name = st.name;
+  });
   // Entradas do próprio gateway primeiro.
   return { nodes: arr(d && d.nodes).sort((a, b) => !!b.isSelf - !!a.isSelf), zones: arr(zones) };
 }
 const eachInput = (d, fn) => d.nodes.forEach((n) => arr(n.inputs).forEach((inp) => fn(n, inp, num(n.node) + ':' + num(inp.i))));
 
+const acLive = (k) => `<span class="ac-st"><span class="dot" data-acdot="${k}"></span><span data-acst="${k}"></span></span>`;
+
 function paintAcionamento(d) {
-  const secs = d.nodes.filter((n) => arr(n.inputs).length).map((n) => `<div class="sec-hdr"><h2>${esc(n.name || nodeHex(n.node))}${n.isSelf ? ' <span class="chip green">Este gateway</span>' : ''}</h2></div>
-    ${n.inputs.map((inp) => {
+  const secs = d.nodes.filter((n) => arr(n.inputs).length).map((n) => {
+    const free = n.inputs.filter((inp) => !acMode(inp));
+    const cards = n.inputs.filter(acMode).map((inp) => {
       const k = num(n.node) + ':' + num(inp.i);
-      const opt = (v, l, sel) => `<option value="${v}"${sel ? ' selected' : ''}>${l}</option>`;
-      return `<div class="card form">
-        <div class="ac-hdr"><span class="name">Entrada ${num(inp.i) + 1}</span><span class="ac-st"><span class="dot" data-acdot="${k}"></span><span data-acst="${k}"></span></span></div>
-        <label class="fld"><span class="flbl">Modo</span><select class="finput" data-ac="${k}" data-k="mode">${AC_MODES.map((l, v) => opt(v, l, v === num(inp.mode))).join('')}</select></label>
-        <label class="fld"><span class="flbl">Zona acionada</span><select class="finput" data-ac="${k}" data-k="targetZoneId">${opt(0, 'nenhuma', !num(inp.targetZoneId))}${d.zones.map((z) => opt(num(z.id), zoneName(d.zones, z.id), num(z.id) === num(inp.targetZoneId))).join('')}</select></label>
-        ${togRow(`data-ac="${k}" data-k="invertido"`, `Entrada invertida<span class="sub">Aciona com ${inp.invertido ? 'nível baixo (0 V)' : 'nível alto'}</span>`, inp.invertido)}
+      const idle = !byId(d.zones, inp.targetZoneId);
+      return `<div class="card${idle ? ' amberbox' : ''}">
+        <div class="ac-hdr"><span class="sub">Entrada ${num(inp.i) + 1}</span>${acLive(k)}</div>
+        <div class="ac-txt">${acPhrase(inp, d.zones)}</div>
+        <div class="ac-hdr"><span class="sub">${idle ? 'Escolha a zona' : acWired(inp)}</span><button class="btn ghost sm" data-acedit="${k}" aria-label="Editar entrada ${num(inp.i) + 1}">Editar</button></div>
       </div>`;
-    }).join('')}`).join('');
-  if (put('<p class="screen-sub">Entradas físicas do gateway e das estações que abrem zonas.</p>' + (secs || '<div class="empty">Nenhuma entrada configurada nas estações.</div>'))) {
-    const save = (el, val) => {
-      let send;
-      eachInput(data, (n, inp, k) => {
-        if (k === el.dataset.ac) send = { node: num(n.node), i: num(inp.i), mode: num(inp.mode), invertido: !!inp.invertido, targetZoneId: num(inp.targetZoneId), [el.dataset.k]: val(inp) };
-      });
-      el.blur();
-      return run('/acionamento/entrada', send, 'Acionamento salvo.');
-    };
-    on('select[data-ac]', (el) => save(el, () => num(el.value)), 'change');
-    on('.toggle-row', (el) => save(el, (inp) => !inp.invertido));
-  }
+    }).join('');
+    const nums = free.map((inp) => num(inp.i) + 1).join(', ');
+    const add = free.length ? `<button class="btn dashed" data-acedit="${num(n.node)}:${num(free[0].i)}">+ Usar ${free.length > 1 ? 'uma entrada livre' : 'a entrada livre'} (${nums})</button>` : '';
+    return `<div class="sec-hdr"><h2>${esc(n.name || nodeHex(n.node))}${n.isSelf ? ' <span class="chip green">Este gateway</span>' : ''}</h2></div>${cards}${add}`;
+  }).join('');
+  if (put('<p class="screen-sub">O que faz cada botão, chave ou boia ligado às entradas das placas.</p>' + (secs || '<div class="empty">Nenhuma placa informou entradas.</div>')))
+    on('[data-acedit]', (el) => eachInput(data, (n, inp, k) => k === el.dataset.acedit && inputForm(n, inp)));
   patchAcionamento(d);
+}
+
+function inputForm(n, inp) {
+  const { zones } = data;
+  const used = !!acMode(inp);
+  const free = n.inputs.filter((x) => !acMode(x));
+  const place = n.isSelf ? 'gateway' : n.name || nodeHex(n.node);
+  // O gateway responde com a polaridade salva; aqui vale a do formulário.
+  let live = null;
+  let form = null;
+  const showLive = (st) => {
+    form = st;
+    if (!$('acTry') || live === null) return;
+    const on = live !== (st.invertido !== !!inp.invertido);
+    $('acTry').className = 'dot ' + (on ? 'green' : 'gray');
+    $('acTryTxt').textContent = on === st.invertido ? 'fechado / nível alto' : 'aberto / nível baixo';
+  };
+  const poll = async () => {
+    if (!$('acTry')) return; // saiu do formulário
+    const d = await getJson('/acionamento').catch(() => null);
+    const me = d && arr(d.nodes).find((x) => x.isSelf);
+    const now = me && arr(me.inputs).find((x) => num(x.i) === num(inp.i));
+    if (now) live = !!now.active;
+    if (form) showLive(form);
+    setTimeout(poll, 1000);
+  };
+  openForm({
+    back: 'Acionamento',
+    title: used ? `Entrada ${num(inp.i) + 1} · ${place}` : `Nova entrada · ${place}`,
+    st: { i: num(inp.i), mode: used ? num(inp.mode) : 3, wired: used ? acMode(inp)[0] : 'botao', invertido: !!inp.invertido, targetZoneId: byId(zones, inp.targetZoneId) ? num(inp.targetZoneId) : 0 },
+    html: (st) => `<div class="card form">
+        ${used ? '' : group('Entrada', free.map((x) => seg(`data-set="i:${num(x.i)}"`, num(x.i) + 1, num(x.i) === st.i)).join(''), 'segrow')}
+        ${group('O que está ligado nela', AC_WIRED.map(([w, l]) => seg(`data-wired="${w}"`, l, st.wired === w)).join(''), 'segrow')}
+        ${st.wired === 'chave' && num(inp.mode) !== 2 ? '' : group(st.wired === 'botao' ? 'Cada toque' : 'Zona fica aberta', AC_MODES.map((m, v) => (m && m[0] === st.wired ? seg(`data-set="mode:${v}"`, m[1], st.mode === v) : '')).join(''), 'segrow')}
+        ${group('Zona', zonePills(zones, 'data-set="targetZoneId', (id) => id === st.targetZoneId))}
+      </div>
+      <div class="card form">
+        ${group(st.wired === 'botao' ? 'O toque vale quando o contato' : 'Zona aberta com', [[true, 'Fecha', 'Contato fechado<br>ou nível alto'], [false, 'Abre', 'Contato aberto<br>ou nível baixo']].map(([v, press, level]) => seg(`data-contact="${+v}"`, st.wired === 'botao' ? press : level, st.invertido === v)).join(''), 'segrow')}
+        ${st.wired === 'chave' ? '<span class="sub">Nível alto: há tensão no borne da entrada. Nível baixo: 0 V.</span>' : ''}
+        ${n.isSelf && used ? `<div class="ac-hdr"><span class="sub">Acione agora para conferir</span><span class="ac-st"><span class="dot gray" id="acTry"></span><span id="acTryTxt">lendo…</span></span></div>` : ''}
+      </div>
+      ${st.targetZoneId ? `<div class="card greenbox"><b>${acPhrase(st, zones)}.</b></div>` : ''}`,
+    wire(redraw, st) {
+      showLive(st);
+      on('[data-wired]', (el) => {
+        if (st.wired === el.dataset.wired) return;
+        st.wired = el.dataset.wired;
+        st.mode = st.wired === 'botao' ? 3 : 1;
+        redraw();
+      });
+      on('[data-contact]', (el) => {
+        st.invertido = el.dataset.contact === '1';
+        redraw();
+      });
+    },
+    check: (st) => (st.targetZoneId ? [] : ['Escolha a zona.']),
+    save: (st) => ['/acionamento/entrada', { node: num(n.node), i: st.i, mode: st.mode, invertido: st.invertido, targetZoneId: st.targetZoneId }, 'Acionamento salvo.'],
+    del: used && ['Deixar de usar esta entrada', 'Deixar de usar esta entrada?', '/acionamento/entrada/delete', 'Entrada liberada.', { node: num(n.node), i: num(inp.i) }, 'Deixar de usar'],
+  });
+  poll();
 }
 // Só o estado ao vivo: roda mesmo com uma lista aberta.
 function patchAcionamento(d) {
   eachInput(d, (n, inp, k) => {
     const dot = view.querySelector(`[data-acdot="${k}"]`);
     if (!dot) return;
+    if (!n.isSelf) { // a estação não informa o estado das entradas
+      dot.className = 'dot gray';
+      view.querySelector(`[data-acst="${k}"]`).textContent = 'estado não informado';
+      return;
+    }
     dot.className = 'dot ' + (inp.driving ? 'green' : inp.active ? 'amber' : 'gray');
-    view.querySelector(`[data-acst="${k}"]`).textContent = inp.driving ? 'acionando' : inp.active ? 'com sinal' : 'sem sinal';
+    view.querySelector(`[data-acst="${k}"]`).textContent = (inp.driving ? 'acionando · ' : '') + (!!inp.active === !!inp.invertido ? 'fechado / nível alto' : 'aberto / nível baixo');
   });
 }
 
@@ -1580,13 +1768,14 @@ function auditTarget(r, d) {
   }
   if (a === 10) return o === 2 ? 'janela de manutenção ' + (v ? 'aberta' : 'fechada') : v ? '' : 'normalizada';
   if (a === 2) return valve;
-  if (a === 3 || a === 4) return local ? 'saída ' + (v + 1) : known && o === 2 && a === 4 ? zone : '';
+  if (a === 3 || a === 4) return local ? 'saída ' + (v + 1) : known && v ? zone : '';
   if (a > 1) return '';
   if (o === 10 || (o === 6 && node)) return zone;
   if (o === 9) return local ? '' : zone;
   if (o === 3) return a === 0 ? zone : v ? '' : valve;
   if (o === 2 && !node) return 'grupo ' + v;
-  return local ? valve : known && o === 2 && a === 1 ? zone : '';
+  if (o === 13 && !node) return ''; // pode ser zona ou grupo
+  return local ? valve : known && v ? zone : '';
 }
 function paintLog(d) {
   const { rows, stations } = d;
@@ -1626,16 +1815,16 @@ function paintLog(d) {
 
 // ===== Menu "Mais" =====
 const MENU = [
-  ['acionamento', 'Entradas físicas que abrem zonas'],
+  ['acionamento', 'Botões, chaves e boias que abrem zonas'],
   ['grupos', 'Sequência de bomba e regras de bloqueio'],
   ['niveis', 'Bomba ligada pela boia do reservatório'],
   ['meteo', 'Suspender a rega quando vai chover'],
-  ['sensores', 'Leituras e nomes por estação'],
-  ['gpo', 'Motores e relés: portão, bomba auxiliar, luz, sirene'],
-  ['tamper', 'Gabinete aberto e janela de manutenção'],
+  ['sensores', 'Leituras e nomes, no gateway e nas estações'],
+  ['gpo', 'Motores, relés e válvulas latch'],
   ['auditlog', 'Histórico de ações e eventos'],
   ['radio', 'Sinal de rádio das estações e cobertura'],
   ['wifi', 'Conectar o gateway a uma rede local'],
+  ['remoto', 'Controlar a fazenda de longe pelo aplicativo'],
   ['horario', 'Fonte da hora e fuso'],
   ['sistema', 'Backup, restauração e Bluetooth'],
 ];
@@ -1752,7 +1941,7 @@ const radioSegHtml = (sel) => `<div class="segrow">${seg('data-radioseg="enlace"
 let signalSeg = 'enlace'; // 'enlace' | 'cobertura'
 const loadRadio = () => getJson(signalSeg === 'cobertura' ? '/survey' : '/stations');
 function paintRadio(rows) {
-  if (!put(radioSegHtml(signalSeg) + (signalSeg === 'cobertura' ? coberturaTableHtml(rows) : malhaCardsHtml(rows)))) return;
+  if (!put(radioSegHtml(signalSeg) + `<div class="full"><span class="flbl">SNR e RSSI${infoBtn('sinal')}</span>${infoTxt('sinal')}</div>` + (signalSeg === 'cobertura' ? coberturaTableHtml(rows) : malhaCardsHtml(rows)))) return;
   on('[data-radioseg]', (b) => {
     signalSeg = b.dataset.radioseg;
     nav('radio');
@@ -1793,12 +1982,16 @@ function wfLater(fn, g) {
   wfTimer = setTimeout(() => (document.hidden ? wfLater(fn, g) : fn(g)), 1500);
 }
 
-// x: { scan, nets, conn, busy } — scan: buscando; conn: SSID conectado; busy: SSID em conexão.
+// x: { scan, nets, conn, busy, saved } — scan: buscando; conn: SSID conectado; busy: SSID em conexão; saved: SSID à espera de reinício.
 function wfRender(x) {
   const bars = (rssi) => `<span class="wf-bars" role="img" aria-label="${rssi >= -65 ? 'sinal bom' : rssi >= -80 ? 'sinal regular' : 'sinal fraco'}">${[-200, -80, -65].map((m, i) => `<span class="wf-bar b${i + 1}${rssi >= m ? ' on' : ''}"></span>`).join('')}</span>`;
   const wait = (t) => `<div class="card wf-ctr"><div class="wf-spin"></div>${t}</div>`;
   let body = '';
   if (x.busy) body = wait('Conectando a ' + esc(x.busy) + '…');
+  else if (x.saved) {
+    body = `<div class="card wf-ctr" data-askhere>Rede ${esc(x.saved)} salva. Falta reiniciar o gateway para ele se conectar.
+      <div class="btnrow"><button class="btn solid sm" data-wfreboot>Reiniciar agora</button></div></div>`;
+  }
   else if (!wfEnabled) body = '<div class="empty">Ative o Wi-Fi para buscar redes próximas.</div>';
   else if (x.scan) body = wait('Buscando redes próximas…');
   else {
@@ -1816,6 +2009,10 @@ function wfRender(x) {
   put(togRow('data-wftog data-askhere', `Wi-Fi do gateway<span class="sub">${wfEnabled ? (x.conn ? 'conectado a ' + esc(x.conn) : 'ativado') : 'desativado'}</span>`, wfEnabled) + body);
   on('[data-wftog]', (b) => (wfEnabled ? ask(b, 'Desativar o Wi-Fi? Se você acessa o painel pela rede local, a conexão cai.', 'Desativar', () => wfToggle(false)) : wfToggle(true)));
   on('[data-wfscan]', wfScan);
+  on('[data-wfreboot]', (b) => ask(b, 'Reiniciar o gateway? A bomba e as válvulas abertas são fechadas antes. O painel volta no endereço da rede ' + x.saved + '.', 'Reiniciar', async () => {
+    const r = await rawFetch('/api/node/node/reboot', { method: 'POST' }).catch(() => null);
+    toast(r && r.ok ? 'Reiniciando o gateway. Aguarde até 2 minutos.' : 'O gateway não reiniciou. Tente de novo.', !(r && r.ok));
+  }));
   on('[data-wfnet]', (el) => {
     const n = x.nets[num(el.dataset.wfnet)];
     if (n.ssid === x.conn) {
@@ -1877,6 +2074,8 @@ async function wfPollConnect(g, ssid, back) {
   if (r.ok && s === 'success') {
     toast('Conectado a ' + ssid + '.');
     wfScan();
+  } else if (r.ok && s === 'restart') {
+    wfRender({ saved: ssid });
   } else {
     toast('Falha ao conectar: ' + (r.ok ? r.body.error || 'verifique a senha e tente de novo' : wfErr(r)), true);
     wfRender(back);
@@ -1892,6 +2091,89 @@ async function paintWifi() {
   wfEnabled = r.ok && !!r.body.enabled;
   if (wfEnabled) wfScan();
   else wfRender({});
+}
+
+// ===== Acesso remoto (MQTT) =====
+// `estado` de /mqtt → [cor do chip, rótulo, o que fazer].
+const REMOTO_ESTADO = {
+  desligado: ['gray', 'Desligado', ''],
+  sem_wifi: ['amber', 'Sem Wi-Fi', 'O gateway precisa de uma rede Wi-Fi com internet (Mais › Rede Wi-Fi).'],
+  sem_hora: ['amber', 'Sem hora certa', 'Sem a hora certa não dá para conferir o certificado do servidor. Conecta sozinho quando a hora chegar.'],
+  conectando: ['amber', 'Conectando…', ''],
+  conectado: ['green', 'Conectado', ''],
+  senha_recusada: ['red', 'Senha recusada', 'O servidor não aceitou o usuário ou a senha.'],
+  servidor_ausente: ['red', 'Servidor não encontrado', 'Confira o endereço, a porta e a internet do gateway.'],
+  certificado_invalido: ['red', 'Certificado inválido', 'O certificado do servidor venceu ou é de outro endereço. O gateway não envia a senha.'],
+  conexao_perdida: ['amber', 'Conexão perdida', 'O gateway tenta de novo sozinho.'],
+  sem_memoria: ['red', 'Pausado por pouca memória', 'A irrigação continua. O gateway tenta de novo em 10 min.'],
+};
+// Endereço colado inteiro: tira wss:// e o que vem depois da barra.
+const cleanHost = (v) => String(v || '').trim().replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '');
+// Nome ou IPv4, como MqttConfig::validHost(). Devolve o erro ou ''.
+function hostError(h) {
+  if (/:.*:|[[\]]/.test(h)) return 'Servidor: IPv6 não é aceito. Use um nome ou um IP como 192.168.0.10.';
+  if (h.includes(':')) return 'Servidor: tire o ":" e o número do fim. A porta tem um campo próprio.';
+  if (/^[\d.]+$/.test(h)) return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) && h.split('.').every((n) => n <= 255) ? '' : 'Servidor: IP inválido. São 4 números de 0 a 255, como 192.168.0.10.';
+  return h.length < 64 && /^[a-z0-9][a-z0-9.-]*$/i.test(h) ? '' : 'Servidor: use só o nome ou o IP, sem espaços.';
+}
+const RAW = 'autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off"';
+const remotoBody = (r) => ({ ativo: !!r.ativo, servidor: cleanHost(r.servidor), porta: num(r.porta), usuario: String(r.usuario || '').trim() });
+
+function paintRemoto(r) {
+  const [cls, txt, tip] = REMOTO_ESTADO[r.estado] || ['gray', 'Estado desconhecido', ''];
+  const kv = (k, v) => `<div class="fp-kv"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+  const ready = r.servidor && r.usuario && r.temSenha;
+  const html = `<p class="screen-sub">Controla a fazenda de qualquer lugar, pelo aplicativo no celular. Sem internet, a irrigação e este painel continuam funcionando.</p>
+    <div class="card form">
+      <div class="mt-cardhdr"><h2 class="name">Conexão com o servidor</h2>${switchBtn('data-rmtog', 'Acesso remoto ligado', r.ativo)}</div>
+      <div role="status"><span class="chip ${cls}">${txt}${r.estado === 'conectado' ? ' ' + fmtSince(r.haS) : ''}</span>${tip ? `<div class="sub mt10">${tip}</div>` : ''}</div>
+    </div>
+    <div class="card form">
+      ${kv('Servidor', r.servidor ? esc(r.servidor) + ' · porta ' + num(r.porta) : '—')}${kv('Usuário', esc(r.usuario || '—'))}${kv('Senha', r.temSenha ? 'salva' : 'nenhuma')}
+      <button class="btn ${ready ? 'ghost sm' : 'solid big'}" data-rmcfg>${ready ? 'Alterar' : 'Configurar'}</button>
+    </div>`;
+  if (!put(html)) return;
+  on('[data-rmcfg]', () => remotoForm(data));
+  on('[data-rmtog]', () => {
+    if (!data.ativo && !ready) return remotoForm(data);
+    return run('/mqtt', { ...remotoBody(data), ativo: !data.ativo }, data.ativo ? 'Acesso remoto desligado.' : 'Acesso remoto ligado.');
+  });
+}
+
+function remotoForm(r) {
+  const old = remotoBody(r);
+  // Outro servidor, porta ou usuário: o gateway descarta a senha guardada.
+  const needsPass = (st) => {
+    const b = remotoBody(st);
+    return !r.temSenha || ['servidor', 'porta', 'usuario'].some((k) => b[k] !== old[k]);
+  };
+  const hint = (st) => (needsPass(st) ? (r.temSenha ? 'Digite a senha de novo: o servidor, a porta ou o usuário mudou.' : 'Digite a senha.') : 'Há uma senha salva. Deixe em branco para mantê-la.');
+  openForm({
+    back: 'Acesso remoto',
+    title: 'Configurar acesso remoto',
+    st: { ...old, porta: old.porta || 8883, ativo: r.ativo || !r.temSenha, senha: '' },
+    html: (st) => `<div class="card form">
+        ${togRow('data-tog="ativo"', 'Acesso remoto ligado', st.ativo)}
+        ${field('Servidor (nome ou IP)', 'servidor', st.servidor, RAW + ' inputmode="url" placeholder="Ex.: mqtt.minhafazenda.com.br"')}
+        ${field('Porta', 'porta', st.porta, numAttr(1, 65535))}
+        ${field('Usuário', 'usuario', st.usuario, RAW + ' maxlength="32"')}
+        ${field('Senha', 'senha', st.senha, 'type="password" autocomplete="new-password" data-maxb="64"')}
+        <div class="sub" id="rmHint">${hint(st)}</div>
+      </div>
+      <p class="screen-sub">Use o mesmo usuário e a mesma senha no aplicativo. Ao trocar a senha, mude primeiro aqui e depois em cada celular.</p>`,
+    wire: (draw, st) => on('[data-f]', () => ($('rmHint').textContent = hint(st)), 'input'),
+    check(st) {
+      const b = remotoBody(st);
+      const e = [];
+      if (b.ativo && !b.servidor) e.push('Informe o servidor.');
+      else if (b.servidor && hostError(b.servidor)) e.push(hostError(b.servidor));
+      if (!Number.isInteger(b.porta) || b.porta < 1 || b.porta > 65535) e.push('A porta deve ficar entre 1 e 65535.');
+      if ((b.ativo || b.usuario) && !/^[a-z0-9_]{3,32}$/.test(b.usuario)) e.push('Usuário: 3 a 32 letras minúsculas, números ou _.');
+      if (b.ativo && !st.senha && needsPass(st)) e.push('Digite a senha.');
+      return e;
+    },
+    save: (st) => ['/mqtt', { ...remotoBody(st), ...(st.senha ? { senha: st.senha } : {}) }, 'Acesso remoto salvo.'],
+  });
 }
 
 // ===== Horário =====
@@ -1923,7 +2205,7 @@ function paintHorario({ t, stations }) {
         ${t.staUp ? '<button class="btn outline sm" data-sync>Sincronizar agora</button>' : '<div class="sub">O gateway não está em uma rede Wi-Fi com internet.</div>'}
       </div>
       <div class="form" id="srcMan">
-        <div class="frow"><label class="fld"><span class="flbl">Data</span><input class="finput" type="date" id="mDate" value="${now.toISOString().slice(0, 10)}"></label>
+        <div class="frow dt"><label class="fld"><span class="flbl">Data</span><input class="finput" type="date" id="mDate" value="${now.toISOString().slice(0, 10)}"></label>
         <label class="fld"><span class="flbl">Hora</span><input class="finput" type="time" id="mTime" value="${hhmm(now)}"></label></div>
         <button class="btn solid sm" data-setman>Definir data e hora</button>
       </div>
@@ -1965,10 +2247,10 @@ const SCREENS = {
   meteo: { sub: 'Meteorologia', load: loadMeteo, paint: paintMeteo, every: 15000, wide: 1 },
   sensores: { sub: 'Sensores', load: () => getJson('/sensors'), paint: paintSensores, patch: patchSensores, every: 3000, wide: 1 },
   gpo: { sub: 'Saídas auxiliares', load: loadZones, paint: paintGpo, every: 3000, wide: 1 },
-  tamper: { sub: 'Violação e manutenção', load: () => getJson('/sensors'), paint: paintTamper, wide: 1 },
   auditlog: { sub: 'Registro de eventos', load: loadLog, paint: paintLog },
   radio: { sub: 'Sinal de rádio', load: loadRadio, paint: paintRadio, every: 3000, wide: 1 },
   wifi: { sub: 'Rede Wi-Fi', paint: paintWifi },
+  remoto: { sub: 'Acesso remoto', load: () => getJson('/mqtt'), paint: paintRemoto, every: 3000 },
   horario: { sub: 'Horário', load: loadHorario, paint: paintHorario },
   sistema: { sub: 'Sistema', paint: paintSistema },
 };
