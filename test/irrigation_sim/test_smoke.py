@@ -93,9 +93,15 @@ def test_group_with_pump(make_farm, pump_on_gateway):
     farm.until(lambda: not any(st.valve_open), 120, "the valves to close")
 
 
+def know_the_boards(farm, gw):
+    """Until a station sends its configuration the gateway accepts any output for it, and refuses to set its inputs."""
+    farm.until(lambda: all(s["outputs"] for s in gw.ok("GET", "/api/gateway/stations")), 120, "the outputs of the stations", poll=2)
+
+
 def test_input_of_a_station_drives_a_zone_of_another(make_farm):
     farm = make_farm(2)
     gw, a, b = farm.nodes
+    know_the_boards(farm, gw)
     farm.zone(gw, 1, b)
     gw.ok("POST", "/api/gateway/acionamento/entrada", {"node": a.num, "i": 0, "mode": 3, "invertido": True, "targetZoneId": 1})
     farm.run(120)
@@ -145,12 +151,17 @@ def test_sensor_interlock_closes_and_blocks(make_farm, since_sync_s):
 def test_zone_on_an_output_the_board_lacks_is_refused(make_farm):
     farm = make_farm(1)
     gw, st = farm.nodes
+    know_the_boards(farm, gw)
     for node in (gw, st):
         zone = {"id": 5, "name": "Teste", "node": node.num, "tipo": 0, "index": 7, "maxMin": 30, "padraoMin": 15}
         status, body = gw.http("POST", "/api/gateway/zones", zone)
         assert status != 200, node.name
         assert "válvula 8" in str(body)
     assert gw.ok("GET", "/api/gateway/zones") == []
+    # What the zone form offers: 2 valves, 2 relays, 4 inputs and 2 sensors on both boards
+    two_each = [{"tipo": t, "index": i} for t in (0, 1) for i in (0, 1)]
+    for board in (gw.ok("GET", "/api/gateway/overview")["self"], gw.ok("GET", "/api/gateway/stations")[0]):
+        assert (board["outputs"], board["inputMask"], board["sensorMask"]) == (two_each, 15, 3)
 
 
 def test_local_valve_that_cannot_open_is_refused_at_once(make_farm):
@@ -381,3 +392,111 @@ def test_a_board_in_use_does_not_change_role(make_farm):
     after = st.ok("GET", "/api/node/node")
     assert (st.boots, after["role"], after["boundGateway"]) == (boots, before["role"], gw.num)
     assert 0 <= after["gwHeardS"] < 3600, after
+
+
+def history(gw):
+    """(origin, action, target, result, node) of the event log, oldest first."""
+    rows = gw.ok("GET", "/api/gateway/audit?fmt=json&n=500")
+    return [(r["origem"], r["acao"], r["alvo"], r["resultado"], r["node"]) for r in reversed(rows)]
+
+
+def test_event_log_tells_what_was_sent_to_a_station(make_farm):
+    """Only the outputs of the gateway itself used to be logged: a farm with every valve on stations had an empty log."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    panel, opened, closed, pulse, paired = 2, 0, 1, 2, 5
+    assert (panel, paired, 0, 0, st.num) in history(gw)
+    farm.zone(gw, 1, st, 0)
+    farm.run(60)
+    before = len(history(gw))
+    command = lambda kind: gw.ok("POST", "/api/gateway/command", {"kind": kind, "zoneId": 1, "durationS": 600})
+    command("open")
+    farm.run(15)
+    command("close")
+    farm.run(15)
+    gw.ok("POST", "/api/gateway/stations/pulse", {"node": st.num, "tipo": 0, "index": 1, "durationS": 5})
+    farm.run(20)
+    st.battery(1000)
+    farm.run(5)
+    command("open")
+    farm.run(20)
+    st.battery(1280)
+    farm.run(20)
+    farm.out_of_range.add(("st1", "gw"))
+    command("open")
+    farm.run(60)
+    assert history(gw)[before:] == [
+        (panel, opened, 1, 0, st.num), (panel, closed, 1, 0, st.num), (panel, pulse, 1, 0, st.num),
+        (panel, opened, 1, 0, st.num), (panel, opened, 1, 1, st.num),  # sent, refused
+        (panel, opened, 1, 0, st.num), (panel, opened, 1, 2, st.num)]  # sent, no answer
+
+
+def test_lost_question_about_the_new_station_is_repeated(make_farm):
+    """The gateway asks right after the pairing, while the station restarts: unrepeated, its board stayed unknown until the
+    next heartbeat."""
+    farm = make_farm()
+    gw = farm.nodes[0]
+    farm.out_of_range.add(("gw", "st1"))
+    farm.run(20)
+    farm.out_of_range.clear()
+    know_the_boards(farm, gw)
+
+
+def test_close_all_reaches_a_valve_whose_answers_were_lost(make_farm):
+    """The valve opened, no answer came back, and the last report the gateway has is from before: it is not closed."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    know_the_boards(farm, gw)
+    farm.zone(gw, 1, st, 0)
+    farm.run(60)
+    farm.out_of_range.add(("st1", "gw"))
+    assert command(farm, "open", 1, 600)[0] == 200
+    farm.until(lambda: st.valve_open[0], 40, "the valve to open")
+    farm.run(60)
+    farm.out_of_range.clear()
+    command(farm, "close_all")
+    farm.until(lambda: not st.valve_open[0], 60, "close all to close it")
+
+
+@pytest.mark.parametrize("where", ["gateway", "station"])
+def test_input_that_follows_a_level(make_farm, where):
+    """Open while the level lasts, past the default time of the zone, with one line in the event log for each change."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    know_the_boards(farm, gw)
+    node = gw if where == "gateway" else st
+    gw.ok("POST", "/api/gateway/zones", {"id": 1, "name": "Z1", "node": st.num, "tipo": 0, "index": 0, "maxMin": 30, "padraoMin": 2})
+    farm.run(60)
+    node.set_input(DIN[0], True)
+    gw.ok("POST", "/api/gateway/acionamento/entrada", {"node": node.num, "i": 0, "mode": 1, "invertido": True, "targetZoneId": 1})
+    farm.run(120)
+    assert not st.valve_open[0]
+    before = len(history(gw))
+    node.set_input(DIN[0], False)
+    farm.until(lambda: st.valve_open[0], 40, "the level to open")
+    for _ in range(30):
+        farm.run(10)
+        assert st.valve_open[0], "closed while the level was still there"
+    node.set_input(DIN[0], True)
+    farm.until(lambda: not st.valve_open[0], 40, "the end of the level to close")
+    farm.run(20)
+    assert [r[1] for r in history(gw)[before:] if r[4] == st.num] == [0, 1]
+
+
+def test_followed_level_spares_the_channel(make_farm):
+    """An open zone is renewed at a third of its default time, not every minute: each renewal is four messages."""
+    farm = make_farm()
+    gw, st = farm.nodes[:2]
+    know_the_boards(farm, gw)
+    gw.ok("POST", "/api/gateway/zones", {"id": 1, "name": "Z1", "node": st.num, "tipo": 0, "index": 0, "maxMin": 30, "padraoMin": 10})
+    farm.run(60)
+    st.set_input(DIN[0], True)
+    gw.ok("POST", "/api/gateway/acionamento/entrada", {"node": st.num, "i": 0, "mode": 1, "invertido": True, "targetZoneId": 1})
+    farm.run(120)
+    st.set_input(DIN[0], False)
+    farm.until(lambda: st.valve_open[0], 40, "the level to open")
+    for _ in range(125):  # longer than two default times
+        farm.run(10)
+        assert st.valve_open[0], "closed while the level was still there"
+    opens = sum("sent cmd zone=1" in line and "action=1" in line for line in gw.read_log().splitlines())
+    assert opens <= 8, f"{opens} open commands in 21 min"

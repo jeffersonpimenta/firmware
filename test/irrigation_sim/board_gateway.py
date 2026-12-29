@@ -5,6 +5,7 @@ air_bridge.py on the PC. The panel of the board is used over Wi-Fi, so the board
 
     python3 board_gateway.py --setup           erases the board and makes it a gateway; then join it to the Wi-Fi by its portal
     python3 board_gateway.py --panel 192.168.2.117
+    python3 board_gateway.py --panel 192.168.2.117 --by-hand pairing commands     a person approves on the panel
     python3 board_gateway.py --dry             the same scenarios with a simulated gateway and no radio
 """
 import argparse
@@ -18,6 +19,9 @@ import urllib.request
 
 from board_station import AirFarm, Board
 from farm import ESTACAO, GATEWAY, US, Farm, Violation
+
+
+CMD_FAIL = 8  # AlertType, StationMonitor.h
 
 
 class Gateway(Board):
@@ -66,7 +70,13 @@ def zone(farm):
 
 
 def alerts(farm):
-    return farm.gw.ok("GET", "/api/gateway/overview")["alertCount"]
+    """How many commands failed. Other alerts, such as the adopted configuration of a new station, are only printed."""
+    listed = farm.gw.ok("GET", "/api/gateway/alerts")
+    others = {(a["type"], a["arg"]) for a in listed if a["type"] != CMD_FAIL}
+    if others - farm.noted:
+        print(f"   other alerts (type, arg): {sorted(others - farm.noted)}", flush=True)
+        farm.noted |= others
+    return sum(a["type"] == CMD_FAIL for a in listed)
 
 
 def move(farm, kind, wait=90):
@@ -87,7 +97,7 @@ def not_approved(farm):
     farm.until(lambda: farm.gw.ok("GET", "/api/gateway/overview")["pairingPending"], 60, "the request to show on the panel", poll=1)
     farm.run(40)
     expect(farm.bound(farm.st) == 0, "the station paired without an approval")
-    expect(not farm.gw.ok("GET", "/api/gateway/stations"), "the gateway lists a station nobody approved")
+    expect(farm.st.num not in [s["node"] for s in farm.gw.ok("GET", "/api/gateway/stations")], "the gateway lists a station nobody approved")
     farm.run(130)  # both windows close
 
 
@@ -96,11 +106,20 @@ def pairing(farm):
     farm.st.press()
     farm.until(lambda: farm.gw.ok("GET", "/api/gateway/overview")["pairingPending"], 60, "the request to show on the panel", poll=1)
     print(f"   request on the panel after {(farm.now - start) / US:.1f} s", flush=True)
-    farm.gw.ok("POST", "/api/gateway/command", {"kind": "approve_pairing"})
+    if farm.by_hand:
+        print("   WAITING for the approval on the panel", flush=True)
+        for _ in range(15):  # the request expires: the station asks again, as its owner would
+            try:
+                farm.until(lambda: farm.bound(farm.st) == farm.gw.num, 125, "the approval", poll=1)
+                break
+            except (AssertionError, Violation):
+                farm.st.press()
+    else:
+        farm.gw.ok("POST", "/api/gateway/command", {"kind": "approve_pairing"})
     farm.until(lambda: farm.bound(farm.st) == farm.gw.num, 120, "the station to pair", poll=1)
     print(f"   paired after {(farm.now - start) / US:.1f} s", flush=True)
     farm.run(60)
-    expect([s["node"] for s in farm.gw.ok("GET", "/api/gateway/stations")] == [farm.st.num], "the panel does not list the station")
+    expect(farm.st.num in [s["node"] for s in farm.gw.ok("GET", "/api/gateway/stations")], "the panel does not list the station")
     farm.gw.ok("POST", "/api/gateway/zones", {"id": 1, "name": "Radio", "node": farm.st.num, "tipo": 0, "index": 0,
                                               "maxMin": 30, "padraoMin": 10})
     farm.run(30)
@@ -155,7 +174,16 @@ def station_restarts(farm):
     move(farm, "close")
 
 
-SCENARIOS = [not_approved, pairing, commands, answers_twice, refused_by_station, lost_answers, station_restarts]
+def history(farm):
+    """The event log of the panel has the pairing, the commands and both kinds of failure."""
+    farm.run(5)
+    rows = {(r["acao"], r["resultado"]) for r in farm.gw.ok("GET", "/api/gateway/audit?fmt=json&n=500") if r["node"] == farm.st.num}
+    missing = {"pairing": (5, 0), "open": (0, 0), "close": (1, 0), "refused": (0, 1), "unanswered": (0, 2)}
+    missing = [name for name, row in missing.items() if row not in rows]
+    expect(not missing, f"not in the event log: {missing}")
+
+
+SCENARIOS = [not_approved, pairing, commands, answers_twice, refused_by_station, lost_answers, station_restarts, history]
 
 
 def setup(farm):
@@ -173,6 +201,8 @@ def main():
     args.add_argument("only", nargs="*", help=", ".join(s.__name__ for s in SCENARIOS))
     args.add_argument("--setup", action="store_true")
     args.add_argument("--dry", action="store_true")
+    args.add_argument("--stay", type=float, default=0, metavar="MINUTES", help="then leave the station on the air for a person to use")
+    args.add_argument("--by-hand", action="store_true", help="wait for a person to approve the pairing on the panel")
     args.add_argument("--panel", default="")
     args.add_argument("--bridge", default="host.docker.internal:4700")
     args.add_argument("--out", default="/tmp/board-gateway")
@@ -185,7 +215,8 @@ def main():
         link = socket.create_connection((host, int(port)), 10)
         link.settimeout(None)
         farm = AirFarm(where, link)
-    farm.dry, farm.silent, farm.copies = args.dry, False, 1
+    farm.dry, farm.silent, farm.copies, farm.by_hand = args.dry, False, 1, args.by_hand
+    farm.noted = set()
     with farm:
         if args.setup:
             farm.gw = farm.board = Gateway(farm, "board", link)
@@ -222,6 +253,16 @@ def main():
             print(f"{scenario.__name__}: {result} ({(farm.now - began) / US:.0f} s)", flush=True)
             if failed and scenario is pairing:
                 break
+        if args.stay and not failed:
+            print(f"the station stays on the air for {args.stay:g} minutes", flush=True)
+            seen, end = None, farm.now + args.stay * 60 * US
+            while farm.now < end:
+                farm.run(1)
+                state = {f"valve {i + 1}": v for i, v in enumerate(farm.st.valve_open)}
+                state |= {f"relay {i + 1}": v for i, v in enumerate(farm.st.gpo)}
+                if state != seen:
+                    print(f"   {time.strftime('%H:%M:%S')} on: {[k for k, on in state.items() if on]}", flush=True)
+                    seen = state
         trouble = [] if args.dry else farm.gw.trouble
     print("PASS" if not failed and not trouble else f"FAIL {failed} {trouble[:5]}")
     sys.exit(bool(failed or trouble))

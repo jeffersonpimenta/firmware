@@ -14,7 +14,11 @@ def settle_closed(farm, stations, timeout):
     """After everything calms down, all outputs must be off."""
     farm.loss = farm.duplicate = 0.0
     farm.out_of_range.clear()
-    farm.until(lambda: not any(any(s.valve_open) or any(s.gpo) for s in stations), timeout, "every output to turn off", poll=5)
+    on = lambda: [s.name for s in stations if any(s.valve_open) or any(s.gpo)]
+    try:
+        farm.until(lambda: not on(), timeout, "every output to turn off", poll=5)
+    except AssertionError as e:
+        raise AssertionError(f"{e}: still on at {on()}") from None
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
