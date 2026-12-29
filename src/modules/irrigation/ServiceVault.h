@@ -1,5 +1,6 @@
 #pragma once
 #include "modules/irrigation/IProfileStore.h"
+#include "modules/irrigation/ScratchBuffer.h"
 #include "modules/irrigation/ServiceBackup.h"
 #include <cstddef>
 
@@ -10,7 +11,7 @@ using ChunkSink = bool (*)(void *ctx, const char *data, size_t n);
 class ServiceVault {
   public:
     static constexpr size_t MAX_CLIENTS = 16;
-    static constexpr size_t PROFILE_MAX = 8192; // cabe o maior cliente de gwBuildBackup (~6 KB)
+    static constexpr size_t PROFILE_MAX = ScratchBuffer::SIZE - 1; // cabe o maior cliente de gwBuildBackup
 
     explicit ServiceVault(IProfileStore &s) : store(s) {}
     // Validate + merge an envelope into the vault. replace=true removes the other clients, only after the new

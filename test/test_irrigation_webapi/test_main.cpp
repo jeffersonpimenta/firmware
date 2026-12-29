@@ -1926,8 +1926,8 @@ static void test_stations_at_maximum_are_sent_in_blocks()
     static char whole[16384];
     const size_t n = buildStations(v, StationRegistry::MAX, whole, sizeof(whole));
     printf("stations max = %u bytes\n", (unsigned)n);
-    TEST_ASSERT_GREATER_THAN(ScratchBuffer::SIZE, n); // why it answered 500
-    static char scratch[ScratchBuffer::SIZE];
+    static char scratch[8193];                    // the shared buffer of a board without PSRAM
+    TEST_ASSERT_GREATER_THAN(sizeof(scratch), n); // why it answered 500
     TEST_ASSERT_EQUAL_UINT(0, buildStations(v, StationRegistry::MAX, scratch, sizeof(scratch)));
 
     Collected out;

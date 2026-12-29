@@ -1,5 +1,6 @@
 """Happy path of every feature, checked at the pins of the boards."""
 import glob
+import json
 
 import pytest
 from board_soak import round_of_use, setup
@@ -106,6 +107,32 @@ def test_program_runs_its_steps(make_farm):
     farm.until(lambda: st.valve_open[0], 200, "step 1")
     farm.until(lambda: st.valve_open[1], 100, "step 2")
     farm.until(lambda: not any(st.valve_open), 100, "the end")
+
+
+def test_backup_of_a_full_table_of_programs(make_farm):
+    """16 programs of 8 steps and 24 zones: more than the 8 KB a backup could have before."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    for i in range(1, 25):
+        gw.ok("POST", "/api/gateway/zones", {"id": i, "name": f"Zona longa {i:03}", "node": st.num, "tipo": 0, "index": i % 2,
+                                            "maxMin": 120, "padraoMin": 20})
+    program = {"daysMask": 127, "startMinute": 1439, "enabled": False,
+               "steps": [{"zoneId": 17 + i, "durationMin": 120} for i in range(8)]}
+    for i in range(1, 17):
+        gw.ok("POST", "/api/gateway/programs", {"id": i, **program})
+    assert gw.http("POST", "/api/gateway/programs", {"id": 17, **program})[0] == 400
+    before = gw.ok("GET", "/api/gateway/programs")
+    assert len(before) == 16
+    backup = gw.ok("GET", "/api/gateway/export")
+    print("full backup:", len(json.dumps(backup, separators=(",", ":"))), "bytes")
+    for p in before[4:]:
+        gw.ok("POST", "/api/gateway/programs/delete", {"id": p["id"]})
+    gw.ok("POST", "/api/gateway/import", backup)
+    farm.run(5)
+    gw.power_off()
+    gw.power_on()
+    farm.run(20)
+    assert gw.ok("GET", "/api/gateway/programs") == before
 
 
 @pytest.mark.parametrize("pump_on_gateway", [True, False])

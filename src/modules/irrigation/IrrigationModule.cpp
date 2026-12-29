@@ -34,7 +34,19 @@
 #include <new>
 #include <string.h>
 #if defined(ARCH_ESP32)
+#include <esp_core_dump.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && defined(BOARD_HAS_PSRAM)
+// Default is 8 KB, sized for chips without PSRAM; the panel's handlers left only 2.2 KB of it unused.
+size_t getArduinoLoopTaskStackSize(void)
+{
+    return 16 * 1024;
+}
+static_assert(MAX_RX_TOPHONE >= 32 && WARM_NODE_COUNT >= 2000 && MAX_SATELLITE_NODES >= 250,
+              "Mesh limits of a chip without PSRAM on a board that has it");
+#endif
 
 #ifdef IRRIGATION_BENCH_NO_PSRAM
 // The Arduino core leaves the PSRAM out of the heap when this check fails: the board then runs on internal RAM, as a WROOM.
@@ -116,6 +128,8 @@ static void benchCommands(IrrigationModule *module)
             module->portalProvision(r);
         } else if (line[0] == 'R') {
             esp_restart();
+        } else if (line[0] == 'C') { // crash: leaves a record in the coredump partition
+            abort();
         } else if (line[0] == 'F') {
             module->portalFactoryReset();
         }
@@ -1445,6 +1459,28 @@ void IrrigationModule::stationInputFired(uint8_t i, uint8_t action)
     _fallback.arm(i, millis(), sent ? seq : 0);
 }
 
+#if defined(ARCH_ESP32)
+// Motivo do último reinício e, se a imagem guarda falhas na flash, onde o firmware travou da última vez.
+static void logLastCrash()
+{
+    LOG_INFO("Irrigation: last reset reason %d", (int)esp_reset_reason());
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+    if (esp_core_dump_image_check() != ESP_OK)
+        return;
+    std::unique_ptr<esp_core_dump_summary_t> s(new (std::nothrow) esp_core_dump_summary_t);
+    if (!s || esp_core_dump_get_summary(s.get()) != ESP_OK)
+        return;
+    LOG_WARN("Irrigation: crash record in flash, task %s pc=0x%08x", s->exc_task, (unsigned)s->exc_pc);
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+    char bt[16 * 11 + 1] = {0}; // " 0x12345678" cada
+    for (uint32_t i = 0, off = 0; i < s->exc_bt_info.depth && i < 16; i++)
+        off += snprintf(bt + off, sizeof(bt) - off, " 0x%08x", (unsigned)s->exc_bt_info.bt[i]);
+    LOG_WARN("Irrigation: crash backtrace%s", bt);
+#endif
+#endif
+}
+#endif
+
 void IrrigationModule::logMemory()
 {
 #if defined(ARCH_ESP32)
@@ -1455,6 +1491,8 @@ void IrrigationModule::logMemory()
     if (Throttle::isWithinTimespanMs(lastMemLogMs, memLogged ? IRRIGATION_MEMORY_LOG_MS : 60000u))
         return;
     lastMemLogMs = millis();
+    if (!memLogged)
+        logLastCrash();
     memLogged = true;
     constexpr uint32_t CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     LOG_INFO("Irrigation memory: heap free=%u min=%u largest=%u, loop stack min free=%u bytes",
@@ -2858,7 +2896,7 @@ bool IrrigationModule::loadGatewayState()
     if (stagedRead(GW_ZONES_PATH, GW_ZONES_TMP, buf, 6 + ZoneTable::MAX * 27, n))
         ok &= gateway.zones.deserialize(buf, n);
     // Programs
-    if (stagedRead(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, 700, n))
+    if (stagedRead(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, ProgramScheduler::SERIALIZED_MAX, n))
         ok &= gateway.scheduler.deserialize(buf, n);
 
     free(buf);
@@ -2882,7 +2920,7 @@ bool IrrigationModule::saveGatewayState()
         ok &= flashWriter.save(GW_ZONES_PATH, GW_ZONES_TMP, buf, n);
     }
     {
-        size_t n = gateway.scheduler.serialize(buf, 700);
+        size_t n = gateway.scheduler.serialize(buf, ProgramScheduler::SERIALIZED_MAX);
         ok &= flashWriter.save(GW_PROGRAMS_PATH, GW_PROGRAMS_TMP, buf, n);
     }
     free(buf);

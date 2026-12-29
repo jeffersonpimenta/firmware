@@ -20,8 +20,14 @@ static constexpr uint32_t HANDSHAKE_TIMEOUT_S = 10;
 static constexpr uint32_t READ_TIMEOUT_MS = 8000;
 static constexpr size_t BODY_MAX = 8192; // resposta real: ~2,7 KB
 // O handshake precisa de ~45 KB; abaixo disto a falha de alocação atingiria o resto do firmware.
+#if defined(CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC)
+// O TLS aloca na PSRAM: da RAM interna saem a pilha da task (10 KB) e os sockets.
+static constexpr size_t MIN_FREE_HEAP = 30000;
+static constexpr size_t MIN_FREE_BLOCK = 12000;
+#else
 static constexpr size_t MIN_FREE_HEAP = 65000;
 static constexpr size_t MIN_FREE_BLOCK = 18000;
+#endif
 #endif
 
 #if defined(WEATHER_HAS_TLS)
