@@ -39,12 +39,15 @@ class GatewayPairing
     // "pendente" para o painel mostrar "nó novo detectado". O usuário aprova (openWindow) e o
     // nó — que reanuncia a cada 10 s enquanto a janela dele está aberta — é concedido.
     static constexpr uint32_t PENDING_TTL_MS = 2 * 60 * 1000; // vida do pendente (= janela do nó)
-    void notePending(uint32_t nodeId, uint32_t nowMs)
+    // true = pedido novo; false = o mesmo nó repetindo o anúncio.
+    bool notePending(uint32_t nodeId, uint32_t nowMs)
     {
         if (nodeId == 0)
-            return;
+            return false;
+        const bool fresh = !hasPending(nowMs) || pendingNodeId != nodeId;
         pendingNodeId = nodeId;
         pendingAtMs = nowMs;
+        return fresh;
     }
     void clearPending() { pendingNodeId = 0; }
     bool hasPending(uint32_t nowMs) const { return pendingNodeId != 0 && (nowMs - pendingAtMs) < PENDING_TTL_MS; }

@@ -1460,12 +1460,12 @@ static void test_buildAcionamento_selfNode_first()
     ZoneTable zones;
     RemoteButtonTable rbt;
     IrrigationSettings settings;
+    StationRegistry stations;
     StationTelemetryCache cache;
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
 
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0xDEADBEEFu, "Gateway",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0xDEADBEEFu, "Gateway", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // nodes[] deve existir e selfNode aparecer primeiro com isSelf:true
     TEST_ASSERT_TRUE(contains(buf, "\"nodes\":[{"));
@@ -1491,12 +1491,12 @@ static void test_buildAcionamento_follow_mode_zone()
     settings.digitalInMode[0] = InputMode::FOLLOW; // mode=1
     settings.digitalInActiveLow = 0; // invertido=false
 
+    StationRegistry stations;
     StationTelemetryCache cache;
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {true, false, false, false};
 
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0xABCD0000u, "GW-Test",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0xABCD0000u, "GW-Test", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // nó local primeiro, isSelf=true
     TEST_ASSERT_TRUE(contains(buf, "\"isSelf\":true"));
@@ -1518,7 +1518,9 @@ static void test_buildAcionamento_station_inputCount_zero_omitted()
     ZoneTable zones;
     RemoteButtonTable rbt;
     IrrigationSettings settings;
+    StationRegistry stations;
     StationTelemetryCache cache;
+    TEST_ASSERT_TRUE(stations.registerPaired(0xBBBBu, "", 0));
 
     // Estação com inputCount=0 (não reportou ainda)
     StationTelemetry tel; tel.node = 0xBBBBu; tel.inputCount = 0;
@@ -1526,13 +1528,42 @@ static void test_buildAcionamento_station_inputCount_zero_omitted()
 
     bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
     char buf[2048];
-    size_t n = buildAcionamento(buf, sizeof(buf), 0x1111u, "GW",
-                                zones, rbt, settings, cache, liveActive);
+    size_t n = buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive);
     TEST_ASSERT_GREATER_THAN(0, n);
     // Estação 0xBBBB não deve aparecer (inputCount==0)
     TEST_ASSERT_FALSE(contains(buf, "\"node\":48059")); // 0xBBBB = 48059
     // Apenas o nó local deve estar presente
     TEST_ASSERT_TRUE(contains(buf, "\"isSelf\":true"));
+}
+
+// A board that only asked to pair (or was removed) still reports: its inputs are not offered until it is a station.
+static void test_buildAcionamento_lists_only_paired_stations()
+{
+    ZoneTable zones;
+    RemoteButtonTable rbt;
+    IrrigationSettings settings;
+    StationRegistry stations;
+    StationTelemetryCache cache;
+    StationTelemetry tel;
+    tel.node = 0xBBBBu;
+    tel.inputCount = 2;
+    cache.update(tel);
+    const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN] = {false, false, false, false};
+    char buf[2048];
+
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_FALSE(contains(buf, "\"node\":48059"));
+
+    TEST_ASSERT_TRUE(stations.registerPaired(0xBBBBu, "", 0));
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_TRUE(contains(buf, "\"node\":48059"));
+
+    TEST_ASSERT_TRUE(stations.removeByNode(0xBBBBu));
+    TEST_ASSERT_GREATER_THAN(
+        0, buildAcionamento(buf, sizeof(buf), 0x1111u, "GW", zones, rbt, settings, stations, cache, liveActive));
+    TEST_ASSERT_FALSE(contains(buf, "\"node\":48059"));
 }
 
 // ── UI-Task 2 — parseAcionamentoEntrada / parseAcionamentoEntradaDelete ─────────
@@ -1925,6 +1956,7 @@ static void test_acionamento_at_maximum_is_sent_in_blocks()
 {
     static ZoneTable zones;
     static RemoteButtonTable remotes;
+    static StationRegistry stations;
     static StationTelemetryCache cache;
     for (uint8_t i = 0; i < RemoteButtonTable::MAX; i++) {
         Zone z;
@@ -1946,17 +1978,18 @@ static void test_acionamento_at_maximum_is_sent_in_blocks()
         t.node = 0xFFFFFF00u + i;
         t.inputCount = 4;
         cache.update(t);
+        TEST_ASSERT_TRUE(stations.registerPaired(t.node, "", 0));
     }
     IrrigationSettings cfg;
     const bool live[IrrigationSettings::MAX_DIGITAL_IN] = {false};
     static char whole[16384];
-    const size_t n = buildAcionamento(whole, sizeof(whole), 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    const size_t n = buildAcionamento(whole, sizeof(whole), 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, stations, cache, live);
     printf("acionamento max = %u bytes\n", (unsigned)n);
     TEST_ASSERT_GREATER_THAN(0, n);
     Collected out;
     char chunk[512];
     JsonWriter w(chunk, sizeof(chunk), collect, &out);
-    writeAcionamento(w, 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, cache, live);
+    writeAcionamento(w, 0xFFFFFFF0u, WORST_NAME, zones, remotes, cfg, stations, cache, live);
     TEST_ASSERT_EQUAL_UINT(n, w.done());
     TEST_ASSERT_TRUE(out.text == whole);
 }
@@ -2593,6 +2626,7 @@ void setup()
     RUN_TEST(test_buildAcionamento_selfNode_first);
     RUN_TEST(test_buildAcionamento_follow_mode_zone);
     RUN_TEST(test_buildAcionamento_station_inputCount_zero_omitted);
+    RUN_TEST(test_buildAcionamento_lists_only_paired_stations);
     // UI-Task 2 — parseAcionamentoEntrada / parseAcionamentoEntradaDelete
     RUN_TEST(test_parseAcionamentoEntrada_ok);
     RUN_TEST(test_parseAcionamentoEntrada_rejects_bad_mode);

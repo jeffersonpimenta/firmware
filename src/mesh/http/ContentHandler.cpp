@@ -601,6 +601,8 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
             has_set_content_type = true;
             res->setHeader("Content-Type", "text/html");
             if (!available) {
+                res->setStatusCode(404);
+                res->setStatusText("Not Found");
                 res->println("Web server is running.<br><br>The content you are looking for can't be found. Please see: <a "
                              "href=https://meshtastic.org/docs/software/web-client/>FAQ</a>.<br><br><a "
                              "href=/admin>admin</a>");

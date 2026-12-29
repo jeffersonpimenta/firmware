@@ -15,13 +15,25 @@ enum class AuditOrigin : uint8_t {
 // só APPEND no fim, nunca reordenar/remover. FACTORY_RESET (log é apagado no reset, não se
 // audita) e HIBERNA_IN/OUT são reservados p/ fase futura — ainda não emitidos por auditEvent.
 enum class AuditAction : uint8_t {
-    ABRIR = 0, FECHAR, PULSO, GPO_ON, GPO_OFF, PAREAR, FACTORY_RESET,
-    CONFIG_EPOCH, SAFE_MODE_IN, SAFE_MODE_OUT, TAMPER, REBOOT,
-    HIBERNA_IN, HIBERNA_OUT,
+    ABRIR = 0,
+    FECHAR,
+    PULSO,
+    GPO_ON,
+    GPO_OFF,
+    PAREAR,
+    FACTORY_RESET,
+    CONFIG_EPOCH,
+    SAFE_MODE_IN,
+    SAFE_MODE_OUT,
+    TAMPER,
+    REBOOT,
+    HIBERNA_IN,
+    HIBERNA_OUT,
     CMD_REJEITADO, // comando NACKado antes do despacho (motivo em target = NackReason)
     ESPELHO,       // [reservado ABI] ex-modo espelho; não mais emitido (Task 7). NÃO reordenar/remover.
     CMD_SUPRIMIDO, // abertura suprimida por regra meteorológica (target = zoneId)
     OTA_ARM,       // entrou em modo atualização (OTA/BLE) pelo portal — para o app, força-fecha antes
+    PEDIDO_PAREAR, // nó novo pediu para entrar na fazenda e espera a aprovação no painel
 };
 enum class AuditResult : uint8_t { OK = 0, NACK, TIMEOUT };
 

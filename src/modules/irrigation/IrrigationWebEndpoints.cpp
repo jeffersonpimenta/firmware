@@ -537,16 +537,15 @@ static void hSensorsGet(HTTPRequest *req, HTTPResponse *res)
 
     for (size_t i = 0; i < StationTelemetryCache::MAX; i++) {
         const StationTelemetry *t = g.telemetry.entryAt(i);
-        if (!t || !t->node)
-            continue;
+        const StationEntry *st = t && t->node ? g.stations.byNode(t->node) : nullptr;
+        if (!st)
+            continue; // sem pareamento aprovado (ou já removida), a placa não é da fazenda
 
         GwStationSensors &v = views[nViews++];
         v.node = t->node;
         v.tamper = t->tamper;
 
-        // Nome da estação via StationRegistry; "" se não registrada
-        const StationEntry *st = g.stations.byNode(t->node);
-        v.stationName = (st && st->name[0]) ? st->name : "";
+        v.stationName = st->name;
 
         // Monta itens de sensor
         v.count = 0;
@@ -1134,7 +1133,7 @@ static void hAcionamento(HTTPRequest *req, HTTPResponse *res)
 
     sendStreamed(res, [&](JsonWriter &w) { // 16 estações com 4 entradas cada passam de 8 KB
         writeAcionamento(w, irrigationModule->gwSelfNode(), irrigationModule->gwNodeLabel(), g.zones, g.remoteButtons,
-                         irrigationModule->getSettings(), g.telemetry, liveActive);
+                         irrigationModule->getSettings(), g.stations, g.telemetry, liveActive);
     });
 }
 

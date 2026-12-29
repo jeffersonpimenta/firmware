@@ -471,18 +471,15 @@ ParseResult parseAcionamentoEntradaDelete(const char *json, size_t len, uint32_t
 // Serializa: {"nodes":[{"node":<u32>,"name":"...","isSelf":true,
 //   "inputs":[{"i":0,"mode":<0..5>,"invertido":<bool>,"active":<bool>,
 //              "targetZoneId":<u8>,"zoneName":"...","driving":<bool>}]},...]}
-// Nó local (isSelf=true) primeiro; depois estações do cache com inputCount>0.
+// Nó local (isSelf=true) primeiro; depois estações pareadas do cache com inputCount>0.
 // liveActive[MAX_DIGITAL_IN]: estado ao vivo das InputActuationPolicy do gateway (nó local).
 // selfName: label do nó local (long_name do gateway ou "Gateway").
 void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
-                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings, const StationRegistry &stations,
                       const StationTelemetryCache &telemetry, const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN]);
-size_t buildAcionamento(char *buf, size_t cap,
-                        uint32_t selfNode, const char *selfName,
-                        const ZoneTable &zones,
-                        const RemoteButtonTable &remoteButtons,
-                        const IrrigationSettings &settings,
-                        const StationTelemetryCache &telemetry,
+size_t buildAcionamento(char *buf, size_t cap, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
+                        const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                        const StationRegistry &stations, const StationTelemetryCache &telemetry,
                         const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN]);
 
 } // namespace IrrigationWeb

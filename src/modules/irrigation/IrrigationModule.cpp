@@ -36,6 +36,14 @@
 #if defined(ARCH_ESP32)
 #include <esp_heap_caps.h>
 
+#ifdef IRRIGATION_BENCH_NO_PSRAM
+// The Arduino core leaves the PSRAM out of the heap when this check fails: the board then runs on internal RAM, as a WROOM.
+extern "C" bool testSPIRAM(void)
+{
+    return false;
+}
+#endif
+
 #ifdef IRRIGATION_BENCH_TRACE
 #include <esp_rom_sys.h>
 // Bench station: reports every output change with the time of the board, and takes its inputs from the serial port.
@@ -1733,7 +1741,9 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
     if (!decodePairAnnounce(mp.decoded.payload.bytes, mp.decoded.payload.size, pa))
         return;
     if (!gatewayPairing.approveAnnounce(mp.from, millis())) {
-        gatewayPairing.notePending(mp.from, millis()); // §6: painel mostra "nó novo detectado" p/ o operador aprovar
+        // §6: painel mostra "nó novo detectado" p/ o operador aprovar
+        if (gatewayPairing.notePending(mp.from, millis()))
+            auditEvent(AuditOrigin::SISTEMA, AuditAction::PEDIDO_PAREAR, 0, AuditResult::OK, mp.from, h.seq);
         LOG_INFO("Irrigation: announce from 0x%08x (%.*s) pending, window closed", mp.from, (int)pa.nameLen, pa.name);
         return;
     }

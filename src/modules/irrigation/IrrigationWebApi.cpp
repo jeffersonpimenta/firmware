@@ -2308,21 +2308,18 @@ static void emitInputsArray(JsonWriter &w, uint32_t node, uint8_t inputCount, co
     w.endArray();
 }
 
-size_t buildAcionamento(char *buf, size_t cap,
-                        uint32_t selfNode, const char *selfName,
-                        const ZoneTable &zones,
-                        const RemoteButtonTable &remoteButtons,
-                        const IrrigationSettings &settings,
-                        const StationTelemetryCache &telemetry,
+size_t buildAcionamento(char *buf, size_t cap, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
+                        const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                        const StationRegistry &stations, const StationTelemetryCache &telemetry,
                         const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN])
 {
     JsonWriter w(buf, cap);
-    writeAcionamento(w, selfNode, selfName, zones, remoteButtons, settings, telemetry, liveActive);
+    writeAcionamento(w, selfNode, selfName, zones, remoteButtons, settings, stations, telemetry, liveActive);
     return w.done();
 }
 
 void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, const ZoneTable &zones,
-                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings,
+                      const RemoteButtonTable &remoteButtons, const IrrigationSettings &settings, const StationRegistry &stations,
                       const StationTelemetryCache &telemetry, const bool liveActive[IrrigationSettings::MAX_DIGITAL_IN])
 {
     w.beginObject();
@@ -2346,8 +2343,8 @@ void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, co
     // --- Estações do cache com inputCount > 0 ---
     for (size_t s = 0; s < StationTelemetryCache::MAX; s++) {
         const StationTelemetry *t = telemetry.entryAt(s);
-        if (!t || t->node == 0 || t->inputCount == 0)
-            continue;
+        if (!t || t->node == 0 || t->inputCount == 0 || !stations.byNode(t->node))
+            continue; // sem pareamento aprovado (ou já removida), a placa não é da fazenda
         // Nome da estação não está no StationTelemetryCache; emite "" como placeholder.
         w.beginObject();
         w.keyNum("node", (int64_t)t->node);

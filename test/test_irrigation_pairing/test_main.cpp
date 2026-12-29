@@ -69,12 +69,13 @@ static void test_gateway_pendingTracking()
     GatewayPairing gp;
     TEST_ASSERT_FALSE(gp.hasPending(0));
     // §6: announce com janela fechada → registra pendente p/ o painel.
-    gp.notePending(0xC0FFEE, 1000);
+    TEST_ASSERT_TRUE(gp.notePending(0xC0FFEE, 1000));
+    TEST_ASSERT_FALSE(gp.notePending(0xC0FFEE, 1000)); // the same node calling again is not a new request
     TEST_ASSERT_TRUE(gp.hasPending(2000));
     TEST_ASSERT_EQUAL_HEX32(0xC0FFEE, gp.pendingNode());
     TEST_ASSERT_TRUE(gp.pendingSecondsLeft(2000) > 0);
     // node==0 é ignorado (não sobrescreve pendente válido).
-    gp.notePending(0, 2500);
+    TEST_ASSERT_FALSE(gp.notePending(0, 2500));
     TEST_ASSERT_EQUAL_HEX32(0xC0FFEE, gp.pendingNode());
     // Expira após o TTL.
     TEST_ASSERT_FALSE(gp.hasPending(1000 + GatewayPairing::PENDING_TTL_MS + 1));

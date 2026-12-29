@@ -1201,8 +1201,8 @@ function programForm(p) {
 // ===== Rótulos de auditoria — contrato com AuditLog.h (append-only; não reordenar) =====
 // AuditOrigin: SISTEMA=0,CRONOGRAMA=1,PAINEL=2,PORTAL_CAMPO=3,BOTAO_FISICO=4,ENTRADA_FISICA=5,INTERTRAVAMENTO=6,FAILSAFE_TIMER=7,SERVICO=8,GRUPO_HIDRAULICO=9,NIVEL=10,CLIMA=11,MODO_REMOTO=12
 const ORIGENS_LABEL = ['Sistema', 'Programa', 'Painel', 'Portal da estação', 'Botão físico', 'Entrada física', 'Intertravamento', 'Limite de segurança', 'Serviço', 'Grupo hidráulico', 'Nível', 'Meteorologia', 'Botoeira remota'];
-// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17
-const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização'];
+// AuditAction: ABRIR=0,FECHAR=1,PULSO=2,GPO_ON=3,GPO_OFF=4,PAREAR=5,FACTORY_RESET=6,CONFIG_EPOCH=7,SAFE_MODE_IN=8,SAFE_MODE_OUT=9,TAMPER=10,REBOOT=11,HIBERNA_IN=12,HIBERNA_OUT=13,CMD_REJEITADO=14,ESPELHO=15,CMD_SUPRIMIDO=16,OTA_ARM=17,PEDIDO_PAREAR=18
+const ACOES_LABEL = ['Abrir', 'Fechar', 'Teste de pulso', 'Ligar saída', 'Desligar saída', 'Parear', 'Reset de fábrica', 'Configuração alterada', 'Entrou em modo seguro', 'Saiu do modo seguro', 'Violação', 'Reinício', 'Entrou em hibernação', 'Saiu da hibernação', 'Comando rejeitado', 'Acionamento', 'Suspenso pela meteorologia', 'Modo atualização', 'Pedido de pareamento'];
 // AuditResult: OK=0,NACK=1,TIMEOUT=2
 const RESULTADOS_LABEL = ['OK', 'Recusado', 'Sem resposta'];
 
