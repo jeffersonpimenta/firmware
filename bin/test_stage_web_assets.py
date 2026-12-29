@@ -80,6 +80,14 @@ class StageTest(unittest.TestCase):
         self.assertEqual(["irrigacao/index.html.gz"], list(tree(self.dst)))
         self.assertTrue(os.path.isdir(os.path.join(self.dst, "static")))
 
+    def test_remote_app_stays_out_of_the_flash(self):
+        self.put("irrigacao/app/index.html", b"<html></html>" * 50)
+        self.put("irrigacao/app/vendor/mqtt.min.js", b"x" * 500)
+        self.put("static/app/a.js", b"1")
+        stage(self.src, self.dst)
+        self.assertEqual(["static/app/a.js"], list(tree(self.dst)))
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "irrigacao", "app")))
+
     def test_other_folders_are_copied_unchanged(self):
         self.put("static/index.html", b"<p>a</p>" * 100)
         self.put("boot/logo.png", b"\x89PNG" * 100)
