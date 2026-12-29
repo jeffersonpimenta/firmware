@@ -4,8 +4,6 @@ const Avisos = (function () {
   const KEY = 'irrigacao-avisos';
   const OFF_MS = 20000; // queda mais curta que isto é só uma reconexão
   const OWN_MS = 15000; // zona que mudou logo depois de um comando daqui: a pessoa já sabe
-  const TIPOS = { alertas: 'Alertas novos', estacao: 'Estação sem contato', bateria: 'Bateria das estações', gateway: 'Gateway sem conexão e de volta', zonas: 'Zona aberta e fechada' };
-  const tipoDe = (a) => ([5, 6].includes(num(a.type)) ? 'estacao' : num(a.type) >= 1 && num(a.type) <= 4 ? 'bateria' : 'alertas');
   const idOf = (a) => [a.node, a.type, a.arg, a.atMs].map(num).join('-');
 
   // Compara este momento com o anterior. O que veio guardado no servidor só serve de ponto de partida.
@@ -35,28 +33,29 @@ const Avisos = (function () {
     }
     const old = mem.base;
     if (old && old.n === s.n) return out;
-    mem.base = { n: s.n, sessao: s.sessao, open: s.open, alerts: num(s.ov.alertCount) };
+    mem.base = { n: s.n, sessao: s.sessao, open: s.open, alerts: num(s.ov.alertCount), pair: s.ov.pairingPending ? num(s.ov.pairingNodeId) : 0 };
     if (!old || !s.live || old.sessao !== s.sessao) {
       out.first = true;
       return out;
     }
     s.open.forEach((id) => old.open.has(id) || out.events.push(['zonas', id, 'aberta']));
     old.open.forEach((id) => s.open.has(id) || out.events.push(['zonas', id, 'fechada']));
+    if (mem.base.pair && mem.base.pair !== old.pair) out.events.push(['parear', 'Uma estação nova quer entrar na rede. Aprove em Estações.']);
     out.alerts = mem.base.alerts !== old.alerts;
     return out;
   }
 
-  let conf = {};
-  try {
-    conf = JSON.parse(localStorage.getItem(KEY)) || {};
-  } catch (e) {}
+  // Num endereço http que não seja localhost o navegador não oferece avisos.
   const can = () => 'Notification' in window && 'serviceWorker' in navigator && isSecureContext;
-  const on_ = () => !!conf.on && can() && Notification.permission === 'granted';
-  const save = () => localStorage.setItem(KEY, JSON.stringify(conf));
+  const on_ = () => can() && Notification.permission === 'granted';
+  // Só vale dentro de um toque da pessoa. Depois da resposta o navegador não pergunta de novo.
+  const request = async () => {
+    if (can() && Notification.permission === 'default') await Notification.requestPermission();
+  };
 
-  async function show(id, tipo, text, tag) {
+  async function show(id, text, tag) {
     const farm = Login.list().find((f) => f.id === id);
-    if (!farm || !on_() || (conf.off || []).includes(tipo)) return;
+    if (!farm || !on_()) return;
     const reg = await navigator.serviceWorker.ready;
     // A mesma etiqueta substitui: o aviso nunca aparece duas vezes.
     reg.showNotification(Login.label(farm), { body: text, tag: id + '-' + tag, icon: 'icons/icon-192.png', data: { fazenda: id } });
@@ -87,7 +86,7 @@ const Avisos = (function () {
       fresh.forEach((a) => {
         const t = num(a.type);
         const info = t === 11 ? groupAlert(num(a.arg), zones, groups) : t === 8 ? commandAlert(num(a.arg), zones) : ALERT_INFO[t] || ['Alerta novo'];
-        show(farmId, tipoDe(a), plain(`${info[0]} · ${info[2] || placeName(stations, a.node, 0)}`), 'alerta-' + idOf(a));
+        show(farmId, plain(`${info[0]} · ${info[2] || placeName(stations, a.node, 0)}`), 'alerta-' + idOf(a));
       });
     }
     const call = l.call;
@@ -101,8 +100,8 @@ const Avisos = (function () {
         const s = { ...l.bare(), ...l.status() };
         const r = step(mem, { ...s, open: new Set(s.zones.filter((z) => z.aberta).map((z) => z.id)) }, Date.now());
         r.events.forEach(([tipo, a, b]) => {
-          if (tipo === 'gateway') show(farmId, tipo, a, 'gateway');
-          else if (!isOwn(a)) names('/zones').then((zones) => show(farmId, 'zonas', `${plain(zoneName(zones, a))} ${b}.`, 'zona-' + a)).catch(() => {});
+          if (tipo !== 'zonas') show(farmId, a, tipo);
+          else if (!isOwn(a)) names('/zones').then((zones) => show(farmId, `${plain(zoneName(zones, a))} ${b}.`, 'zona-' + a)).catch(() => {});
         });
         if (r.first) readAlerts(true).catch(() => {});
         else if (r.alerts) readAlerts(false).catch(() => {});
@@ -119,42 +118,14 @@ const Avisos = (function () {
   }
   if (watches.length) setInterval(check, 1000);
 
-  // Cartão na tela Acesso remoto.
-  function html() {
-    let body;
-    if (!can()) body = '<div class="sub">Este navegador não mostra avisos. No iPhone, instale o aplicativo antes.</div>';
-    else if (Notification.permission === 'denied') body = '<div class="sub">Os avisos estão bloqueados. Libere nas configurações do navegador para este site.</div>';
-    else if (!on_()) body = '<button class="btn outline big" data-avon>Ligar avisos</button>';
-    else body = Object.keys(TIPOS).map((k) => togRow(`data-avtipo="${k}"`, TIPOS[k], !(conf.off || []).includes(k))).join('') + '<button class="btn ghost sm" data-avoff>Desligar avisos</button>';
-    return `<div class="card form"><h2 class="name">Avisos</h2><div class="sub">De todos os controladores deste aparelho. Só chegam com o aplicativo aberto. Fechado ou suspenso pelo celular, nenhum aviso chega.</div>${body}</div>`;
-  }
-  function wire(redraw) {
-    on('[data-avon]', async () => {
-      if ((await Notification.requestPermission()) === 'granted') {
-        conf.on = true;
-        save();
-      }
-      redraw();
-    });
-    on('[data-avoff]', () => {
-      conf.on = false;
-      save();
-      if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
-      redraw();
-    });
-    on('[data-avtipo]', (el) => {
-      const k = el.dataset.avtipo;
-      const off = conf.off || [];
-      conf.off = off.includes(k) ? off.filter((x) => x !== k) : off.concat(k);
-      save();
-      redraw();
-    });
-  }
-  // Ao sair, nada da fazenda fica na central de avisos.
-  async function clear() {
-    if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
+  // Quem já tinha entrado: a pergunta vem no primeiro toque.
+  if (watches.length) document.addEventListener('click', () => request().catch(() => {}), { once: true });
+
+  // Ao remover um controlador, nada dele fica na central de avisos.
+  async function clear(id) {
     const reg = can() && (await navigator.serviceWorker.getRegistration());
-    if (reg) (await reg.getNotifications()).forEach((n) => n.close());
+    if (reg) (await reg.getNotifications()).filter((n) => (n.data || {}).fazenda === id).forEach((n) => n.close());
+    if (watches.length < 2 && navigator.clearAppBadge) await navigator.clearAppBadge();
   }
-  return { step, html, wire, clear };
+  return { step, request, clear };
 })();

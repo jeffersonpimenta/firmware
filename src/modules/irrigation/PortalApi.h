@@ -44,10 +44,12 @@ ParseResult parseValveClose(const char *json, size_t len, uint8_t &outValveId); 
 // --- Provisionamento de 1º boot (wizard de papel, §6) ---
 struct ProvisionReq {
     uint8_t role = 0;        // IrrigationRole 0..3
-    char farmName[24] = {0}; // opcional; rótulo do painel quando role==GATEWAY
+    char farmName[24] = {0}; // opcional; nome da fazenda no gateway, do aparelho nos outros papéis
     bool hasFarmName = false;
 };
 ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out);
+// {nome}: nome deste aparelho. Corta no que cabe em cap, terminador incluído.
+ParseResult parseOwnName(const char *json, size_t len, char *out, size_t cap);
 
 // --- Aba "Rede" ---
 struct NetCommand {

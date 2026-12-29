@@ -523,7 +523,7 @@ function openTab(tab) {
 }
 tabBtns.forEach((b) => b.addEventListener("click", () => openTab(b.dataset.tab)));
 
-const SUBS = { enlace: () => loadLink(), coords: () => loadCoords(), firmware: () => loadFirmware(), historico: () => loadLog() };
+const SUBS = { nome: () => loadName(), enlace: () => loadLink(), coords: () => loadCoords(), firmware: () => loadFirmware(), historico: () => loadLog() };
 function showMaisSub(key) {
   curSub = key;
   show("mais-list", false);
@@ -569,6 +569,20 @@ async function loadLink() {
   }).join("");
   loaded(el, rows ? `<div class="card rows">${rows}</div>` : empty(IC.sig, "Nenhum vizinho ouvido", "Os nós próximos aparecem aqui quando transmitem."));
 }
+
+function loadName() {
+  const gw = node.role === ROLE_GATEWAY;
+  $("ownName").value = node.name || "";
+  $("ownName").dataset.maxb = gw ? 23 : 15;
+  $("nameHint").textContent = node.role === ROLE_ESTACAO && node.boundGateway ? "O gateway recebe o nome novo por rádio. Se estiver fora de alcance, a estação tenta de novo por algumas horas." : "";
+}
+$("nameForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("ownName").value = $("ownName").value.trim();
+  if (!valid($("nameForm"))) return;
+  const r = await cmd($("nameGo"), "Nome salvo.", "Nome não salvo", "/api/node/name", { nome: $("ownName").value });
+  if (r.ok) poll();
+});
 
 let coordsDirty = false;
 $("coordsForm").addEventListener("input", () => (coordsDirty = true));
@@ -656,11 +670,15 @@ onClick("wizard", ".wz-role", (b) => {
     x.classList.toggle("active", x === b);
     x.setAttribute("aria-pressed", x === b);
   });
-  show("wz-farm-wrap", wzRole === ROLE_GATEWAY);
+  const gw = wzRole === ROLE_GATEWAY;
+  $("wz-farm-lbl").textContent = gw ? "Nome da fazenda (opcional)" : "Nome deste aparelho (opcional)";
+  $("wz-farm").placeholder = gw ? "Ex.: Bela Vista" : "Ex.: Horta";
+  $("wz-farm").dataset.maxb = gw ? 23 : 15;
+  if (!gw) limitBytes($("wz-farm"));
 });
 $("wz-go").onclick = async () => {
   const payload = { role: wzRole }, farm = $("wz-farm").value.trim(), btn = $("wz-go");
-  if (wzRole === ROLE_GATEWAY && farm) payload.farmName = farm;
+  if (farm) payload.farmName = farm;
   $("wz-msg").textContent = "Gravando…";
   const r = await cmd(btn, "Dispositivo configurado.", "Não foi possível configurar", "/api/node/provision", payload);
   $("wz-msg").textContent = r.ok ? "Configurado. O dispositivo reinicia em cerca de 3 s; reconecte ao Wi-Fi dele depois."

@@ -74,12 +74,22 @@ ParseResult parseProvision(const char *json, size_t len, ProvisionReq &out)
         return r;
     }
     out.role = (uint8_t)role;
-    // farmName é opcional; ausência não é erro (só o papel GATEWAY o usa).
+    // farmName é opcional; ausência não é erro (o aparelho fica com o nome de fábrica).
     char fn[sizeof(out.farmName)] = {0};
     if (rd.getText("farmName", fn, sizeof(fn))) {
         memcpy(out.farmName, fn, sizeof(out.farmName));
         out.hasFarmName = fn[0] != '\0';
     }
+    return r;
+}
+
+ParseResult parseOwnName(const char *json, size_t len, char *out, size_t cap)
+{
+    ParseResult r;
+    if (!JsonReader(json, len).getText("nome", out, cap))
+        r.fail("nome ausente");
+    else if (!out[0])
+        r.fail("digite um nome");
     return r;
 }
 

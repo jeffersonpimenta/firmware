@@ -2,7 +2,6 @@
 // tela Acesso remoto, avisos de conexão e funções que só existem no painel da fazenda.
 'use strict';
 (function () {
-  const ONLY_HERE = 'Esta configuração vale só para este aparelho e não muda nada no gateway.';
   const LOCAL_TXT = 'Disponível só no painel da fazenda.';
   const st0 = { ready: false, refused: false, online: null, newer: false, tries: 0, age: Infinity, fresh: false };
   const status = () => (link ? link.status() : st0);
@@ -17,7 +16,7 @@
   // A do gateway só existe no painel dele; aqui o mesmo nome é a conexão deste aparelho.
   delete SCREENS.remoto;
   MENU.splice(MENU.findIndex(([k]) => k === 'remoto'), 1);
-  MENU.unshift(['config', 'Controladores deste aparelho, login e avisos']);
+  MENU.unshift(['config', 'Controladores deste aparelho e login']);
   const MENU_ALL = MENU.slice();
   const SCREEN_ROUTE = { acionamento: '/acionamento', grupos: '/groups', niveis: '/levels', meteo: '/weather', sensores: '/sensors', auditlog: '/audit', historico: '/audit', radio: '/stations', horario: '/time' };
   const no = (method, route) => !!link && link.isDenied(method, route);
@@ -36,16 +35,15 @@
   // Controle → rota que ele usa. Recusada: some da tela; com texto, o aviso fica no lugar.
   const CONTROLS = [
     ['#stEdit', '/stations/config', 'Editar e remover: disponível só no painel da fazenda.'],
-    ['[data-pair]', '', 'Aprovar pareamento: disponível só no painel da fazenda.'],
     ['[data-setman],#srcMan .frow', '/time', 'Ajuste manual: disponível só no painel da fazenda.'],
     ['[data-sync]', '/time/sync', 'Sincronizar agora: disponível só no painel da fazenda.'],
     ['#cov-clear', '/survey/clear'], ['[data-znew],[data-zedit]', '/zones'], ['[data-pnew]', '/programs'], ['[data-ptoggle]', '/programs/toggle'],
     ['[data-gnew]', '/groups'], ['[data-nnew]', '/levels'], ['[data-itlnew]', '/interlocks'], ['[data-acedit]', '/acionamento/entrada'],
     ['[data-mtcfg]', '/weather/config'], ['[data-mtnew],[data-mttog]', '/weather/rule'], ['[data-mtref]', '/weather/refresh'], ['[data-tz]', '/timezone'],
-    ['#stPulse', '/stations/pulse'],
+    ['#stPulse', '/stations/pulse'], ['[data-uzero]', '/usage/reset'],
   ];
   // Tudo o que manda um comando ou grava algo no gateway.
-  const COMMANDS = '[data-zopen],[data-zclose],[data-closeall],[data-ack],[data-ptoggle],[data-mttog],[data-mtref],[data-tz],[data-save],[data-del],[data-yes],[data-sensor],[data-favopen],#stPulse';
+  const COMMANDS = '[data-zopen],[data-zclose],[data-closeall],[data-ack],[data-ptoggle],[data-mttog],[data-mtref],[data-tz],[data-save],[data-del],[data-yes],[data-sensor],[data-favopen],[data-pair],#stPulse';
 
   function guard() {
     if (curName === 'config') return;
@@ -203,32 +201,23 @@
     const on_ = Login.active();
     put(`${newVersion ? '<div class="card greenbox"><b>Nova versão pronta.</b> Feche o aplicativo e abra de novo para usar.</div>' : ''}
       <div class="card"><div class="lbl">Conexão</div><div id="cfgState" role="status"></div></div>
-      <p class="screen-sub">${ONLY_HERE}</p>
       <div class="sec-hdr"><h2>Controladores</h2></div>
       ${farms.map((f) => `<div class="card form"><div class="sens-hdr"><span class="name">${esc(Login.label(f))}</span><span class="chip gray" data-fstate="${esc(f.id)}"></span></div>
         <div class="sub">${esc(f.usuario)} em ${esc(f.servidor)}${f === on_ ? ' · <b>na tela agora</b>' : ''}</div>
         <div class="btnrow" data-askhere>${f === on_ ? '' : `<button class="btn solid sm" data-use="${esc(f.id)}">Ver</button>`}<button class="btn ghost sm" data-fedit="${esc(f.id)}">Editar</button><button class="btn ghost sm" data-fdel="${esc(f.id)}">Remover</button></div>
       </div>`).join('')}
       <button class="btn dashed" data-fnew>+ Adicionar controlador</button>
-      ${Avisos.html()}
-      <div class="card form"><h2 class="name">Sair</h2>
-        <div class="sub">O login fica legível para quem tiver este aparelho desbloqueado. Se perder o aparelho, troque a senha no gateway.</div>
-        <button class="btn dangerline" data-exit>Sair e apagar tudo deste aparelho</button></div>
       ${SITE_PADRAO.versao ? `<div class="sub">Versão ${esc(SITE_PADRAO.versao)}</div>` : ''}`);
     paintStatus();
-    Avisos.wire(redraw);
     const find = (id) => farms.find((f) => f.id === id);
     on('[data-use]', (b) => show(b.dataset.use));
     on('[data-fedit]', (b) => farmForm(find(b.dataset.fedit)));
     on('[data-fnew]', () => farmForm(null));
-    on('[data-fdel]', (b) => ask(b, `Remover ${Login.label(find(b.dataset.fdel))} deste aparelho? O controlador continua funcionando.`, 'Remover', () => {
+    on('[data-fdel]', (b) => ask(b, `Remover ${Login.label(find(b.dataset.fdel))} e apagar a senha deste aparelho? O controlador continua funcionando.`, 'Remover', async () => {
+      if (links.has(b.dataset.fdel)) links.get(b.dataset.fdel).stop();
+      await Avisos.clear(b.dataset.fdel).catch(() => {});
       Login.remove(b.dataset.fdel);
-      location.reload();
-    }));
-    on('[data-exit]', (b) => ask(b, 'Apagar todos os controladores e senhas deste aparelho? Para voltar será preciso digitar o login de novo.', 'Sair', async () => {
-      links.forEach((l) => l.stop());
-      await Avisos.clear().catch(() => {});
-      Login.clear();
+      if (!Login.list().length) Login.clear();
       location.reload();
     }));
   }
@@ -263,7 +252,7 @@
     formOpen = !first;
     if (!first) subbar('Acesso remoto', old ? 'Editar controlador' : 'Adicionar controlador', () => nav('config'));
     const draw = () => {
-      put(`<p class="screen-sub">${ONLY_HERE}</p>
+      put(`
         ${errBox(errors)}
         <div class="card form">
           ${field('Usuário', 'usuario', st.usuario, RAW + ' maxlength="32"')}
@@ -304,6 +293,7 @@
         if (!f) return;
         const same = old && KEYS.every((k) => old[k] === f[k]);
         Login.use(Login.put({ ...f, fazenda: same ? old.fazenda : '', fav: same ? old.fav : {} }));
+        await Avisos.request().catch(() => {});
         if (storage) await Promise.race([storage.persist().catch(() => {}), new Promise((go) => setTimeout(go, 1500))]);
         location.reload();
       });

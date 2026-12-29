@@ -19,7 +19,7 @@
         <button type="button" class="wz-role" aria-pressed="false" data-role="3">Serviço<small>Manutenção itinerante de vários clientes</small></button>
         <button type="button" class="wz-role" aria-pressed="false" data-role="2">Repetidor<small>Só retransmite o canal da fazenda</small></button>
       </div>
-      <label id="wz-farm-wrap">Nome da fazenda (opcional) <input id="wz-farm" data-maxb="23" placeholder="Ex.: Bela Vista" /></label>
+      <label id="wz-farm-wrap"><span id="wz-farm-lbl">Nome da fazenda (opcional)</span> <input id="wz-farm" data-maxb="23" placeholder="Ex.: Bela Vista" /></label>
       <button type="button" id="wz-go">Continuar</button>
       <p id="wz-msg" class="muted" role="status"></p>
     </div>
@@ -142,6 +142,10 @@
       <div id="mais-list">
         <h2 class="grp">Rádio e local</h2>
         <div class="card rows">
+          <button type="button" class="nrow" data-open="nome">
+            <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/></svg></span>
+            <span class="navinfo"><span class="name">Nome</span><span class="sub">Como este aparelho aparece no painel</span></span><span class="chev" aria-hidden="true">›</span>
+          </button>
           <button type="button" class="nrow" data-open="enlace">
             <span class="nic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20v-4M10 20v-8M16 20V8M21 20V4"/></svg></span>
             <span class="navinfo"><span class="name">Sinal e vizinhos</span><span class="sub" id="mSig">Qualidade do rádio e nós próximos</span></span><span class="chev" aria-hidden="true">›</span>
@@ -222,6 +226,16 @@
             <h2>Últimos acionamentos <button type="button" id="logRefresh" class="btn ghost sm">Atualizar</button></h2>
             <div id="logList"><span class="muted">Carregando…</span></div>
           </div>
+        </div>
+
+        <div data-sub="nome" class="hidden">
+          <div class="subbar"><button type="button" class="subback">‹ Mais</button><span class="subtitle">Nome</span></div>
+          <form id="nameForm" class="card stack" novalidate>
+            <h2>Nome deste aparelho</h2>
+            <label>Nome <input id="ownName" data-maxb="15" required placeholder="Ex.: Horta" /></label>
+            <p id="nameHint" class="muted"></p>
+            <button type="submit" id="nameGo" class="btn solid big">Salvar</button>
+          </form>
         </div>
 
         <div data-sub="coords" class="hidden">

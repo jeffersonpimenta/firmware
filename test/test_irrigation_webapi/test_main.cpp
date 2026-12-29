@@ -2463,7 +2463,7 @@ static void test_import_refuses_the_whole_file()
     refused(envelope("\"clima\":[{\"enabled\":true}]"), "clima: item 1");
     const std::string in = "{\"node\":16,\"modos\":[1,0,0,0],\"invertidas\":0}";
     refused(envelope("\"entradas\":[" + in + "," + in + "]"), "entradas: item 2"); // repeated node
-    refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[6,0,0,0],\"invertidas\":0}]"), "entradas: item 1");
+    refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[7,0,0,0],\"invertidas\":0}]"), "entradas: item 1");
     refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[1,0,0],\"invertidas\":0}]"), "entradas: item 1");
     refused(envelope("\"entradas\":[{\"node\":16,\"modos\":[1,0,0,0],\"invertidas\":16}]"), "entradas: item 1");
 }

@@ -64,6 +64,18 @@ static void test_gateway_windowAndCooldown()
     TEST_ASSERT_FALSE(gp.approveAnnounce(0x33, 200000));
 }
 
+// The key of the farm goes to the board that was approved and to no other, even one that calls first.
+static void test_gateway_windowForOneBoard()
+{
+    GatewayPairing gp;
+    gp.openWindow(1000, 0x22);
+    TEST_ASSERT_FALSE(gp.approveAnnounce(0x11, 2000));
+    TEST_ASSERT_TRUE(gp.approveAnnounce(0x22, 2000));
+    TEST_ASSERT_FALSE(gp.approveAnnounce(0x11, 9000));
+    gp.openWindow(10000); // the button of the gateway
+    TEST_ASSERT_TRUE(gp.approveAnnounce(0x11, 11000));
+}
+
 static void test_gateway_pendingTracking()
 {
     GatewayPairing gp;
@@ -245,6 +257,7 @@ void setup()
     RUN_TEST(test_station_grantOnlyInsideWindow);
     RUN_TEST(test_station_resetAllowsRepairAfterCommit);
     RUN_TEST(test_gateway_windowAndCooldown);
+    RUN_TEST(test_gateway_windowForOneBoard);
     RUN_TEST(test_gateway_pendingTracking);
     RUN_TEST(test_allowlist_addRemoveContainsIdempotent);
     RUN_TEST(test_allowlist_fullRejects);

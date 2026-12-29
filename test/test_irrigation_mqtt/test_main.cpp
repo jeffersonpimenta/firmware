@@ -442,8 +442,19 @@ static void test_allowed_never_disagrees_with_the_command_handler()
             r.bodyLen = strlen(c.body);
         }
         TEST_ASSERT_EQUAL_MESSAGE(c.approves, handlerWouldRun(r) == IrrigationWeb::CmdKind::APPROVE_PAIRING, c.body);
-        TEST_ASSERT_EQUAL_MESSAGE(!c.approves, allowed(r), c.body);
+        const bool names = strstr(c.body, "\"node\":5") != nullptr;
+        TEST_ASSERT_EQUAL_MESSAGE(!c.approves || names, allowed(r), c.body);
     }
+}
+
+// Without the board, the window would hand the key of the farm to whoever calls first.
+static void test_allowed_approval_must_name_the_board()
+{
+    const auto may = [](const char *body) { return allowed(request("POST", "command", body)); };
+    TEST_ASSERT_TRUE(may("{\"kind\":\"approve_pairing\",\"node\":1040300280}"));
+    TEST_ASSERT_FALSE(may("{\"kind\":\"approve_pairing\"}"));
+    TEST_ASSERT_FALSE(may("{\"kind\":\"approve_pairing\",\"node\":0}"));
+    TEST_ASSERT_FALSE(may("{\"kind\":\"approve_pairing\",\"node\":4294967296}")); // cut to 32 bits it is 0
 }
 
 static void test_allowed_approval_past_the_handler_buffer()
@@ -1107,6 +1118,7 @@ void setup()
     RUN_TEST(test_allowed_unknown_and_disguised_routes_are_blocked);
     RUN_TEST(test_allowed_never_disagrees_with_the_command_handler);
     RUN_TEST(test_allowed_approval_past_the_handler_buffer);
+    RUN_TEST(test_allowed_approval_must_name_the_board);
     RUN_TEST(test_gate_refusals_come_in_order);
     RUN_TEST(test_gate_version);
     RUN_TEST(test_gate_session);

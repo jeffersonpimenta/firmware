@@ -4,7 +4,8 @@ import json
 
 import pytest
 from board_soak import round_of_use, setup
-from farm import DIN, ESTACAO, SENSOR
+from farm import DIN, EPOCH0, ESTACAO, SENSOR, US
+from remote import LOGIN, connect
 
 pytestmark = pytest.mark.smoke
 
@@ -141,6 +142,9 @@ def test_group_with_pump(make_farm, pump_on_gateway):
     gw.ok("POST", "/api/gateway/groups/command", {"id": 1, "acao": "abrir", "durationS": 120})
     farm.until(lambda: pump.gpo[0], 120, "the pump to start")
     assert any(st.valve_open)
+    farm.run(3)
+    left = [z["restanteS"] for z in gw.ok("GET", "/api/gateway/zones") if z["aberta"]]
+    assert left and all(60 <= s <= 120 for s in left), left  # what was asked, not the timers of the outputs
     farm.until(lambda: not pump.gpo[0], 400, "the pump to stop")
     farm.until(lambda: not any(st.valve_open), 120, "the valves to close")
 
@@ -552,3 +556,294 @@ def test_followed_level_spares_the_channel(make_farm):
         assert st.valve_open[0], "closed while the level was still there"
     opens = sum("sent cmd zone=1" in line and "action=1" in line for line in gw.read_log().splitlines())
     assert opens <= 8, f"{opens} open commands in 21 min"
+
+
+# --- Remote access: the app on the other side of the MQTT server ---
+APP = 13  # origin in the event log
+
+
+def test_app_opens_and_closes_a_zone(make_farm):
+    """The way of a remote command: server, gateway, radio, valve, and back in the summary."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    app = connect(gw)
+    assert app.state() == "conectado"
+    assert app.zone(1) == (False, 0)
+    app.ok("POST", "/command", {"kind": "open", "zoneId": 1, "durationS": 300})
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+    farm.until(lambda: app.zone(1)[0], 20, "the summary to show the zone open")
+    assert 240 < app.zone(1)[1] <= 300
+    app.ok("POST", "/command", {"kind": "close_all"})
+    farm.until(lambda: not st.valve_open[0], 30, "the valve to close")
+    farm.until(lambda: not app.zone(1)[0], 20, "the summary to show the zone closed")
+    assert (APP, 0, 1, 0, st.num) in history(gw), history(gw)
+
+
+def test_app_and_panel_show_the_same_farm(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    app = connect(gw)
+    for route in ("zones", "programs", "groups", "stations", "sensors", "interlocks", "levels", "acionamento", "remote", "alerts",
+                  "weather", "survey"):
+        remote, local = app.ok("GET", "/" + route), gw.ok("GET", "/api/gateway/" + route)
+        assert type(remote) is type(local) and (route != "zones" or remote == local), (route, remote, local)
+    rev = app.summary["rev"]["zonas"]
+    farm.zone(gw, 2, st, 1)  # on the panel
+    farm.until(lambda: app.summary["rev"]["zonas"] != rev, 20, "the app to hear that the zones changed")
+    assert [z["name"] for z in app.ok("GET", "/zones")] == ["Z1", "Z2"]
+    renamed = {"id": 2, "name": "Pomar João", "node": st.num, "tipo": 0, "index": 1, "maxMin": 30, "padraoMin": 10}
+    app.ok("POST", "/zones", renamed)  # on the app
+    assert gw.ok("GET", "/api/gateway/zones")[1]["name"] == "Pomar João"
+    program = {"id": 1, "daysMask": 127, "startMinute": 300, "enabled": False, "steps": [{"zoneId": 1, "durationMin": 5}]}
+    app.ok("POST", "/programs", program)
+    assert len(gw.ok("GET", "/api/gateway/programs")) == 1
+
+
+def test_what_the_app_may_not_do(make_farm):
+    """Every refusal leaves the valves alone, and a request delivered twice runs once."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    app = connect(gw)
+    opening = {"kind": "open", "zoneId": 1, "durationS": 300}
+    for method, route, body in (("GET", "/export", None), ("GET", "/mqtt", None), ("POST", "/mqtt", {"ativo": False}), ("POST", "/import", {}),
+                                ("POST", "/stations/delete", {"node": st.num}), ("POST", "/command", {"kind": "approve_pairing"}),
+                                ("GET", "/node/wifi", None)):
+        assert app.ask(method, route, body)[0] == 403, (method, route)
+        farm.run(0.3)
+    now = EPOCH0 + farm.now // US
+    assert app.ask("POST", "/command", opening, s="00000001")[0] == 409
+    assert app.ask("POST", "/command", opening, t=now - 600)[0] == 408
+    farm.run(1)
+    assert app.ask("POST", "/command", opening, t=None)[0] == 408
+    assert app.ask("POST", "/command", opening, v=2)[0] == 400
+    farm.run(10)
+    assert not st.valve_open[0] and not [h for h in farm.history if h[1] == "st1" and h[3]], farm.history
+
+    app.ok("POST", "/command", opening)
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+    again = app.post("POST", "/command", {"kind": "close", "zoneId": 1})
+    farm.until(lambda: not st.valve_open[0], 30, "the valve to close")
+    app.ok("POST", "/command", opening)
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open again")
+    assert app.ask("POST", "/command", {"kind": "close", "zoneId": 1}, id=again[1])[0] == 200
+    farm.run(20)
+    assert app.answers[again][-1]["dup"] is True and st.valve_open[0], "a repeated request ran again"
+
+    burst = [app.post("GET", "/zones") for _ in range(8)]
+    farm.run(5)
+    status = [app.answers[k][0]["st"] for k in burst]
+    assert status.count(200) == 5 and status.count(429) == 3, status
+
+
+def test_farm_works_without_the_server(make_farm):
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.limits[("st1", "valve", 0)] = 125
+    app = connect(gw)
+    old = app.session
+    app.ok("POST", "/command", {"kind": "open", "zoneId": 1, "durationS": 120})
+    farm.until(lambda: st.valve_open[0], 30, "the valve to open")
+    app.fall()
+    farm.run(5)
+    assert app.state() == "conexao_perdida"
+    farm.until(lambda: not st.valve_open[0], 130, "the timer, with the server away")
+    assert command(farm, "open", 1, 60)[0] == 200
+    farm.until(lambda: st.valve_open[0], 30, "the panel to open the valve")
+    app.rise()
+    farm.until(lambda: app.summary["sessao"] == app.session != old, 30, "the new session")
+    assert app.zone(1)[0], "the summary after the return has the present state"
+    # Held by the network since before the fall: it must not run now
+    assert app.ask("POST", "/command", {"kind": "close", "zoneId": 1}, s=old)[0] == 409
+    farm.run(5)
+    assert st.valve_open[0]
+
+
+def test_remote_login(make_farm):
+    """A wrong password is reported, the right one survives a power cut, the password is never shown, a reset erases it."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    app = connect(gw, senha="errada")
+    farm.until(lambda: app.state() == "senha_recusada", 30, "the refusal")
+    assert command(farm, "open", 1, 60)[0] == 200
+    farm.until(lambda: st.valve_open[0], 30, "the farm to work meanwhile")
+    connect(gw)
+    config = gw.ok("GET", "/api/gateway/mqtt")
+    assert config["temSenha"] and config["usuario"] == LOGIN["usuario"] and LOGIN["senha"] not in json.dumps(config)
+    assert LOGIN["senha"] not in json.dumps(gw.ok("GET", "/api/gateway/export"))
+    farm.run(70)
+    gw.power_off()
+    farm.run(5)
+    gw.power_on()
+    farm.until(lambda: app.online, 60, "the gateway to connect by itself after the power cut")
+    # Another server must not receive the saved password
+    moved = {"ativo": True, **LOGIN, "servidor": "203.0.113.7"}
+    del moved["senha"]
+    assert gw.http("POST", "/api/gateway/mqtt", moved)[0] == 400
+    gw.ok("POST", "/api/gateway/mqtt", {"ativo": False, **LOGIN})
+    farm.run(5)
+    assert app.state() == "desligado" and not app.online
+    boots = gw.boots
+    gw.http("POST", "/api/node/node/reset", {})
+    farm.until(lambda: gw.boots > boots, 200, "the reset")
+    farm.run(10)
+    farm.provision(gw, 1)
+    config = gw.ok("GET", "/api/gateway/mqtt")
+    assert not config["temSenha"] and not config["usuario"], config
+
+
+def test_names_follow_the_devices(make_farm):
+    """The farm and the station can be renamed on their own pages, and a station's name is the same on both sides."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+
+    def at_gateway():
+        return gw.ok("GET", "/api/gateway/stations")[0]["name"]
+
+    def at_station():
+        return st.ok("GET", "/api/node/node")["name"]
+
+    gw.ok("POST", "/api/gateway/farm-name", {"nome": "Sítio São João"})
+    assert gw.ok("GET", "/api/gateway/overview")["farmName"] == "Sítio São João"
+    assert next(n["name"] for n in gw.ok("GET", "/api/gateway/acionamento")["nodes"] if n["isSelf"]) == "Gateway"
+
+    st.ok("POST", "/api/node/name", {"nome": "Horta"})
+    farm.until(lambda: at_gateway() == "Horta", 60, "the gateway to learn the name")
+    gw.ok("POST", "/api/gateway/stations/config", {"node": st.num, "name": "Pomar"})
+    farm.until(lambda: at_station() == "Pomar", 60, "the station to learn the name")
+    farm.run(120)
+    assert (at_gateway(), at_station()) == ("Pomar", "Pomar")
+
+    assert st.http("POST", "/api/node/name", {"nome": ""})[0] == 400
+    # Changed while the station is off: it gets there after the station is back.
+    st.power_off()
+    gw.ok("POST", "/api/gateway/stations/config", {"node": st.num, "name": "Estufa"})
+    farm.run(100)
+    st.power_on()
+    farm.until(lambda: at_station() == "Estufa", 400, "the station to learn the name after an outage")
+    for node in (gw, st):
+        node.power_off()
+        node.power_on()
+    farm.run(10)
+    assert (at_gateway(), at_station()) == ("Estufa", "Estufa")
+    assert gw.ok("GET", "/api/gateway/overview")["farmName"] == "Sítio São João"
+
+
+@pytest.mark.parametrize("pump_at", ["gateway", "same", "other"])
+@pytest.mark.parametrize("float_at", ["gateway", "station"])
+def test_float_on_an_input_drives_a_pump_anywhere(make_farm, float_at, pump_at):
+    """The float is a contact on a digital input. Closed = the tank is low."""
+    farm = make_farm(2)
+    gw, a, b = farm.nodes
+    know_the_boards(farm, gw)
+    owner = gw if float_at == "gateway" else a
+    pump = {"gateway": gw, "same": owner, "other": b}[pump_at]
+    farm.zone(gw, 1, pump, 0, tipo=1, max_min=60)
+    owner.din(2, False)
+    rule = {"id": 0, "sensorNode": owner.num, "sensorIdx": 6, "ligaQuandoAtivo": True, "targetZoneId": 1, "minOnS": 60,
+            "minOffS": 60, "staleTimeoutS": 600, "mensagem": ""}
+    gw.ok("POST", "/api/gateway/levels", rule)
+    farm.run(120)
+    assert not pump.gpo[0]
+    assert "NIVEL" not in json.dumps(gw.ok("GET", "/api/gateway/alerts")).upper()
+
+    entry = {"node": owner.num, "i": 2, "mode": 3, "invertido": True, "targetZoneId": 1}
+    assert gw.http("POST", "/api/gateway/acionamento/entrada", entry)[0] == 400  # taken by the rule
+    owner.din(2, True)
+    farm.until(lambda: pump.gpo[0], 60, "the pump to start")
+    owner.din(2, False)
+    farm.run(20)
+    assert pump.gpo[0]  # the least time on
+    farm.until(lambda: not pump.gpo[0], 90, "the pump to stop")
+
+    owner.power_off()
+    farm.run(5)
+    owner.power_on()
+    owner.din(2, True)
+    farm.until(lambda: pump.gpo[0], 240, "the pump to start after an outage of the board of the float")
+    if owner is not gw and pump is not owner:
+        owner.power_off()  # nobody watches the tank any more
+        farm.until(lambda: not pump.gpo[0], 3700, "the pump to stop without its float", poll=5)
+        return
+    gw.ok("POST", "/api/gateway/levels/delete", {"id": 1})
+    farm.until(lambda: not pump.gpo[0], 60, "the pump to stop with its rule deleted")
+    farm.run(120)
+    gw.ok("POST", "/api/gateway/acionamento/entrada", entry)  # the input is free again
+    rule["sensorIdx"] = 6
+    assert gw.http("POST", "/api/gateway/levels", rule)[0] == 400  # and now it is a button
+
+
+def test_app_approves_the_board_it_names(make_farm):
+    """Another board that calls at the same time must not get the key of the farm."""
+    farm = make_farm(0)
+    gw = gw_of(farm)
+    a, b = farm.add("st1"), farm.add("st2")
+    farm.run(8)
+    for st in (a, b):
+        farm.provision(st, ESTACAO)
+    app = connect(gw)
+    a.press()
+    farm.until(lambda: app.summary["geral"]["pairingPending"], 60, "the request to reach the app")
+    assert app.summary["geral"]["pairingNodeId"] == a.num
+    b.press()
+    app.ok("POST", "/command", {"kind": "approve_pairing", "node": a.num})
+    farm.until(lambda: farm.bound(a) == gw.num, 60, "the approved station to pair", poll=2)
+    farm.run(110)  # the rest of both windows
+    assert farm.bound(b) == 0 and [s["node"] for s in gw.ok("GET", "/api/gateway/stations")] == [a.num]
+    assert (13, 5, 0, 0, a.num) in history(gw), history(gw)  # by the app
+
+
+def test_hours_of_each_output_are_counted(make_farm):
+    """On the gateway and on a station, through a power cut, with the partial zeroed from the app."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.zone(gw, 2, gw, 0, tipo=1)
+    farm.zone(gw, 3, gw, 1, tipo=1)
+    app = connect(gw)
+    for zone in (1, 2):
+        command(farm, "open", zone, 600)
+    farm.run(700)
+    use = {u["id"]: u for u in app.ok("GET", "/usage")}
+    assert all(585 <= use[z]["totalS"] <= 630 and use[z]["partidas"] == 1 and use[z]["dias"][0] == use[z]["totalS"] for z in (1, 2)), use
+    assert use[3]["totalS"] == use[3]["partidas"] == 0
+
+    gw.power_off()
+    farm.run(5)
+    gw.power_on()
+    farm.run(30)
+    after = {u["id"]: u for u in gw.ok("GET", "/api/gateway/usage")}
+    assert [after[z]["totalS"] for z in (1, 2)] == [use[z]["totalS"] for z in (1, 2)]
+    farm.until(lambda: app.summary and gw.server.online, 60, "the gateway to be back on the server")
+    app.ok("POST", "/usage/reset", {"id": 1})
+    assert app.ask("POST", "/usage/reset", {"id": 3})[0] == 400
+    zeroed = gw.ok("GET", "/api/gateway/usage")[0]
+    assert zeroed["parcialS"] == 0 and zeroed["totalS"] == use[1]["totalS"] and zeroed["desde"] > 0
+
+
+def test_event_log_names_the_zone_of_a_group_on_the_gateway(make_farm):
+    """Each output once, by zone, and the request of the app tied to a board: without one the target is a group."""
+    farm = make_farm(1)
+    gw = farm.nodes[0]
+    for zone, index, tipo in ((1, 0, 0), (2, 1, 0), (3, 0, 1)):
+        farm.zone(gw, zone, gw, index, tipo=tipo)
+    gw.ok("POST", "/api/gateway/groups", {"id": 1, "nome": "G", "bombaZoneId": 3, "zonas": [1, 2], "minOpen": 1, "maxOpen": 1,
+                                          "transicao": 0, "overlapS": 10, "startAfterOpenS": 5, "stopBeforeCloseS": 8,
+                                          "minRunMin": 1, "maxStartsHour": 6})
+    app = connect(gw)
+    before = len(history(gw))
+    app.ok("POST", "/command", {"kind": "open", "zoneId": 2, "durationS": 300})
+    farm.until(lambda: gw.gpo[0], 30, "the pump to start")
+    farm.run(2)
+    group, by_app = 9, 13
+    assert history(gw)[before:] == [(by_app, 0, 1, 0, gw.num), (group, 0, 2, 0, gw.num), (group, 0, 3, 0, gw.num)]
+    zones = {z["id"]: z["restanteS"] for z in app.ok("GET", "/zones")}
+    assert 280 <= zones[2] <= 300 and 280 <= zones[3] <= 300, zones
+    refused = lambda zone: app.ask("POST", "/command", {"kind": "open", "zoneId": zone, "durationS": 60})
+    status, why = refused(3)
+    assert (status, why["errors"]) == (400, ["abra uma válvula do grupo G e a bomba liga sozinha"])
+    assert refused(9)[1]["errors"] == ["esta zona não existe mais"]

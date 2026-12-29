@@ -74,16 +74,18 @@ t(ga(4, 3)[0].includes('bomba não ligou') && ga(5, 3)[0].includes('bomba não d
 t(ga(99, 0)[0] === 'Problema no grupo hidráulico', 'groupAlert: código desconhecido');
 
 // ---- alvo do registro ----
-const ad = { zones, stations, programs: [{ id: 4, startMinute: 390 }], self: 0xa0a0a0a };
+const ad = { zones, stations, programs: [{ id: 4, startMinute: 390 }], groups: [{ id: 1, nome: 'Norte' }], self: 0xa0a0a0a };
 const alvo = (origem, acao, v, node) => L.auditTarget({ origem, acao, alvo: v, node }, ad);
 const st0 = 0xa1b2c3d4;
 t(alvo(2, 1, 3, st0) === 'Pastagem' && alvo(2, 1, 3, ad.self) === 'válvula 4', 'alvo: painel fecha zona (rádio) ou válvula local');
-t(alvo(13, 0, 1, st0) === 'Horta' && alvo(13, 0, 1, 0) === '' && alvo(13, 0, 2, ad.self) === 'válvula 3', 'alvo: pedido do App');
-t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === '', 'alvo: grupo, ambíguo no gateway');
+t(alvo(13, 0, 1, st0) === 'Horta' && alvo(13, 0, 1, 0) === 'grupo Norte' && alvo(2, 0, 7, 0) === 'grupo 7' && alvo(13, 1, 0, 0) === 'tudo' && alvo(13, 0, 2, ad.self) === 'válvula 3', 'alvo: pedido do App');
+t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === 'Horta' && alvo(9, 4, 0, ad.self) === 'saída 1', 'alvo: grupo');
 t(alvo(6, 1, 1, st0) === 'Horta' && alvo(6, 1, 1, 0) === 'válvula 2', 'alvo: intertravamento por zona ou local');
-t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 4, st0) === '', 'alvo: rejeitado');
+t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 1, st0) === 'Horta' && L.auditTarget({ origem: 2, acao: 14, alvo: 1, node: st0, seq: 9 }, ad) === '', 'alvo: rejeitado');
 t(alvo(3, 1, 1, 0) === '' && alvo(3, 0, 1, 0) === 'Horta' && alvo(0, 11, 0, 0) === '', 'alvo: portal e reinício');
 t([1, 2, 12].every((o) => alvo(o, 0, 1, st0) === 'Horta' && alvo(o, 4, 1, st0) === 'Horta') && alvo(2, 2, 1, st0) === 'válvula 2', 'alvo: comandos por rádio');
+const own = { ...ad, zones: [...zones, { id: 21, name: 'Motor', node: ad.self, index: 0, tipo: 1 }, { id: 22, name: 'Z1', node: ad.self, index: 0, tipo: 0 }] };
+t(L.auditTarget({ origem: 13, acao: 4, alvo: 0, node: ad.self }, own) === 'Motor' && L.auditTarget({ origem: 2, acao: 0, alvo: 0, node: ad.self }, own) === 'Z1', 'alvo: saída do gateway leva o nome da zona');
 t(alvo(2, 1, 3, 0x999) === '', 'alvo: nó desconhecido não arrisca');
 
 // ---- meteorologia ----
@@ -124,8 +126,18 @@ t(edit.includes('seg active" data-set="ligaQuandoAtivo:1"'), 'edição: polarida
 t(edit.includes('pill active" data-set="targetZoneId:1"'), 'edição: bomba selecionada');
 t(edit.includes('Reservatório baixo'), 'edição: explica a polaridade');
 t(L.nvEditHtml({ ...rule, ligaQuandoAtivo: false }, d).includes('seg active" data-set="ligaQuandoAtivo:0"'), 'edição: polaridade inativa');
-t(L.nvEditHtml({ ...rule, sensorNode: 0xd1e2f3a4, sensorIdx: '' }, d).includes('Nenhuma boia (sensor digital) nesta estação.'), 'edição: estado sem boia');
+t(L.nvEditHtml({ ...rule, sensorNode: 0xd1e2f3a4, sensorIdx: '' }, d).includes('Esta placa não tem entradas nem sensores de contato.'), 'edição: estado sem boia');
 
+{
+  const why = (st, sens) => L.nvEditHtml({ sensorNode: 7, sensorIdx: '' }, { stations: [{ node: 7, ...st }], sensors: sens, zones, rules: [] });
+  t(/ainda não enviou as leituras/.test(why({ sensorMask: 3 }, [])), 'estação muda: diz que falta a leitura');
+  t(/não tem entradas/.test(why({ sensorMask: 0 }, [])), 'estação sem entradas nem sensores');
+  const inputs = [{ node: 7, inputs: [{ i: 0, mode: 3 }, { i: 1, mode: 0 }, { i: 2, mode: 6 }] }];
+  const din = L.nvEditHtml({ sensorNode: 7, sensorIdx: 5, ligaQuandoAtivo: true }, { stations: [{ node: 7 }], sensors: [], zones, rules: [], inputs });
+  t(!/Entrada 1</.test(din) && /Entrada 2</.test(din) && /Entrada 3</.test(din), 'oferece só as entradas livres ou já de nível');
+  t(/Fechada/.test(din), 'entrada: contato fechado ou aberto');
+  t(/é boia/.test(why({ sensorMask: 1 }, [{ node: 7, sensores: [{ idx: 0, tipo: 1 }] }])), 'só sensor de medida');
+}
 if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }
 console.log('OK: helpers de nível');
 // eval de app.js agenda setInterval (poll da Visão Geral) que mantém o event loop vivo;

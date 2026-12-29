@@ -376,8 +376,8 @@
 
     async function call(method, path, body, signal) {
       const route = path.split('?')[0];
-      if (denied.has(method + ' ' + route) || (route === '/command' && body && body.kind === 'approve_pairing')) {
-        return { status: 403, body: { errors: [LOCAL.includes(method + ' ' + route) || route === '/command' ? LOCAL_MSG : REASONS[404]] } };
+      if (denied.has(method + ' ' + route)) {
+        return { status: 403, body: { errors: [LOCAL.includes(method + ' ' + route) ? LOCAL_MSG : REASONS[404]] } };
       }
       if (method === 'POST') {
         if (!fresh()) return warn(503, NOT_SENT);

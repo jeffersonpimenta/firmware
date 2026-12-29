@@ -21,6 +21,7 @@
 #include "modules/irrigation/WeatherForecast.h"
 #include "modules/irrigation/WeatherRuleTable.h"
 #include "modules/irrigation/ZoneFeedback.h"
+#include "modules/irrigation/ZoneUsage.h"
 
 struct IrrigationGateway {
     ZoneTable zones;
@@ -38,6 +39,7 @@ struct IrrigationGateway {
     ZoneTimers zoneTimers; // prazo de fechamento das zonas remotas
     // Fase 6b Task 18: nomes de sensores configurados pelo operador via painel.
     SensorNameTable sensorNames;
+    ZoneUsage usage; // horas e partidas de cada zona
     // Fase 7a: grupos hidráulicos (bomba/válvula) — orquestração + config.
     HydraulicGroupTable groups;
     HydraulicGroupEngine groupEngine;

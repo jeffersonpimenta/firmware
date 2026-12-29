@@ -50,6 +50,7 @@ class Node:
         self.valve_since = [0, 0]
         self.led_on = []  # times the status LED lit up
         self.boots = 0
+        self.server = None  # remote.Server, for a gateway with remote access
         self.proc = self.sock = None
         self.start()
 
@@ -154,6 +155,8 @@ class Node:
 
     def gone(self):
         self.alive = False
+        if self.server:
+            self.server.lost()
         self.sock.close()
         self.log.close()
         self.farm.outputs_off(self)
@@ -317,7 +320,11 @@ class Farm:
                     n.replies.append(("h", int(status), b"" if data == "-" else bytes.fromhex(data)))
                 elif kind == "s":
                     n.replies.append(("s", json.loads(rest)))
+                elif kind in "NM" and n.server:
+                    n.server.heard(kind, t, rest)
                 elif kind == "R":
+                    if n.server:
+                        n.server.lost()
                     self.outputs_off(n)
                     n.boot_at, n.need_boot = t, True
                     n.queue, n.air, n.tx, n.busy_until = [], [], [], 0

@@ -55,7 +55,7 @@ struct InputModeCtx {
     size_t cap;
     size_t i;
 };
-static constexpr uint8_t INPUT_MODE_MAX = 5; // InputMode::EDGE_CLOSE
+static constexpr uint8_t INPUT_MODE_MAX = (uint8_t)InputMode::REPORT;
 bool fillInputModeCb(void *ctx, Slice elem)
 {
     InputModeCtx *c = static_cast<InputModeCtx *>(ctx);

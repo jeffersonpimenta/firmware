@@ -9,7 +9,6 @@ async function run() {
   let e = boot({});
   await settle();
   t(/value="mqtt\.padrao\.com"/.test(e.view.html) && /value="443"/.test(e.view.html) && /value="\/mqtt"/.test(e.view.html), 'padrões do site preenchidos');
-  t(/vale só para este aparelho/.test(e.view.html), 'diz que vale só para o aparelho');
   t(!/Entre na sua fazenda|Instalar no aparelho/.test(e.view.html), 'login sem os cartões de entrada e de instalação');
   const adv = /<details[^>]*>([\s\S]*?)<\/details>/.exec(e.view.html);
   t(adv && !/ open/.test(adv[0].slice(0, 40)) && /data-f="porta"/.test(adv[1]) && /data-f="caminho"/.test(adv[1]) && !/data-f="servidor"/.test(adv[1]), 'porta e caminho atrás de Avançado, fechado');
@@ -27,7 +26,8 @@ async function run() {
   e = boot(stored([farm(), farm({ id: '00000002', nome: '<img src=x>', usuario: 'outro' })]));
   await settle();
   e.js("nav('config')");
-  t(/vale só para este aparelho/.test(e.view.html) && !e.view.html.includes('<img'), 'lista: aviso presente e nome escapado');
+  t(/data-fedit/.test(e.view.html) && !e.view.html.includes('<img'), 'lista: nome escapado');
+  t(!/data-exit|Ligar avisos|vale só para este/.test(e.view.html), 'lista sem os cartões de avisos e de sair');
   e.calls.length = 0; // a tela inicial faz as leituras dela
   await e.tap('fedit');
   t(/value="mqtt\.meu\.com"/.test(e.view.html) && !/padrao/.test(e.view.html), 'login salvo prevalece sobre os padrões');
@@ -54,12 +54,12 @@ async function run() {
   await e.tap('use');
   await e.tap('fdel');
   await e.confirm();
-  t(e.saved().fazendas.length === 1, 'Remover tira do aparelho');
+  t(e.saved().fazendas.length === 1 && e.stops === 1, 'Remover tira do aparelho e desconecta só aquele');
   e.js("nav('config')");
-  await e.tap('exit');
+  await e.tap('fdel');
   await e.confirm();
-  t(Object.keys(e.store).length === 0 && e.stops === 2, 'Sair apaga tudo e desconecta todas');
-  t(e.calls.filter((c) => c !== 'GET /overview').length === 0, 'Salvar, Testar, Usar, Remover e Sair não falam com o gateway: ' + e.calls);
+  t(Object.keys(e.store).length === 0, 'Remover o último apaga tudo do aparelho');
+  t(e.calls.filter((c) => c !== 'GET /overview').length === 0, 'Salvar, Testar, Ver e Remover não falam com o gateway: ' + e.calls);
 
   // ----- A tela do gateway não se confunde com a do aplicativo -----
   e = boot(stored([farm()]));

@@ -1,4 +1,5 @@
 #pragma once
+#include "configuration.h" // ARCH_ESP32 decide o que a classe contém
 #include "modules/irrigation/MqttConfig.h"
 #include <atomic>
 #include <stddef.h>

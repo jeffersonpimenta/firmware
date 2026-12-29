@@ -44,9 +44,10 @@ void StationPairing::reset()
     announced = false;
 }
 
-void GatewayPairing::openWindow(uint32_t nowMs)
+void GatewayPairing::openWindow(uint32_t nowMs, uint32_t onlyNode)
 {
     open = true;
+    only = onlyNode;
     windowStartMs = nowMs;
     for (auto &r : recent)
         r = Recent{};
@@ -63,7 +64,7 @@ bool GatewayPairing::approveAnnounce(uint32_t nodeId, uint32_t nowMs)
     if (nodeId == 0)
         return false; // 0 = endereço inválido/broadcast; e colide com slot vazio
     tick(nowMs);
-    if (!open)
+    if (!open || (only && nodeId != only))
         return false;
     for (auto &r : recent) {
         if (r.node == nodeId && (nowMs - r.atMs) < REGRANT_COOLDOWN_MS)

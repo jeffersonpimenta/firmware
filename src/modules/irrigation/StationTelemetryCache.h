@@ -29,6 +29,7 @@ struct StationTelemetry {
     uint8_t inputCount = 0;
     uint8_t digitalInActiveLow = 0; // bitmask: bit i = entrada i ativo-baixo
     uint8_t digitalInMode[IrrigationProto::HB_MAX_INPUTS] = {};
+    uint8_t inputKnown = 0, inputActive = 0; // bit i = entrada i, só as em modo REPORT
 };
 
 // Copia para `out` o estado das saídas trazido pela mensagem `seq`. Um ACK (prioritário) pode ultrapassar um

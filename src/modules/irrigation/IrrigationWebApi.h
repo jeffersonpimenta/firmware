@@ -15,6 +15,7 @@
 #include "modules/irrigation/WeatherForecast.h"
 #include "modules/irrigation/WeatherRuleTable.h"
 #include "modules/irrigation/ZoneFeedback.h" // ZoneLive
+#include "modules/irrigation/ZoneUsage.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -308,6 +309,7 @@ size_t buildGroupsStatus(const GroupStatusView *views, size_t n, char *buf, size
 // ── Fase 8b — controle de nível (boia) ───────────────────────────────────────
 
 size_t buildLevelControls(const LevelControlTable &tbl, char *buf, size_t cap);
+size_t buildUsage(const ZoneTable &zones, const ZoneUsage &usage, char *buf, size_t cap);
 ParseResult parseLevelUpsert(const char *json, size_t len, LevelRule &out);
 ParseResult parseLevelDelete(const char *json, size_t len, uint8_t &outId);
 
