@@ -30,7 +30,8 @@ class GatewayPairing
   public:
     static constexpr uint32_t WINDOW_MS = 2 * 60 * 1000, REGRANT_COOLDOWN_MS = 5 * 1000;
 
-    void openWindow(uint32_t nowMs);
+    // onlyNode != 0: a chave só vai para essa placa. 0 = para quem chamar (botão do gateway).
+    void openWindow(uint32_t nowMs, uint32_t onlyNode = 0);
     void tick(uint32_t nowMs);
     bool windowOpen() const { return open; }
     bool approveAnnounce(uint32_t nodeId, uint32_t nowMs);
@@ -61,6 +62,7 @@ class GatewayPairing
 
   private:
     bool open = false;
+    uint32_t only = 0;
     uint32_t windowStartMs = 0;
     uint32_t pendingNodeId = 0;
     uint32_t pendingAtMs = 0;

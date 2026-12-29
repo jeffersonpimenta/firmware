@@ -7,10 +7,10 @@ const path = require('path');
 const load = (p) => fs.readFileSync(path.join(__dirname, p), 'utf-8');
 const mqtt = new Function(load('../app/vendor/mqtt.min.js') + '\nreturn mqtt;')();
 
-const GETS = 'overview zones programs groups groups/status stations sensors interlocks levels acionamento remote alerts audit weather time survey'.split(' ');
+const GETS = 'overview zones programs groups groups/status stations sensors interlocks levels acionamento remote alerts audit weather time survey usage'.split(' ');
 const POSTS = ('command groups/command remote/command stations/pulse zones zones/delete programs programs/toggle programs/delete groups groups/delete levels ' +
   'levels/delete interlocks interlocks/delete acionamento/entrada acionamento/entrada/delete remote remote/delete sensors/name weather/config weather/rule ' +
-  'weather/rule/delete weather/refresh timezone').split(' ');
+  'weather/rule/delete weather/refresh timezone usage/reset').split(' ');
 const TABLES = { zonas: ['zones'], prog: ['programs'], grupos: ['groups'], est: ['stations'], regras: ['levels', 'interlocks', 'weather'] };
 
 function mockApi() {
@@ -105,7 +105,7 @@ class FakeGateway {
     const post = q.m === 'POST';
     const route = q.r.slice(1).split('?')[0];
     if (q.v !== 1) return answer({ st: 400 });
-    if (!(post ? POSTS : GETS).includes(route) || (route === 'command' && q.b.kind === 'approve_pairing')) return answer({ st: 403 });
+    if (!(post ? POSTS : GETS).includes(route) || (route === 'command' && q.b.kind === 'approve_pairing' && !(q.b.node > 0))) return answer({ st: 403 });
     if (q.s !== this.session) return answer({ st: 409 });
     if (post) {
       if (!(Math.abs(q.t - this.hora()) <= 30)) return answer({ st: 408 });

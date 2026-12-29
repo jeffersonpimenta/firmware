@@ -71,6 +71,8 @@ class HydraulicGroupEngine {
     State stateOf(uint8_t groupId) const;
     bool pumpOn(uint8_t groupId) const;
     bool wants(uint8_t groupId, uint8_t zoneId) const; // há pedido de abrir em curso para a zona
+    // Quanto falta do que foi pedido, sem as folgas dos timers; zoneId 0 = a bomba. 0 = já encerrando.
+    uint32_t wishLeftS(uint8_t groupId, uint8_t zoneId, uint32_t nowMs) const;
     uint8_t currentZone(uint8_t groupId) const;        // rt.curZone; 0 = nenhuma / groupId inválido
     uint8_t openConfirmedCount(uint8_t groupId) const; // zonas-membro confirmadas abertas
 

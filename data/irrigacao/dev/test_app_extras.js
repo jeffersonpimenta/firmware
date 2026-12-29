@@ -39,19 +39,28 @@ async function run() {
   t(kinds(step(m, snap({ n: 1, sessao: 'b' }), 70000)) === 'gateway O gateway voltou.', 'gateway de volta');
   t(!step(m, snap({ n: 2, sessao: 'c', open: new Set([1]) }), 71000).events.length, 'sessão nova: recomeça a comparação');
   m = {};
+  const ask = (n, id) => snap({ n, sessao: 'p', open: new Set(), ov: { alertCount: 0, pairingPending: !!id, pairingNodeId: id } });
+  const mp = {};
+  step(mp, ask(1, 0), 0);
+  t(/^parear Uma estação nova/.test(kinds(step(mp, ask(2, 7), 1000))), 'pedido de pareamento avisa');
+  t(!step(mp, ask(3, 7), 2000).events.length && !step(mp, ask(4, 0), 3000).events.length, 'o mesmo pedido avisa uma vez só');
   step(m, off, 0);
   t(!step(m, off, 90000).events.length, 'aberto com o gateway já fora: não avisa');
 
   // ----- Avisos de todas as fazendas, cada uma com a sua comparação -----
   const notices = [];
   const reg = { showNotification: (title, o) => notices.push([title, o.body, o.data.fazenda, o.tag]), getNotifications: async () => [] };
-  const N = Object.assign(function () {}, { permission: 'granted' });
+  const N = Object.assign(function () {}, { permission: 'default', asked: 0, async requestPermission() { this.asked++; return (this.permission = 'granted'); } });
   let badge = -1;
-  const w = boot({ ...stored([farm({ nome: 'Norte' }), farm({ id: '00000002', nome: 'Sul', usuario: 'outro' })]), 'irrigacao-avisos': '{"on":true}' }, answers, {
+  const w = boot(stored([farm({ nome: 'Norte' }), farm({ id: '00000002', nome: 'Sul', usuario: 'outro' })]), answers, {
     Notification: N, navigator: { userAgent: '', platform: '', setAppBadge: async (n) => (badge = n), serviceWorker: { ready: Promise.resolve(reg), addEventListener() {}, register: () => new Promise(() => {}) } } });
   await settle();
   const put = (id, n, open, alerts) => (w.state[id] = { live: true, sessao: id, n, ov: { alertCount: alerts }, zones: [1, 2].map((z) => ({ id: z, aberta: open.includes(z) })) });
   const tick = async () => { w.every.forEach((fn) => fn()); await settle(); };
+  t(N.asked === 0, 'não pergunta antes de um toque');
+  await w.js('Avisos.request()');
+  await w.js('Avisos.request()');
+  t(N.asked === 1, 'pergunta uma vez só');
   put('00000001', 1, [1], 1);
   put('00000002', 1, [], 2);
   await tick();
@@ -97,12 +106,17 @@ async function run() {
     row(day + 86400 + 50, 2, 3, 1, SELF), row(day + 86400 + 60, 13, 0, 1, 0), row(0, 2, 0, 1, ST),
   ];
   const d = { rows, zones, stations: answers['/stations'], programs: [], self: SELF, now: day + 3 * 86400 };
-  const got = e.js('Extras.openings')(rows, d);
+  const got = e.js('openings')(rows, d);
   t(JSON.stringify(got.map((o) => o.zone)) === '[1,1,2]', 'conta cada abertura confirmada uma vez: ' + JSON.stringify(got));
-  const html = e.js('Extras.historyHtml')(d);
-  t((html.match(/class="hrow"/g) || []).length === 4 + 2, 'um dia por linha, só a partir do primeiro registro, e uma linha por zona');
+  const html = e.js('daysHtml')(d);
+  t((html.match(/class="hrow"/g) || []).length === 4, 'um dia por linha, só a partir do primeiro registro');
   t(/Horta &lt;b&gt; \(2\)/.test(html) && !html.includes('Horta <b>') && !/style=/.test(html), 'zonas do dia, sem HTML solto nem estilo embutido (CSP)');
-  t(/não tem registros/.test(e.js('Extras.historyHtml')({ ...d, rows: [] })), 'sem registros');
+  const u = { id: 1, totalS: 181500, partidas: 412, parcialS: 0, parcialPartidas: 0, desde: day, dias: [2700, 5400, 0, 0, 0, 0, 60] };
+  const cards = e.js('zonesUseHtml')({ ...d, usage: [u] });
+  t(/50 h 25 min/.test(cards) && /412 partidas/.test(cards) && /2 h 16 min/.test(cards) && !cards.includes('Horta <b>'), 'horas da zona');
+  t(!/data-uzero/.test(cards), 'nada na parcial: sem o que zerar');
+  t(!/Total/.test(e.js('zonesUseHtml')({ ...d, usage: [] })), 'gateway com firmware anterior: sem horas');
+  t(/não tem registros/.test(e.js('daysHtml')({ ...d, rows: [] })), 'sem registros');
 }
 run().catch((x) => { console.error(x); fail++; }).then(() => {
   if (fail) { console.error(`\n${fail} verificação(ões) falharam`); process.exit(1); }

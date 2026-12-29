@@ -350,6 +350,8 @@ static void test_heartbeat_input_block_roundtrip()
     hb.digitalInMode[1] = 3; // EDGE_TOGGLE
     hb.digitalInMode[2] = 0; // DISABLED
     hb.digitalInMode[3] = 5; // EDGE_CLOSE
+    hb.inputKnown = 0b0100;
+    hb.inputActive = 0b0100;
     uint8_t buf[96];
     size_t n = encodeHeartbeat(buf, sizeof(buf), 1, hb);
     TEST_ASSERT_TRUE(n > 0);
@@ -362,6 +364,13 @@ static void test_heartbeat_input_block_roundtrip()
     TEST_ASSERT_EQUAL_UINT8(3, out.digitalInMode[1]);
     TEST_ASSERT_EQUAL_UINT8(0, out.digitalInMode[2]);
     TEST_ASSERT_EQUAL_UINT8(5, out.digitalInMode[3]);
+    TEST_ASSERT_EQUAL_UINT8(0b0100, out.inputKnown);
+    TEST_ASSERT_EQUAL_UINT8(0b0100, out.inputActive);
+    // A station with the firmware before this one ends the message here: no level rule may trust its inputs.
+    TEST_ASSERT_TRUE(decodeHeartbeat(buf, n - 2, out));
+    TEST_ASSERT_EQUAL_UINT8(4, out.inputCount);
+    TEST_ASSERT_EQUAL_UINT8(0, out.inputKnown);
+    TEST_ASSERT_FALSE(decodeHeartbeat(buf, n - 1, out));
 }
 
 static void test_heartbeat_legacy_payload_decodes_zero_inputs()
@@ -393,10 +402,10 @@ static void test_heartbeat_input_count_overflow_rejected()
     TEST_ASSERT_TRUE(decodeHeartbeat(buf, n, out));
     TEST_ASSERT_EQUAL_UINT8(HB_MAX_INPUTS, out.inputCount); // encoder saturou
 
-    // Forja o byte de contagem (último emitido antes dos 4 modos) para > HB_MAX_INPUTS.
-    // Layout do bloco de entrada: [activeLow][count][mode0..mode_{count-1}].
-    // Com count=4, count está em buf[n-5]; forja para 5 e o decode deve recusar.
-    buf[n - 5] = 5;
+    // Forja o byte de contagem (antes dos 4 modos e dos 2 bytes de estado) para > HB_MAX_INPUTS.
+    // Layout do bloco de entrada: [activeLow][count][mode0..mode_{count-1}][known][active].
+    // Com count=4, count está em buf[n-7]; forja para 5 e o decode deve recusar.
+    buf[n - 7] = 5;
     Heartbeat bad;
     TEST_ASSERT_FALSE(decodeHeartbeat(buf, n, bad));
 }
@@ -612,11 +621,38 @@ static void test_farmLeave_roundTripAndRejectsBadInput()
     TEST_ASSERT_FALSE(decodeFarmLeave(buf, n, out));
 }
 
+// A name is shown on the panel and stored as text: a truncated, empty or oversized one must never decode.
+static void test_stationName_roundTripAndRejectsBadInput()
+{
+    using namespace IrrigationProto;
+    uint8_t buf[40];
+    StationName in = {NAME_SET, {0}}, out;
+    memset(in.name, 'a', sizeof(in.name));
+    TEST_ASSERT_EQUAL_UINT(0, encodeStationName(buf, sizeof(buf), 9, in)); // no terminator
+    in = {NAME_SET, "Horta São"};
+    size_t n = encodeStationName(buf, sizeof(buf), 9, in);
+    TEST_ASSERT_EQUAL_UINT(HEADER_LEN + 2 + 10, n);
+    TEST_ASSERT_TRUE(decodeStationName(buf, n, out));
+    TEST_ASSERT_EQUAL_STRING("Horta São", out.name);
+    TEST_ASSERT_EQUAL_UINT8(NAME_SET, out.kind);
+    TEST_ASSERT_FALSE(decodeStationName(buf, n - 1, out));
+    buf[HEADER_LEN + 1] = 16;
+    TEST_ASSERT_FALSE(decodeStationName(buf, sizeof(buf), out));
+    buf[HEADER_LEN + 1] = 0;
+    TEST_ASSERT_FALSE(decodeStationName(buf, n, out));
+    buf[HEADER_LEN + 1] = 10;
+    buf[HEADER_LEN + 4] = 0;
+    TEST_ASSERT_FALSE(decodeStationName(buf, n, out));
+    in.name[0] = 0;
+    TEST_ASSERT_EQUAL_UINT(0, encodeStationName(buf, sizeof(buf), 9, in));
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_cmdValvula_roundTrip);
+    RUN_TEST(test_stationName_roundTripAndRejectsBadInput);
     RUN_TEST(test_ack_roundTrip);
     RUN_TEST(test_heartbeat_roundTrip);
     RUN_TEST(test_truncatedBuffer_rejected);

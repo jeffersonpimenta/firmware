@@ -23,7 +23,6 @@ uint32_t MqttLink::stateSinceS() const
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
-#include <esp_tls.h> // TEMP
 #include <esp_tls_errors.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -66,32 +65,6 @@ void *bigAlloc(size_t n)
     return p ? p : malloc(n);
 }
 
-#ifdef IRRIGATION_MQTT_PROBE // TEMP
-void probeTask(void *arg)
-{
-    for (int i = 0; i < 2; i++) {
-        const char *host = i ? IRRIGATION_MQTT_PROBE : "letsencrypt.org";
-        esp_tls_cfg_t c = {};
-        c.crt_bundle_attach = esp_crt_bundle_attach;
-        c.timeout_ms = 15000;
-        esp_tls_t *t = esp_tls_init();
-        const uint32_t t0 = millis();
-        const int r = esp_tls_conn_new_sync(host, strlen(host), i ? 8883 : 443, &c, t);
-        const uint32_t took = millis() - t0;
-        esp_tls_error_handle_t h = nullptr;
-        esp_tls_get_error_handle(t, &h);
-        int code = 0, flags = 0;
-        const esp_err_t e = h ? esp_tls_get_and_clear_last_error(h, &code, &flags) : 0;
-        LOG_INFO("MQTT PROBE bundle %s: result=%d ms=%u esp=0x%x tls=0x%x cert=0x%x internal=%u stack=%u", host, r, (unsigned)took,
-                 (unsigned)e, (unsigned)code, (unsigned)flags, (unsigned)heap_caps_get_free_size(INTERNAL),
-                 (unsigned)uxTaskGetStackHighWaterMark(nullptr));
-        esp_tls_conn_destroy(t);
-    }
-    xTaskNotifyGive((TaskHandle_t)arg);
-    vTaskDelete(nullptr);
-}
-#endif
-
 struct Outgoing {
     MqttLink::Topic topic;
     char cid[17];
@@ -108,8 +81,8 @@ struct MqttLink::Impl {
     MqttConfig wanted;
     std::atomic<uint32_t> generation{0};
     std::atomic<bool> wifi{false}, clock{false};
-    std::atomic<bool> closed{false};       // a biblioteca avisou que a conexão acabou
-    std::atomic<State> why{State::LOST};   // motivo, do evento de erro
+    std::atomic<bool> closed{false};     // a biblioteca avisou que a conexão acabou
+    std::atomic<State> why{State::LOST}; // motivo, do evento de erro
     uint32_t node = 0;
 
     // Só da task de controle (e das callbacks enquanto o cliente vive).
@@ -222,9 +195,7 @@ struct MqttLink::Impl {
                              ? State::BAD_LOGIN
                              : State::NO_SERVER;
             else if (x->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT)
-                d->why = certRefused(*x)          ? State::BAD_CERT
-                         : d->o->sessionId.load()     ? State::LOST
-                                                      : State::NO_SERVER;
+                d->why = certRefused(*x) ? State::BAD_CERT : d->o->sessionId.load() ? State::LOST : State::NO_SERVER;
             LOG_WARN("MQTT: error type=%d esp=0x%x tls=0x%x cert=0x%x refused=%d", (int)x->error_type,
                      (unsigned)x->esp_tls_last_esp_err, (unsigned)x->esp_tls_stack_err, (unsigned)x->esp_tls_cert_verify_flags,
                      (int)x->connect_return_code);
@@ -334,7 +305,7 @@ struct MqttLink::Impl {
                 disconnect(false);
                 set(reason);
                 waitMs = retry / 4 * 3 + esp_random() % (retry / 2); // ±25%: a frota não volta toda junta
-                waitFrom = millis(); // disconnect() pode ter esperado segundos
+                waitFrom = millis();                                 // disconnect() pode ter esperado segundos
                 retry = retry * 2 > RETRY_MAX_MS ? RETRY_MAX_MS : retry * 2;
                 continue;
             }
@@ -352,15 +323,7 @@ struct MqttLink::Impl {
                 continue;
             gate = true;
             set(State::CONNECTING);
-#ifdef IRRIGATION_MQTT_PROBE // TEMP
-            static bool probed = false;
-            if (!probed) {
-                probed = true;
-                xTaskCreatePinnedToCore(probeTask, "probe", 10240, xTaskGetCurrentTaskHandle(), 1, nullptr, 0);
-                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            }
-#endif
-            startedMs = now;
+            startedMs = millis();
             before = freeInternal();
             if (!connect()) {
                 leaveGate();
@@ -385,7 +348,8 @@ void MqttLink::configure(const MqttConfig &c, uint32_t nodeNum)
         n->in = xQueueCreate(IN_SLOTS, sizeof(Message));
         n->out = xQueueCreate(OUT_SLOTS, sizeof(Outgoing));
         n->lock = xSemaphoreCreateMutex();
-        if (!n->in || !n->out || !n->lock || xTaskCreatePinnedToCore(Impl::taskMain, "mqttctl", 4096, n, 1, nullptr, 0) != pdPASS) {
+        if (!n->in || !n->out || !n->lock ||
+            xTaskCreatePinnedToCore(Impl::taskMain, "mqttctl", 5120, n, 1, nullptr, 0) != pdPASS) {
             if (n->in)
                 vQueueDelete(n->in);
             if (n->out)
@@ -443,7 +407,7 @@ bool MqttLink::send(Topic t, const char *cid, const char *data, size_t len)
     free(m.data);
     return false;
 }
-#else
+#elif !defined(IRRIGATION_SIM) // no simulador a conexão está em IrrigationSim.cpp
 void MqttLink::configure(const MqttConfig &, uint32_t) {}
 void MqttLink::tick(bool, bool) {}
 bool MqttLink::receive(Message &)

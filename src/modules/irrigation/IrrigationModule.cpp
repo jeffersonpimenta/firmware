@@ -1,3 +1,4 @@
+#include "modules/NodeInfoModule.h"
 #include "modules/irrigation/MqttGateway.h"
 #include "modules/irrigation/IrrigationModule.h"
 #include "FSCommon.h"
@@ -64,6 +65,7 @@ void earlyInitVariant()
     const size_t total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM), keep = IRRIGATION_BENCH_PSRAM_KB * 1024;
     if (total > keep)
         heap_caps_malloc(total - keep, MALLOC_CAP_SPIRAM); // never freed
+    heap_caps_monitor_local_minimum_free_size_start(); // the minimum of the PSRAM starts at 0 otherwise
 }
 #endif
 
@@ -163,7 +165,7 @@ static const char *ALLOWLIST_PATH = "/prefs/irrigation-allow.dat";
 static const char *ALLOWLIST_TMP = "/prefs/irrigation-allow.tmp";
 static const char *GW_LEAVES_PATH = "/prefs/irrigation-leaves.dat"; // removidas que ainda não confirmaram a saída
 static const char *GW_LEAVES_TMP = "/prefs/irrigation-leaves.tmp";
-static const char *GW_FARM_PATH = "/prefs/irrigation-farm.dat"; // nome da fazenda, só para o painel
+static const char *GW_FARM_PATH = "/prefs/irrigation-farm.dat"; // nome da fazenda (gateway) ou do aparelho
 static const char *GW_FARM_TMP = "/prefs/irrigation-farm.tmp";
 static const char *GW_MQTT_PATH = "/prefs/irrigation-mqtt.dat"; // tem a senha: fora do backup e apagado no reset
 static const char *GW_MQTT_TMP = "/prefs/irrigation-mqtt.tmp";
@@ -191,6 +193,8 @@ static const char *GW_INTERLOCKS_TMP = "/prefs/irrigation_interlocks.tmp";
 // Fase 6b Task 18: nomes de sensores configurados pelo operador via painel.
 static const char *GW_SENSORNAMES_PATH = "/prefs/irrigation_sensornames.dat";
 static const char *GW_SENSORNAMES_TMP = "/prefs/irrigation_sensornames.tmp";
+static const char *GW_USAGE_PATH = "/prefs/irrigation_usage.dat";
+static const char *GW_USAGE_TMP = "/prefs/irrigation_usage.tmp";
 // Fase 7a: grupos hidráulicos (bomba/válvula).
 static const char *GW_GRUPOS_PATH = "/prefs/irrigation_grupos.dat";
 static const char *GW_GRUPOS_TMP = "/prefs/irrigation_grupos.tmp";
@@ -512,6 +516,9 @@ IrrigationModule::IrrigationModule()
     // incondicionalmente, sem depender do bit open interno (que está falso
     // em todos os slots recém-criados).
     valves.forceCloseAll();
+    if (stagedFileLoad(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)) != sizeof(farmName))
+        farmName[0] = '\0';
+    farmName[sizeof(farmName) - 1] = '\0';
     // Gateway carrega sua allowlist de estações adotadas na memória (spec §6).
     // Task 6, decisão §5: carrega state do gateway (zones, stations, programs, mirror).
     if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
@@ -520,9 +527,6 @@ IrrigationModule::IrrigationModule()
             uint8_t buf[FarmLeaveTracker::SERIALIZED_MAX];
             farmLeaves.deserialize(buf, stagedFileLoad(GW_LEAVES_PATH, GW_LEAVES_TMP, buf, sizeof(buf)));
         }
-        if (stagedFileLoad(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)) != sizeof(farmName))
-            farmName[0] = '\0';
-        farmName[sizeof(farmName) - 1] = '\0';
 #if IRRIGATION_REMOTE
         {
             uint8_t buf[MqttConfig::SERIALIZED];
@@ -534,6 +538,10 @@ IrrigationModule::IrrigationModule()
         loadGatewayState();
         loadInterlocks();            // Fase 6b: carrega regras de intertravamento salvas
         loadSensorNames();           // Fase 6b Task 18: carrega nomes de sensores salvos
+        {
+            uint8_t buf[ZoneUsage::SERIALIZED_MAX];
+            gateway.usage.deserialize(buf, stagedFileLoad(GW_USAGE_PATH, GW_USAGE_TMP, buf, sizeof(buf)));
+        }
         loadGroups();                // Fase 7a: carrega grupos hidráulicos salvos
         loadLevels();                // controle de nível: carrega regras salvas
         loadWeather();               // config + regras de supressão climática
@@ -770,6 +778,9 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         break;
     case MSG_FARM_LEAVE:
         handleFarmLeave(mp);
+        break;
+    case MSG_STATION_NAME:
+        handleStationName(mp, h);
         break;
     case MSG_CMD_MAINT:
         // Estação recebe janela de manutenção do tamper enviada pelo gateway (Fase 6b Task 15).
@@ -1114,6 +1125,7 @@ bool IrrigationModule::sendHeartbeat()
     hb.digitalInActiveLow = settings.digitalInActiveLow;
     for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN && i < IrrigationProto::HB_MAX_INPUTS; i++)
         hb.digitalInMode[i] = (uint8_t)settings.digitalInMode[i];
+    reportedInputs(hb.inputKnown, hb.inputActive);
 
     meshtastic_MeshPacket *p = newPacket(settings.boundGateway ? settings.boundGateway : NODENUM_BROADCAST);
     if (!p)
@@ -1126,8 +1138,32 @@ bool IrrigationModule::sendHeartbeat()
     if (!txPacket(p))
         return false; // canal cheio: nada foi reportado
     sampler.noteReported(millis());
+    _inputReported = hb.inputActive;
+    _inputReportedKnown = hb.inputKnown;
     LOG_DEBUG("Irrigation heartbeat sent, valves=0x%x vbat=%u cV", hb.valveStates, hb.vbatCentiV);
     return true;
+}
+
+void IrrigationModule::reportedInputs(uint8_t &known, uint8_t &active) const
+{
+    known = active = 0;
+    for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
+        if (settings.pinsDigitalIn[i] < 0 || settings.digitalInMode[i] != InputMode::REPORT ||
+            _inputPolicy[i].mode() != InputMode::REPORT || !_inputPolicy[i].known())
+            continue;
+        known |= (uint8_t)(1u << i);
+        if (_inputPolicy[i].active())
+            active |= (uint8_t)(1u << i);
+    }
+}
+
+// Boia que mudou não espera o próximo heartbeat; no mínimo 30 s entre avisos, como nos sensores.
+bool IrrigationModule::inputReportDue() const
+{
+    uint8_t known, active;
+    reportedInputs(known, active);
+    return (known != _inputReportedKnown || active != _inputReported) &&
+           Throttle::hasElapsed(lastHeartbeatMs, SensorSampler::EARLY_HB_MIN_INTERVAL_MS);
 }
 
 void IrrigationModule::requestSettledHeartbeat()
@@ -1603,9 +1639,8 @@ int32_t IrrigationModule::runOnce()
     if ((IrrigationRole)settings.role == IrrigationRole::ESTACAO && stationPairing.announceDue(millis())) {
         PairAnnounce pa = {};
         pa.protoVersion = VERSION;
-        // owner.short_name declared as extern meshtastic_User& in NodeDB.h; available via main.h include chain.
-        pa.nameLen = (uint8_t)strnlen(owner.short_name, (sizeof(pa.name) - 1));
-        memcpy(pa.name, owner.short_name, pa.nameLen);
+        pa.nameLen = (uint8_t)utf8Fit(ownName(), strlen(ownName()), sizeof(pa.name) - 1);
+        memcpy(pa.name, ownName(), pa.nameLen);
         if (meshtastic_MeshPacket *p = newPacket(NODENUM_BROADCAST)) { // sem pacote: o próximo anúncio da janela cobre
             p->decoded.payload.size =
                 (uint16_t)encodePairAnnounce(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, pa);
@@ -1681,6 +1716,8 @@ int32_t IrrigationModule::runOnce()
         localFecharGpoPrev  = lr.fecharGpoMask;
     }
 
+    nameTick();
+
     if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO) {
         if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
             gwTick(); // Task 6, decisão §2: loop principal do gateway 1×/s
@@ -1706,7 +1743,7 @@ int32_t IrrigationModule::runOnce()
         }
 
         // Mudança significativa de sensor (rate-limited no sampler), boot/config nova, ou período vencido.
-        const bool due = sampler.earlyHeartbeatDue(millis()) || (bootHeartbeatPending && Throttle::hasElapsed(0, 10000)) ||
+        const bool due = sampler.earlyHeartbeatDue(millis()) || inputReportDue() || (bootHeartbeatPending && Throttle::hasElapsed(0, 10000)) ||
                          Throttle::hasElapsed(lastHeartbeatMs, effectiveMs + hbJitterMs);
         if (due && hbRetry.ready(millis())) {
             if (sendHeartbeat()) {
@@ -1846,10 +1883,13 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
     // Task 6, decisão §4: registrar a estação no StationRegistry no momento do pareamento.
     if (gateway.stations.registerPaired(mp.from, pa.name, pa.nameLen)) {
         saveGatewayState(); // persiste após mutação (decisão §5)
+        const StationEntry *e = gateway.stations.byNode(mp.from);
+        if (e && strcmp(e->name, pa.name) != 0)
+            queueName(mp.from, 30000); // o nome já guardado aqui prevalece; a estação reinicia ao parear
         LOG_INFO("Irrigation: station 0x%08x registered in gateway registry", mp.from);
     }
 
-    auditEvent(AuditOrigin::PAINEL, AuditAction::PAREAR, 0, AuditResult::OK, mp.from, h.seq);
+    auditEvent(pairingByApp ? AuditOrigin::APP : AuditOrigin::PAINEL, AuditAction::PAREAR, 0, AuditResult::OK, mp.from, h.seq);
     LOG_INFO("Irrigation: granted pairing to 0x%08x (%.*s)", mp.from, (int)pa.nameLen, pa.name);
 }
 
@@ -1941,7 +1981,7 @@ void IrrigationModule::eraseFarmFiles()
         GW_SENSORNAMES_TMP, GW_WEATHERCFG_PATH, GW_WEATHERCFG_TMP, GW_WEATHERRULES_PATH, GW_WEATHERRULES_TMP,
         ALLOWLIST_PATH,     ALLOWLIST_TMP,      AUDIT_LOG_PATH,    AUDIT_LOG_TMP,        AUDIT_FLASH_OLD_PATH,
         GW_LEAVES_PATH,     GW_LEAVES_TMP,      GW_FARM_PATH,      GW_FARM_TMP,          RXSEQ_PATH,
-        RXSEQ_TMP,          GW_MQTT_PATH,       GW_MQTT_TMP};
+        RXSEQ_TMP,          GW_MQTT_PATH,       GW_MQTT_TMP,       GW_USAGE_PATH,        GW_USAGE_TMP};
     for (const char *path : files) {
         concurrency::LockGuard g(spiLock);
         if (FSCom.exists(path))
@@ -2673,6 +2713,7 @@ void IrrigationModule::onButtonEvent(ButtonGestureDetector::Event ev)
     if (role == IrrigationRole::GATEWAY) {
         if (ev == Ev::SHORT) {
             gatewayPairing.openWindow(millis());
+            pairingByApp = false;
             refreshLedMode();
             LOG_INFO("Irrigation: gateway accept window open (2 min)");
         } else if (ev == Ev::LONG_3S) {
@@ -2874,6 +2915,8 @@ int IrrigationModule::persistAll(void *)
         saveAuditLog();
         auditDirty = false;
     }
+    if (gateway.usage.dirty() && !factoryResetDone && (IrrigationRole)settings.role == IrrigationRole::GATEWAY)
+        saveUsage();
     if (!flashWriter.drain())
         LOG_ERROR("Irrigation: some state could not be saved before reboot");
     return 0;
@@ -2997,6 +3040,35 @@ bool IrrigationModule::loadSensorNames()
     if (!stagedRead(GW_SENSORNAMES_PATH, GW_SENSORNAMES_TMP, buf, sizeof(buf), n))
         return false; // arquivo ausente na primeira inicialização — ok, tabela vazia
     return gateway.sensorNames.deserialize(buf, n);
+}
+
+bool IrrigationModule::saveUsage()
+{
+    uint8_t buf[ZoneUsage::SERIALIZED_MAX];
+    const size_t n = gateway.usage.serialize(buf, sizeof(buf));
+    gateway.usage.saved(millis());
+    return flashWriter.save(GW_USAGE_PATH, GW_USAGE_TMP, buf, n);
+}
+
+void IrrigationModule::gwUsageTick(uint32_t nowMs)
+{
+    ZoneLive live[ZoneTable::MAX];
+    gwFillZonesLive(live);
+    uint32_t local = 0;
+    computeLocalSecs(local);
+    gateway.usage.tick(gateway.zones, live, nowMs, local);
+    if (gateway.usage.saveDue(nowMs))
+        saveUsage();
+}
+
+bool IrrigationModule::gwResetUsage(uint8_t zoneId)
+{
+    uint32_t local = 0;
+    computeLocalSecs(local);
+    if (!gateway.usage.reset(zoneId, local))
+        return false;
+    saveUsage();
+    return true;
 }
 
 bool IrrigationModule::saveSensorNames()
@@ -3241,7 +3313,22 @@ void IrrigationModule::gwLevelTick(uint32_t nowMs)
         const LevelRule *r = gateway.levels.ruleAt(i);
         LevelInput in{};
         const StationTelemetry *t = gateway.telemetry.byNode(r->sensorNode);
-        if (t && t->node) {
+        const bool isInput = r->sensorIdx >= LEVEL_INPUT_BASE;
+        const uint8_t bit = isInput ? (uint8_t)(1u << (r->sensorIdx - LEVEL_INPUT_BASE)) : 0;
+        if (isInput && r->sensorNode == nodeDB->getNodeNum()) {
+            uint8_t known, active;
+            reportedInputs(known, active);
+            in.present = in.fresh = (known & bit) != 0;
+            in.active = (active & bit) != 0;
+            in.waiting = !in.present && !Throttle::hasElapsed(0, 10000); // a primeira leitura leva menos de 1 s
+        } else if (isInput && t && t->node) {
+            in.present = (t->inputKnown & bit) != 0;
+            in.active = (t->inputActive & bit) != 0;
+            in.fresh = ((uint32_t)(nowMs - t->atMs) <= levelStaleMs(r->staleTimeoutS, gwStationHbMinutes(r->sensorNode)));
+            // Regra nova: a estação ainda não recebeu o pedido para informar esta entrada.
+            in.waiting = in.fresh && !in.present &&
+                         t->digitalInMode[r->sensorIdx - LEVEL_INPUT_BASE] != (uint8_t)InputMode::REPORT;
+        } else if (t && t->node) {
             for (uint8_t k = 0; k < t->sensorCount && k < IrrigationProto::HB_MAX_SENSORS; k++)
                 if (t->sensors[k].id == r->sensorIdx) {
                     in.present = true;
@@ -3313,6 +3400,18 @@ bool IrrigationModule::gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap
         snprintf(err, errCap, "essa zona é a bomba de um grupo: escolha uma válvula do grupo");
         return false;
     }
+    if (r.sensorIdx >= LEVEL_INPUT_BASE) {
+        uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN], low;
+        if (!gwInputModes(r.sensorNode, modes, low)) {
+            snprintf(err, errCap, "a estação da boia ainda não enviou a configuração dela");
+            return false;
+        }
+        const uint8_t mode = modes[r.sensorIdx - LEVEL_INPUT_BASE];
+        if (mode != (uint8_t)InputMode::OFF && mode != (uint8_t)InputMode::REPORT) {
+            snprintf(err, errCap, "essa entrada já é usada em Acionamento");
+            return false;
+        }
+    }
     if (r.id == 0) { // aloca menor id livre 1..MAX
         for (uint8_t cand = 1; cand <= LevelControlTable::MAX; cand++)
             if (!gateway.levels.byId(cand)) {
@@ -3333,6 +3432,7 @@ bool IrrigationModule::gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap
     if (old.id != 0 && levelRuleRewired(old, r))
         gwReleaseLevelRule(old);
     saveLevels();
+    gwSyncLevelInputs();
     return true;
 }
 
@@ -3354,6 +3454,7 @@ bool IrrigationModule::gwApplyLevelDelete(uint8_t id)
     gateway.levels.removeById(id);
     gwReleaseLevelRule(old);
     saveLevels();
+    gwSyncLevelInputs();
     return true;
 }
 
@@ -3523,6 +3624,7 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
         // Modo seguro: bloqueia ativação (paridade com a estação); desligar segue permitido.
         if (safeMode && action == 1) {
             auditEvent(origin, tipo == 1 ? AuditAction::GPO_ON : AuditAction::ABRIR, index, AuditResult::NACK, node);
+            outputRefusal = REASON_SAFE_MODE;
             return 0;
         }
         uint8_t reason = REASON_NONE;
@@ -3538,14 +3640,17 @@ uint32_t IrrigationModule::gwSendValveCmd(uint32_t node, uint8_t index, uint8_t 
                          : (r == ValveController::Result::BLOCKED)   ? REASON_INTERLOCKED
                                                                      : REASON_INVALID_ID;
         }
-        if (reason != REASON_NONE || (!callerAudits(origin) && !renewal))
+        const bool group = origin == AuditOrigin::GRUPO_HIDRAULICO; // registra a zona, e quem chama registra o sucesso
+        if (reason != REASON_NONE || (!group && !callerAudits(origin) && !renewal))
             auditEvent(origin,
                        action ? (tipo == 1 ? AuditAction::GPO_ON : AuditAction::ABRIR)
                               : (tipo == 1 ? AuditAction::GPO_OFF : AuditAction::FECHAR),
-                       index, reason == REASON_NONE ? AuditResult::OK : AuditResult::NACK, node);
+                       group ? zoneId : index, reason == REASON_NONE ? AuditResult::OK : AuditResult::NACK, node);
         // Alguém espera a resposta (painel, botão): recusa já, em vez de "enviado" seguido de alerta.
-        if (action == 1 && reason != REASON_NONE && origin != AuditOrigin::GRUPO_HIDRAULICO && origin != AuditOrigin::CRONOGRAMA)
+        if (action == 1 && reason != REASON_NONE && origin != AuditOrigin::GRUPO_HIDRAULICO && origin != AuditOrigin::CRONOGRAMA) {
+            outputRefusal = reason;
             return 0;
+        }
         uint32_t usedSeq = ++txSeq;
         // Enfileira ACK sintético (drenado no gwTick, após noteSent do motor de grupos).
         if (pendingLocalAckCount < sizeof(pendingLocalAck) / sizeof(pendingLocalAck[0]))
@@ -3855,18 +3960,28 @@ void IrrigationModule::RemoteScope::done(int status)
         return;
     AuditAction a = AuditAction::CONFIG_EPOCH;
     uint8_t target = 0;
+    uint32_t node = 0;
     if (strcmp(r.route, "command") == 0) { // zona de grupo ou "fechar tudo": a abertura em si é registrada depois, pelo motor
         IrrigationWeb::WebCommand c;
         IrrigationWeb::parseCommand(r.body, r.bodyLen, c);
-        if (c.kind == IrrigationWeb::CmdKind::ACK_ALERT)
-            return;
+        if (c.kind == IrrigationWeb::CmdKind::ACK_ALERT || c.kind == IrrigationWeb::CmdKind::APPROVE_PAIRING)
+            return; // o pareamento é registrado quando a chave é entregue
         const bool open = c.kind == IrrigationWeb::CmdKind::OPEN || c.kind == IrrigationWeb::CmdKind::PULSE_TEST;
         a = open ? AuditAction::ABRIR : AuditAction::FECHAR;
         target = c.zoneId;
+        // Como um comando direto: por rádio, a zona; no gateway, a saída. Sem nó, o alvo é um grupo.
+        if (const Zone *z = m.gateway.zones.byId(c.zoneId)) {
+            node = z->node;
+            if (isLocalTarget(z->node, nodeDB->getNodeNum())) {
+                target = z->index;
+                if (z->tipo == 1)
+                    a = open ? AuditAction::GPO_ON : AuditAction::GPO_OFF;
+            }
+        }
     } else if (strcmp(r.route, "weather/refresh") == 0) {
         return;
     }
-    m.auditEvent(AuditOrigin::APP, a, target, AuditResult::OK);
+    m.auditEvent(AuditOrigin::APP, a, target, AuditResult::OK, node);
 }
 
 // --- Serviço do painel web (gateway). Ponte entre a cola HTTP (Task 10) e o estado do gateway. ---
@@ -4048,13 +4163,6 @@ bool IrrigationModule::gwStaConnected() const
 #endif
 }
 
-const char *IrrigationModule::gwNodeLabel() const
-{
-    if (owner.long_name[0])
-        return owner.long_name;
-    return "Gateway";
-}
-
 uint32_t IrrigationModule::gwSelfNode() const
 {
     return nodeDB->getNodeNum();
@@ -4146,6 +4254,7 @@ bool IrrigationModule::gwApplyZoneDelete(uint8_t id, char *err, size_t errCap)
         return false;
     }
     gateway.zones.removeById(id);
+    gateway.usage.forget(id);
     gwDropZoneRefs(id); // a próxima zona criada recebe o id livre e herdaria as regras
     gateway.zoneTimers.clear(id);
     interlockClosedMask[id >> 3] &= (uint8_t) ~(1u << (id & 7));
@@ -4189,6 +4298,34 @@ bool IrrigationModule::gwApplyProgramDelete(uint8_t id)
     saveGatewayState();
     return true;
 }
+void IrrigationModule::gwRefusalText(const IrrigationWeb::WebCommand &c, char *out, size_t cap)
+{
+    const char *why = "sem comunicação com a estação: tente de novo";
+    const Zone *z = gateway.zones.byId(c.zoneId);
+    const HydraulicGroup *member = z ? gateway.groups.byZone(z->id) : nullptr;
+    const HydraulicGroup *pumpOf = z ? gwGroupOfPump(z->id) : nullptr;
+    if (restartSeq.active()) {
+        why = "o gateway está reiniciando";
+    } else if (!z) {
+        why = "esta zona não existe mais";
+    } else if (gateway.interlockEngine.openBlocked(z->id, member ? member->bombaZoneId : 0)) {
+        why = "bloqueada por intertravamento";
+    } else if (pumpOf) {
+        snprintf(out, cap, "abra uma válvula do grupo %s e a bomba liga sozinha", pumpOf->name[0] ? pumpOf->name : "hidráulico");
+        return;
+    } else if (gwGroupOwnsOutput(z->node, z->tipo, z->index)) {
+        why = "esta saída está em uso por um grupo hidráulico";
+    } else if (!gwHasOpenSlot(*z)) {
+        why = "limite de zonas abertas ao mesmo tempo atingido";
+    } else if (isLocalTarget(z->node, nodeDB->getNodeNum())) {
+        why = outputRefusal == REASON_BATTERY_LOW   ? "bateria baixa"
+              : outputRefusal == REASON_INTERLOCKED ? "bloqueada por intertravamento"
+              : outputRefusal == REASON_SAFE_MODE   ? "o gateway está em modo seguro"
+                                                    : "esta placa não tem essa saída";
+    }
+    snprintf(out, cap, "%s", why);
+}
+
 bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
 {
     using K = IrrigationWeb::CmdKind;
@@ -4198,7 +4335,9 @@ bool IrrigationModule::gwRunCommand(const IrrigationWeb::WebCommand &c)
         // Aprovar pareamento pelo painel = mesmo gesto do botão SHORT no gateway:
         // abre a janela de aceite (2 min) para conceder aos anúncios que chegarem.
         // NÃO é commitPairing() (esse é o commit do lado ESTAÇÃO: grava PSK e reinicia).
-        gatewayPairing.openWindow(millis());
+        // Com a placa dita no pedido, só ela recebe a chave. À distância é obrigatório (MqttPolicy::allowed).
+        gatewayPairing.openWindow(millis(), c.node);
+        pairingByApp = remoteActor;
         refreshLedMode();
         return true;
     }
@@ -4358,9 +4497,10 @@ bool IrrigationModule::gwApplyStationConfig(const IrrigationWeb::StationConfigRe
         snprintf(err, errCap, "estação inexistente");
         return false;
     }
-    if (r.hasName && strcmp(e->name, r.name) != 0) { // o nome é só do gateway: não depende da config da estação
+    if (r.hasName && strcmp(e->name, r.name) != 0) { // não depende da config da estação
         memcpy(e->name, r.name, sizeof(e->name));
         saveGatewayState();
+        queueName(r.node, 0);
     }
     if (!r.hasConfig)
         return true;
@@ -4407,6 +4547,7 @@ bool IrrigationModule::gwRemoveStation(uint32_t node)
         if (epochCooldowns[i].node == node) {
             epochCooldowns[i] = EpochCooldown{};
         }
+    dropName(node);
     gateway.monitor.remove(node); // libera o slot de silêncio/bateria para outra estação
     if (allowlist.remove(node))
         saveAllowlist();
@@ -4458,8 +4599,12 @@ void IrrigationModule::gwFarmLeaveTick()
             saveFarmLeaves();
         }
     }
-    if (uint32_t node = farmLeaves.takeDue(millis()))
+    if (uint32_t node = farmLeaves.takeDue(millis())) {
+        // Sem a nossa chave pública ela não lê o pedido, e o próximo anúncio pode demorar horas.
+        if (nodeInfoModule)
+            nodeInfoModule->sendOurNodeInfo(node, false, channels.getPrimaryIndex(), true);
         sendFarmLeave(node, LEAVE_REQUEST, 0);
+    }
 }
 
 bool IrrigationModule::sendFarmLeave(uint32_t node, uint8_t kind, uint32_t nonce)
@@ -4518,6 +4663,138 @@ void IrrigationModule::handleFarmLeave(const meshtastic_MeshPacket &mp)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Nome da estação: pode mudar no painel do gateway ou no portal dela. Quem mudou reenvia até o outro lado confirmar.
+// ---------------------------------------------------------------------------
+const char *IrrigationModule::ownName() const
+{
+    return farmName[0] ? farmName : owner.short_name;
+}
+
+size_t IrrigationModule::ownNameCap() const
+{
+    return (IrrigationRole)settings.role == IrrigationRole::GATEWAY ? sizeof(farmName) : sizeof(StationEntry::name);
+}
+
+bool IrrigationModule::setOwnName(const char *name)
+{
+    if (factoryResetDone || restartSeq.active())
+        return false; // desfaria o reset
+    char next[sizeof(farmName)] = {0};
+    memcpy(next, name, utf8Fit(name, strlen(name), ownNameCap() - 1));
+    if (memcmp(next, farmName, sizeof(next)) == 0)
+        return true;
+    if (!flashWriter.save(GW_FARM_PATH, GW_FARM_TMP, next, sizeof(next)))
+        return false;
+    memcpy(farmName, next, sizeof(farmName));
+    return true;
+}
+
+bool IrrigationModule::portalSetName(const char *name)
+{
+    if (!setOwnName(name))
+        return false;
+    if ((IrrigationRole)settings.role == IrrigationRole::ESTACAO)
+        queueName(settings.boundGateway, 0);
+    return true;
+}
+
+void IrrigationModule::queueName(uint32_t node, uint32_t delayMs)
+{
+    if (!node)
+        return;
+    dropName(node);
+    for (auto &s : nameSends)
+        if (!s.node) {
+            s = {node, (uint32_t)millis() + delayMs, 0};
+            return;
+        }
+}
+
+void IrrigationModule::dropName(uint32_t node)
+{
+    for (auto &s : nameSends)
+        if (s.node == node)
+            s = {};
+}
+
+void IrrigationModule::nameTick()
+{
+    constexpr uint8_t MAX_TRIES = 10; // com o intervalo dobrando de 30 s até 1 h, cerca de 4 h
+    for (auto &s : nameSends) {
+        if (!s.node || (int32_t)(millis() - s.dueMs) < 0)
+            continue;
+        if (s.tries >= MAX_TRIES) {
+            LOG_WARN("Irrigation: name not confirmed by 0x%08x, giving up", s.node);
+            s = {};
+            continue;
+        }
+        sendName(s.node, NAME_SET);
+        const uint32_t waitMs = 30000UL << s.tries++;
+        s.dueMs = millis() + (waitMs < 3600000UL ? waitMs : 3600000UL);
+        return; // um por volta: não enche a fila do rádio
+    }
+}
+
+bool IrrigationModule::sendName(uint32_t node, uint8_t kind)
+{
+    StationName m = {};
+    m.kind = kind;
+    const char *name = farmName;
+    if ((IrrigationRole)settings.role == IrrigationRole::GATEWAY) {
+        const StationEntry *e = gateway.stations.byNode(node);
+        name = e ? e->name : "";
+    }
+    memcpy(m.name, name, utf8Fit(name, strlen(name), sizeof(m.name) - 1));
+    if (!m.name[0]) {
+        dropName(node);
+        return false;
+    }
+    meshtastic_MeshPacket *p = newPacket(node);
+    if (!p)
+        return false;
+    p->decoded.payload.size =
+        (uint16_t)encodeStationName(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), ++txSeq, m);
+    if (!p->decoded.payload.size) {
+        packetPool.release(p);
+        return false;
+    }
+    return txPacket(p);
+}
+
+void IrrigationModule::handleStationName(const meshtastic_MeshPacket &mp, const Header &h)
+{
+    if (!isToUs(&mp))
+        return;
+    const bool atGateway = (IrrigationRole)settings.role == IrrigationRole::GATEWAY;
+    StationEntry *e = atGateway ? gateway.stations.mutableByNode(mp.from) : nullptr;
+    const bool atStation = (IrrigationRole)settings.role == IrrigationRole::ESTACAO && settings.boundGateway != 0 &&
+                           mp.from == settings.boundGateway;
+    StationName m;
+    if (!(e || atStation) || !seqTable.checkAndUpdate(mp.from, h.seq) ||
+        !decodeStationName(mp.decoded.payload.bytes, mp.decoded.payload.size, m))
+        return;
+    if (m.kind == NAME_DONE) {
+        if (strcmp(m.name, e ? e->name : farmName) == 0) // senão confirma um nome já trocado: continua a enviar
+            dropName(mp.from);
+        return;
+    }
+    if (e) {
+        for (const auto &s : nameSends)
+            if (s.node == mp.from)
+                return; // mudou nos dois lados: vale o do gateway, que já está a caminho
+        if (strcmp(e->name, m.name) != 0) {
+            memcpy(e->name, m.name, sizeof(e->name));
+            saveGatewayState();
+        }
+    } else {
+        if (!setOwnName(m.name))
+            return; // sem confirmação, o gateway repete
+        dropName(mp.from);
+    }
+    sendName(mp.from, NAME_DONE);
+}
+
 bool IrrigationModule::gwStationPulse(const IrrigationWeb::StationPulseReq &r)
 {
     const StationEntry *e = gateway.stations.byNode(r.node);
@@ -4544,7 +4821,7 @@ bool IrrigationModule::gwStationPulse(const IrrigationWeb::StationPulseReq &r)
 void IrrigationModule::portalFillNodeState(IrrigationWeb::NodeStateCtx &out) const
 {
     out.role = settings.role;
-    out.name = owner.short_name; // extern meshtastic_User& (mesmo uso de handlePairAnnounce)
+    out.name = ownName();
     out.boundGateway = settings.boundGateway;
     out.configEpoch = settings.configEpoch;
     out.safeMode = safeMode;
@@ -4633,15 +4910,12 @@ bool IrrigationModule::portalProvision(const IrrigationWeb::ProvisionReq &r)
         }
         // Com a chave de fábrica o canal mantém o nome: ele define o hash e a frequência, e as estações novas esperam no
         // canal de fábrica. O nome da fazenda é só o rótulo do painel.
-        if (r.hasFarmName) {
-            memcpy(farmName, r.farmName, sizeof(farmName));
-            if (!flashWriter.save(GW_FARM_PATH, GW_FARM_TMP, farmName, sizeof(farmName)))
-                LOG_WARN("Irrigation: farm name not saved");
-        }
         channels.setChannel(ch);
         channels.onConfigChanged();
         service->reloadConfig(SEGMENT_CHANNELS);
     }
+    if (r.hasFarmName && !setOwnName(r.farmName))
+        LOG_WARN("Irrigation: name not saved");
     if (!saveIrrigationSettings(settings)) {
         LOG_ERROR("Irrigation: provision failed to persist");
         return false;
@@ -4822,6 +5096,7 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
         if (!t->groups.byId(id))
             gateway.groupEngine.forget(id);
     gateway.zones = t->zones;
+    gateway.usage.keepOnly(gateway.zones);
     gateway.scheduler = t->programs;
     gateway.interlocks = t->interlocks;
     gateway.groups = t->groups;
@@ -4852,6 +5127,7 @@ bool IrrigationModule::gwImportTables(const char *json, size_t len, char *resp, 
     for (uint8_t i = 0; i < inputs.n; i++) // estação que este gateway não conhece fica de fora da contagem
         c.n[IrrigationWeb::SEC_ENTRADAS] += gwPushStationInputConfig(inputs.e[i].node, inputs.e[i].modes, inputs.e[i].activeLow);
     gwRefreshFallbackRoutes(true);
+    gwSyncLevelInputs();
     // §8.9: audita importação de configuração — CONFIG_EPOCH é a ação existente mais próxima
     // de "substituição em bloco das tabelas de config via painel".
     auditEvent(AuditOrigin::PAINEL, AuditAction::CONFIG_EPOCH, 0, ok ? AuditResult::OK : AuditResult::NACK);
@@ -5217,6 +5493,7 @@ void IrrigationModule::gwAutomationTick()
 
     // --- Controle de nível por boia (enchimento) — após intertravamentos ---
     gwLevelTick(millis());
+    gwUsageTick(millis());
 
     // --- Scheduler (programa/cronograma) ---
     // RTC-OPTIONAL: se não há RTC válido, idle com LOG_WARN 1×/h.
@@ -5800,6 +6077,8 @@ void IrrigationModule::handleGwHeartbeat(const meshtastic_MeshPacket &mp, const 
     tel.digitalInActiveLow = hb.digitalInActiveLow;
     for (uint8_t i = 0; i < hb.inputCount && i < IrrigationProto::HB_MAX_INPUTS; i++)
         tel.digitalInMode[i] = hb.digitalInMode[i];
+    tel.inputKnown = hb.inputKnown;
+    tel.inputActive = hb.inputActive;
     gateway.telemetry.update(tel);
     gwObserveOutputs(tel);
 
@@ -5848,6 +6127,7 @@ void IrrigationModule::handleGwSetConfig(const meshtastic_MeshPacket &mp, const 
         saveGatewayState(); // persiste após mutação (decisão §5)
         gwRebuildLocalInterlocks(); // Fase 6b Task 14c: re-injeta regras locais após adoptConfig sobrescrever o blob
         gwRefreshFallbackRoutes(true); // idem as rotas P2P (o nó de serviço as grava vazias)
+        gwSyncLevelInputs();
 
         Alert a;
         a.type = AlertType::CONFIG_ADOPTED;
@@ -6022,6 +6302,22 @@ static bool reportedOpen(const StationTelemetry &tel, const Zone &z)
 }
 
 ZoneLive IrrigationModule::gwZoneLive(const Zone &z) const
+{
+    ZoneLive live = gwOutputLive(z);
+    if (!live.open)
+        return live;
+    // Num grupo, a saída leva folgas para fechar na ordem certa se o gateway sumir: mostra o que foi pedido.
+    const HydraulicGroup *pumpOf = gwGroupOfPump(z.id);
+    const HydraulicGroup *g = pumpOf ? pumpOf : gateway.groups.byZone(z.id);
+    if (g && gateway.groupEngine.busy(g->id)) {
+        const uint32_t left = gateway.groupEngine.wishLeftS(g->id, pumpOf ? 0 : z.id, millis());
+        if (live.remainS == 0 || left < live.remainS)
+            live.remainS = left;
+    }
+    return live;
+}
+
+ZoneLive IrrigationModule::gwOutputLive(const Zone &z) const
 {
     if (isLocalTarget(z.node, nodeDB->getNodeNum())) {
         if (z.tipo == 1)
@@ -6430,6 +6726,52 @@ void IrrigationModule::gwPushStationBtnConfig(const RemoteAssoc &a)
 // UI-Task 2: upsert/delete de entrada de acionamento.
 // ---------------------------------------------------------------------------
 
+// Modos desejados das entradas de um nó. false = estação sem configuração adotada.
+bool IrrigationModule::gwInputModes(uint32_t node, uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN], uint8_t &activeLow) const
+{
+    IrrigationSettings remote;
+    const IrrigationSettings *cfg = &settings;
+    if (node != nodeDB->getNodeNum()) {
+        const StationEntry *e = gateway.stations.byNode(node);
+        if (!e || e->desiredEpoch == 0 || !migrateIrrigationSettings(e->blob, sizeof(e->blob), remote))
+            return false;
+        cfg = &remote;
+    }
+    for (uint8_t k = 0; k < IrrigationSettings::MAX_DIGITAL_IN; k++)
+        modes[k] = (uint8_t)cfg->digitalInMode[k];
+    activeLow = cfg->digitalInActiveLow;
+    return true;
+}
+
+void IrrigationModule::gwSyncLevelInputs()
+{
+    for (size_t s = 0; s <= gateway.stations.count(); s++) {
+        const StationEntry *e = s ? gateway.stations.nodeAt(s - 1) : nullptr;
+        const uint32_t node = s ? (e ? e->node : 0) : nodeDB->getNodeNum();
+        uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN], activeLow = 0;
+        if (!node || !gwInputModes(node, modes, activeLow))
+            continue;
+        bool changed = false;
+        for (uint8_t i = 0; i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
+            bool used = false;
+            for (size_t k = 0; k < gateway.levels.count(); k++) {
+                const LevelRule *r = gateway.levels.ruleAt(k);
+                used |= r->sensorNode == node && r->sensorIdx == LEVEL_INPUT_BASE + i;
+            }
+            const uint8_t from = (uint8_t)(used ? InputMode::OFF : InputMode::REPORT);
+            const uint8_t to = (uint8_t)(used ? InputMode::REPORT : InputMode::OFF);
+            if (modes[i] == from) {
+                modes[i] = to;
+                if (used)
+                    activeLow |= (uint8_t)(1u << i); // ativa = contato fechado, com o pull-up
+                changed = true;
+            }
+        }
+        if (changed)
+            gwPushStationInputConfig(node, modes, activeLow);
+    }
+}
+
 bool IrrigationModule::gwApplyAcionamentoEntrada(uint32_t node, uint8_t i, uint8_t mode,
                                                  bool invertido, uint8_t targetZoneId)
 {
@@ -6439,24 +6781,10 @@ bool IrrigationModule::gwApplyAcionamentoEntrada(uint32_t node, uint8_t i, uint8
     // Lê os modos atuais do nó-alvo para fazer upsert apenas da entrada i.
     uint8_t modes[IrrigationSettings::MAX_DIGITAL_IN] = {0};
     uint8_t activeLow = 0;
-
-    if (node == nodeDB->getNodeNum()) {
-        // Nó local: lê de settings em memória.
-        for (uint8_t k = 0; k < IrrigationSettings::MAX_DIGITAL_IN; k++)
-            modes[k] = (uint8_t)settings.digitalInMode[k];
-        activeLow = settings.digitalInActiveLow;
-    } else {
-        // Estação remota: extrai do blob desejado.
-        const StationEntry *e = gateway.stations.byNode(node);
-        if (!e || e->desiredEpoch == 0)
-            return false; // estacao nao configurada
-        IrrigationSettings cfg;
-        if (!migrateIrrigationSettings(e->blob, sizeof(e->blob), cfg))
-            return false;
-        for (uint8_t k = 0; k < IrrigationSettings::MAX_DIGITAL_IN; k++)
-            modes[k] = (uint8_t)cfg.digitalInMode[k];
-        activeLow = cfg.digitalInActiveLow;
-    }
+    if (!gwInputModes(node, modes, activeLow))
+        return false;
+    if (modes[i] == (uint8_t)InputMode::REPORT)
+        return false; // é a boia de uma regra de nível: apague ou mude a regra
 
     // Aplica a mudanca na entrada i.
     modes[i] = mode;

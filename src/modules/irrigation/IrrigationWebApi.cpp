@@ -1225,6 +1225,34 @@ size_t buildLevelControls(const LevelControlTable &tbl, char *buf, size_t cap)
     return w.done();
 }
 
+size_t buildUsage(const ZoneTable &zones, const ZoneUsage &usage, char *buf, size_t cap)
+{
+    JsonWriter w(buf, cap);
+    w.beginArray();
+    for (size_t i = 0; i < ZoneTable::MAX; i++) {
+        const Zone *z = zones.zoneAt(i);
+        if (!z || !z->id)
+            continue;
+        const ZoneUse *known = usage.byId(z->id);
+        const ZoneUse u = known ? *known : ZoneUse{};
+        w.beginObject();
+        w.keyNum("id", z->id);
+        w.keyNum("totalS", u.totalS);
+        w.keyNum("partidas", u.starts);
+        w.keyNum("parcialS", u.partS);
+        w.keyNum("parcialPartidas", u.partStarts);
+        w.keyNum("desde", u.sinceSecs);
+        w.key("dias");
+        w.beginArray();
+        for (uint32_t d : u.days)
+            w.num(d);
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+    return w.done();
+}
+
 ParseResult parseLevelUpsert(const char *json, size_t len, LevelRule &out)
 {
     ParseResult r;
@@ -1245,8 +1273,8 @@ ParseResult parseLevelUpsert(const char *json, size_t len, LevelRule &out)
     rd.getInt("staleTimeoutS", stale);
     rd.getText("mensagem", msg, sizeof(msg));
 
-    if (sidx < 0 || sidx > 3)
-        r.fail("sensorIdx invalido (0..3)");
+    if (sidx < 0 || sidx >= LEVEL_SOURCES)
+        r.fail("sensorIdx invalido (0..7)");
     if (node == 0)
         r.fail("sensorNode ausente");
     if (target < 1 || target > 255)
@@ -1421,7 +1449,7 @@ bool inputModeCb(void *v, Slice elem)
 {
     auto *x = static_cast<InputModesCtx *>(v);
     x->ok =
-        x->n < IrrigationSettings::MAX_DIGITAL_IN && elem.n == 1 && *elem.p >= '0' && *elem.p <= '0' + (int)InputMode::EDGE_CLOSE;
+        x->n < IrrigationSettings::MAX_DIGITAL_IN && elem.n == 1 && *elem.p >= '0' && *elem.p <= '0' + (int)InputMode::REPORT;
     if (x->ok)
         x->e.modes[x->n++] = (uint8_t)(*elem.p - '0');
     return x->ok;
@@ -2279,7 +2307,7 @@ ParseResult parseAcionamentoEntradaDelete(const char *json, size_t len, uint32_t
 // Emite o array "inputs" de um nó, a partir de inputCount entradas com os modos/polaridade
 // fornecidos. liveActive != nullptr => usa para o nó local; nullptr => usa false (estações).
 static void emitInputsArray(JsonWriter &w, uint32_t node, uint8_t inputCount, const uint8_t *modes,
-                            uint8_t activeLowMask, const bool *liveActive,
+                            uint8_t activeLowMask, const bool *liveActive, uint8_t known, uint8_t reported,
                             const RemoteButtonTable &remoteButtons, const ZoneTable &zones)
 {
     const RemoteAssoc *found[RemoteButtonTable::MAX];
@@ -2288,17 +2316,19 @@ static void emitInputsArray(JsonWriter &w, uint32_t node, uint8_t inputCount, co
     for (uint8_t i = 0; i < inputCount && i < IrrigationSettings::MAX_DIGITAL_IN; i++) {
         uint8_t mode = modes[i];
         bool invertido = (activeLowMask >> i) & 1;
-        bool active = liveActive ? liveActive[i] : false;
+        const bool live = liveActive || ((known >> i) & 1);
+        bool active = liveActive ? liveActive[i] : live && ((reported >> i) & 1);
         // Zona-alvo: primeira associação cujo gatilho bate (node, i)
         size_t nf = remoteButtons.findByTrigger(node, i, found, RemoteButtonTable::MAX);
         uint8_t targetZoneId = (nf > 0) ? found[0]->targetZoneId : 0;
         const Zone *z = (targetZoneId != 0) ? zones.byId(targetZoneId) : nullptr;
         // driving = entrada habilitada e ativa (pressionada/assertida)
-        bool driving = (mode != (uint8_t)InputMode::OFF) && active;
+        bool driving = mode != (uint8_t)InputMode::OFF && mode != (uint8_t)InputMode::REPORT && active;
         w.beginObject();
         w.keyNum("i", i);
         w.keyNum("mode", mode);
         w.keyBool("invertido", invertido);
+        w.keyBool("live", live); // false = a estação não informa o estado desta entrada
         w.keyBool("active", active);
         w.keyNum("targetZoneId", targetZoneId);
         w.keyStr("zoneName", z ? z->name : "");
@@ -2336,7 +2366,7 @@ void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, co
         w.keyStr("name", selfName ? selfName : "");
         w.keyBool("isSelf", true);
         emitInputsArray(w, selfNode, IrrigationSettings::MAX_DIGITAL_IN, selfModes,
-                        settings.digitalInActiveLow, liveActive, remoteButtons, zones);
+                        settings.digitalInActiveLow, liveActive, 0, 0, remoteButtons, zones);
         w.endObject();
     }
 
@@ -2351,7 +2381,7 @@ void writeAcionamento(JsonWriter &w, uint32_t selfNode, const char *selfName, co
         w.keyStr("name", "");
         w.keyBool("isSelf", false);
         emitInputsArray(w, t->node, t->inputCount, t->digitalInMode,
-                        t->digitalInActiveLow, nullptr /*sem live p/ estação*/,
+                        t->digitalInActiveLow, nullptr, t->inputKnown, t->inputActive,
                         remoteButtons, zones);
         w.endObject();
     }

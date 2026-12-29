@@ -141,6 +141,8 @@ size_t encodeHeartbeat(uint8_t *buf, size_t len, uint32_t seq, const Heartbeat &
         w.u8(icnt);
         for (uint8_t i = 0; i < icnt; i++)
             w.u8(m.digitalInMode[i]);
+        w.u8(m.inputKnown);
+        w.u8(m.inputActive);
     }
     return w.ok ? w.pos : 0;
 }
@@ -207,6 +209,7 @@ bool decodeHeartbeat(const uint8_t *buf, size_t len, Heartbeat &out)
     out.digitalInActiveLow = 0;
     for (uint8_t i = 0; i < HB_MAX_INPUTS; i++)
         out.digitalInMode[i] = 0;
+    out.inputKnown = out.inputActive = 0;
     if (r.pos >= len)
         return true;
     uint8_t cnt = r.u8();
@@ -230,6 +233,10 @@ bool decodeHeartbeat(const uint8_t *buf, size_t len, Heartbeat &out)
     for (uint8_t i = 0; i < icnt; i++)
         out.digitalInMode[i] = r.u8();
     out.inputCount = r.ok ? icnt : 0;
+    if (!r.ok || r.pos >= len) // firmware anterior não manda o estado
+        return r.ok;
+    out.inputKnown = r.u8();
+    out.inputActive = r.u8();
     return r.ok;
 }
 
@@ -423,6 +430,32 @@ bool decodeFarmLeave(const uint8_t *buf, size_t len, FarmLeave &out)
     out.kind = r.u8();
     out.nonce = r.u32();
     return r.ok && out.kind <= LEAVE_DONE;
+}
+
+size_t encodeStationName(uint8_t *buf, size_t len, uint32_t seq, const StationName &m)
+{
+    const size_t n = strnlen(m.name, sizeof(m.name));
+    if (n == 0 || n >= sizeof(m.name))
+        return 0;
+    Writer w{buf, len};
+    writeHeader(w, MSG_STATION_NAME, seq);
+    w.u8(m.kind);
+    w.u8((uint8_t)n);
+    for (size_t i = 0; w.ok && i < n; i++)
+        w.u8((uint8_t)m.name[i]);
+    return w.ok ? w.pos : 0;
+}
+
+bool decodeStationName(const uint8_t *buf, size_t len, StationName &out)
+{
+    Reader r = bodyReader(buf, len);
+    out.kind = r.u8();
+    const uint8_t n = r.u8();
+    if (!r.ok || out.kind > NAME_DONE || n == 0 || n >= sizeof(out.name) || r.pos + n > len)
+        return false;
+    memcpy(out.name, buf + r.pos, n);
+    out.name[n] = '\0';
+    return strlen(out.name) == n;
 }
 
 size_t encodeCmdMaint(uint8_t *buf, size_t len, uint32_t seq, const CmdMaint &m)

@@ -7,6 +7,7 @@
 #include "modules/irrigation/IrrigationModule.h"
 #include "modules/irrigation/IrrigationSettings.h" // migrateIrrigationSettings (hStations lê o blob)
 #include "modules/irrigation/IrrigationWebApi.h"
+#include "modules/irrigation/PortalApi.h"
 
 #include <Arduino.h> // millis()
 #include <cstdlib>   // atoi
@@ -421,11 +422,9 @@ static void hCommand(ApiExchange &x)
         return;
     }
     if (!irrigationModule->gwRunCommand(cmd)) {
-        sendJson(x,
-                 "{\"errors\":[\"comando recusado: zona ou saída inexistente, bateria baixa, intertravamento ativo, limite de "
-                 "zonas abertas "
-                 "atingido ou rádio indisponível\"]}",
-                 400);
+        char why[128];
+        irrigationModule->gwRefusalText(cmd, why, sizeof(why));
+        sendError(x, why);
         return;
     }
     sendJson(x, "{\"ok\":true}");
@@ -559,6 +558,27 @@ static void hSensorsName(ApiExchange &x)
     }
     if (!irrigationModule->gwApplySensorName(node, idx, name)) {
         sendJson(x, "{\"errors\":[\"tabela de nomes cheia\"]}", 400);
+        return;
+    }
+    sendJson(x, "{\"ok\":true}");
+}
+
+// POST /api/gateway/farm-name — nome da fazenda
+static void hFarmName(ApiExchange &x)
+{
+    if (!gwReady()) {
+        x.status(404);
+        return;
+    }
+    char body[128], name[24];
+    size_t nb = x.readBody(body, sizeof(body));
+    ParseResult pr = parseOwnName(body, nb, name, sizeof(name));
+    if (!pr.ok) {
+        sendParseErrors(x, pr);
+        return;
+    }
+    if (!irrigationModule->setOwnName(name)) {
+        sendError(x, "o nome não foi gravado");
         return;
     }
     sendJson(x, "{\"ok\":true}");
@@ -745,6 +765,35 @@ static void hGroupsCommand(ApiExchange &x)
 // ---------------------------------------------------------------------------
 // Fase 8b (Task 7): controle de nível por boia
 // ---------------------------------------------------------------------------
+
+// GET /api/gateway/usage — horas e partidas de cada zona
+static void hUsage(ApiExchange &x)
+{
+    if (!gwReady()) {
+        x.status(404);
+        return;
+    }
+    sendBuilt(x, [](char *b, size_t cap) {
+        return buildUsage(irrigationModule->gwState().zones, irrigationModule->gwState().usage, b, cap);
+    });
+}
+
+// POST /api/gateway/usage/reset {id} — zera a parcial; o total fica
+static void hUsageReset(ApiExchange &x)
+{
+    if (!gwReady()) {
+        x.status(404);
+        return;
+    }
+    char body[64];
+    size_t nb = x.readBody(body, sizeof(body));
+    int64_t id = 0;
+    if (!JsonReader(body, nb).getInt("id", id) || id < 1 || id > 255 || !irrigationModule->gwResetUsage((uint8_t)id)) {
+        sendJson(x, "{\"errors\":[\"zona sem horas contadas\"]}", 400);
+        return;
+    }
+    sendJson(x, "{\"ok\":true}");
+}
 
 // GET /api/gateway/levels — lista de regras de controle de nível
 static void hLevelsGet(ApiExchange &x)
@@ -1004,7 +1053,7 @@ static void hWeatherGet(ApiExchange &x)
     c.cache    = &irrigationModule->gwWeatherCache();
     c.nowEpoch = irrigationModule->gwLocalSecs();
     c.staUp    = irrigationModule->gwStaConnected();
-    c.location = irrigationModule->gwNodeLabel();
+    c.location = irrigationModule->gwFarmName();
     sendBuilt(x, [&](char *b, size_t cap) { return buildWeatherStatus(c, b, cap); });
 }
 
@@ -1087,7 +1136,7 @@ static void hAcionamento(ApiExchange &x)
         liveActive[i] = irrigationModule->gwInputActive(i);
 
     sendStreamed(x, [&](JsonWriter &w) { // 16 estações com 4 entradas cada passam de 8 KB
-        writeAcionamento(w, irrigationModule->gwSelfNode(), irrigationModule->gwNodeLabel(), g.zones, g.remoteButtons,
+        writeAcionamento(w, irrigationModule->gwSelfNode(), "Gateway", g.zones, g.remoteButtons,
                          irrigationModule->getSettings(), g.stations, g.telemetry, liveActive);
     });
 }
@@ -1124,7 +1173,7 @@ static void hAcionamentoEntradaPost(ApiExchange &x)
     }
     if (!irrigationModule->gwApplyAcionamentoEntrada(r.node, r.i, r.mode, r.invertido, r.targetZoneId)) {
         sendJson(x,
-                 "{\"ok\":false,\"errors\":[\"não salvo: tabela de botões cheia (8), estação desconhecida ou que ainda "
+                 "{\"ok\":false,\"errors\":[\"não salvo: tabela de botões cheia (8), entrada usada por uma regra de nível, estação desconhecida ou que ainda "
                  "não enviou a configuração dela\"]}",
                  400);
         return;
@@ -1255,6 +1304,7 @@ const Route ROUTES[] = {
     ROUTE("interlocks/delete", POST, hInterlocksDelete),
     ROUTE("sensors", GET, hSensorsGet),
     ROUTE("sensors/name", POST, hSensorsName),
+    ROUTE("farm-name", POST, hFarmName),
     ROUTE("audit", GET, hAudit),
     ROUTE("maint", POST, hMaint),
     ROUTE("system/ble-window", POST, hBleWindow),
@@ -1264,6 +1314,8 @@ const Route ROUTES[] = {
     ROUTE("groups/delete", POST, hGroupsDelete),
     ROUTE("groups/command", POST, hGroupsCommand),
     ROUTE("levels", GET, hLevelsGet),
+    ROUTE("usage", GET, hUsage),
+    ROUTE("usage/reset", POST, hUsageReset),
     ROUTE("levels", POST, hLevelsPost),
     ROUTE("levels/delete", POST, hLevelsDelete),
     ROUTE("remote", GET, hRemote),

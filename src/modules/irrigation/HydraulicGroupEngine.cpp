@@ -516,6 +516,21 @@ bool HydraulicGroupEngine::wants(uint8_t groupId, uint8_t zoneId) const
     return false;
 }
 
+uint32_t HydraulicGroupEngine::wishLeftS(uint8_t groupId, uint8_t zoneId, uint32_t nowMs) const
+{
+    if (groupId < 1 || groupId > MAX_GROUPS)
+        return 0;
+    uint32_t most = 0;
+    for (const auto &z : rt[groupId - 1].zones) {
+        if (!z.zoneId || !z.wanted || (zoneId ? z.zoneId != zoneId : !z.sent))
+            continue;
+        const int32_t left = z.sent && !z.restamp ? msLeft(z.wishEndMs, nowMs) : (int32_t)(z.wantDurS * 1000u);
+        if (left > 0 && ((uint32_t)left + 999) / 1000 > most)
+            most = ((uint32_t)left + 999) / 1000;
+    }
+    return most;
+}
+
 uint8_t HydraulicGroupEngine::currentZone(uint8_t groupId) const
 {
     if (groupId < 1 || groupId > MAX_GROUPS)

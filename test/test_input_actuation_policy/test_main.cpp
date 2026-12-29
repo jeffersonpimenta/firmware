@@ -173,10 +173,30 @@ static void test_edge_modes_take_the_first_level_as_reference()
     }
 }
 
+// The input of a float drives nothing by itself, and has no reading until the contact is stable.
+static void test_report_only_reads()
+{
+    InputActuationPolicy p;
+    p.configure(InputMode::REPORT, true);
+    TEST_ASSERT_FALSE(p.known());
+    p.update(false, 1000);
+    p.update(false, 1150);
+    TEST_ASSERT_FALSE(p.known());
+    p.update(false, 1200);
+    TEST_ASSERT_TRUE(p.known());
+    TEST_ASSERT_TRUE(p.active()); // closed contact
+    TEST_ASSERT_EQUAL(Intent::NONE, settle(p, true, 2000, 100)); // a wave
+    TEST_ASSERT_EQUAL(Intent::NONE, settle(p, false, 2125, 300));
+    TEST_ASSERT_TRUE(p.active());
+    TEST_ASSERT_EQUAL(Intent::NONE, settle(p, true, 3000, 300));
+    TEST_ASSERT_FALSE(p.active());
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_report_only_reads);
     RUN_TEST(test_edge_modes_take_the_first_level_as_reference);
     RUN_TEST(test_disabled_never_fires);
     RUN_TEST(test_follow_rise_open_fall_close);

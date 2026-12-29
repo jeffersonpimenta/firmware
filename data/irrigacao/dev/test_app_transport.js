@@ -278,7 +278,7 @@ async function run() {
   net = setup();
   net.up();
   net.summary();
-  for (const [m, r, b] of [['GET', '/export'], ['POST', '/stations/delete', {}], ['POST', '/stations/config', {}], ['POST', '/time', {}], ['GET', '/mqtt'], ['POST', '/import', {}], ['POST', '/command', { kind: 'approve_pairing' }]]) {
+  for (const [m, r, b] of [['GET', '/export'], ['POST', '/stations/delete', {}], ['POST', '/stations/config', {}], ['POST', '/time', {}], ['GET', '/mqtt'], ['POST', '/import', {}]]) {
     const a = await net.link.call(m, r, b, abortAfter(1000));
     t(a.status === 403 && /painel da fazenda/.test(a.body.errors[0]), `${m} ${r}: só no painel`);
   }

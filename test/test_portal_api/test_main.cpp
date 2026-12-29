@@ -638,9 +638,23 @@ static void test_parseProvision_long_farm_name_is_cut_between_characters()
     TEST_ASSERT_EQUAL_STRING("Fazenda Nossa Senhora S", p.farmName); // 23 bytes, and the next character does not fit
 }
 
+static void test_parseOwnName_limitsAndRejects()
+{
+    char name[16];
+    const char *ok = "{\"nome\":\"Horta S\u00e3o\"}";
+    TEST_ASSERT_TRUE(parseOwnName(ok, strlen(ok), name, sizeof(name)).ok);
+    TEST_ASSERT_EQUAL_STRING("Horta S\u00e3o", name);
+    const char *longName = "{\"nome\":\"12345678901234\u00e3\"}"; // the accent does not fit whole
+    TEST_ASSERT_TRUE(parseOwnName(longName, strlen(longName), name, sizeof(name)).ok);
+    TEST_ASSERT_EQUAL_STRING("12345678901234", name);
+    for (const char *bad : {"{}", "{\"nome\":\"\"}"})
+        TEST_ASSERT_FALSE_MESSAGE(parseOwnName(bad, strlen(bad), name, sizeof(name)).ok, bad);
+}
+
 void setup()
 {
     UNITY_BEGIN();
+    RUN_TEST(test_parseOwnName_limitsAndRejects);
     RUN_TEST(test_buildNodeState_json);
     RUN_TEST(test_buildNodeState_truncationReturnsZero);
     RUN_TEST(test_parsePulse_valid);

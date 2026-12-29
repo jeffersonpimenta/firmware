@@ -46,6 +46,28 @@ static void tickNone(HydraulicGroupEngine &e, const HydraulicGroupTable &t, cons
     TEST_ASSERT_EQUAL_UINT32(0, e.tick(t, z, ms, out, 4));
 }
 
+// The outputs carry spare time to close in order without the gateway; people see what they asked for.
+static void test_time_left_is_what_was_asked()
+{
+    ZoneTable z; seedZones(z);
+    HydraulicGroupTable t; t.upsert(grp());
+    HydraulicGroupEngine e; e.reset();
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(1, 1, 1000));
+    e.setDesired(1, 1, true, 300);
+    TEST_ASSERT_EQUAL_UINT32(300, e.wishLeftS(1, 1, 1000)); // not sent yet
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(1, 0, 1000));
+    tick1(e, t, z, 1000);
+    e.noteSent(NODE, 1, 1, 501);
+    e.onAck(NODE, 501);
+    TEST_ASSERT_UINT32_WITHIN(1, 200, e.wishLeftS(1, 1, 101000));
+    TEST_ASSERT_UINT32_WITHIN(1, 200, e.wishLeftS(1, 0, 101000)); // the pump
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(1, 2, 101000));
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(1, 1, 302000)); // finishing
+    e.setDesired(1, 1, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(1, 1, 101000));
+    TEST_ASSERT_EQUAL_UINT32(0, e.wishLeftS(9, 1, 101000));
+}
+
 static void test_happy_path_min1()
 {
     ZoneTable z; seedZones(z);
@@ -1509,6 +1531,7 @@ void setup()
     RUN_TEST(test_level_rule_renewals_keep_one_run);
     RUN_TEST(test_full_two_hours);
     RUN_TEST(test_zero_duration_opens_nothing);
+    RUN_TEST(test_time_left_is_what_was_asked);
     RUN_TEST(test_program_steps_share_one_pump_start);
     RUN_TEST(test_deferred_open_keeps_its_duration);
     RUN_TEST(test_valve_lost_mid_run_resumes_with_the_rest);

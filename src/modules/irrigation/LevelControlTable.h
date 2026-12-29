@@ -3,10 +3,14 @@
 #include <stdint.h>
 
 // Regra de controle de nível (§ enchimento por boia). Avaliada no gateway.
+// sensorIdx: 0..3 = sensor digital; daqui para cima, entrada digital (DIN) sensorIdx - LEVEL_INPUT_BASE.
+constexpr uint8_t LEVEL_INPUT_BASE = 4;
+constexpr uint8_t LEVEL_SOURCES = 8;
+
 struct LevelRule {
     uint8_t  id = 0;                  // 0 = slot vazio
     uint32_t sensorNode = 0;          // estação dona da boia
-    uint8_t  sensorIdx = 0;           // 0..3
+    uint8_t  sensorIdx = 0;           // 0..LEVEL_SOURCES-1
     bool     ligaQuandoAtivo = true;  // liga quando o sensor está ATIVO (= nível baixo)
     uint8_t  targetZoneId = 0;        // bomba/motor (zona de grupo OU GPO avulso)
     uint16_t minOnS = 30;             // tempo mínimo ligado (anti-chatter)

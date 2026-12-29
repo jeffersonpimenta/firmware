@@ -316,6 +316,26 @@ static void hCoordsSet(HTTPRequest *req, HTTPResponse *res)
     sendJson(res, "{\"ok\":true}");
 }
 
+static void hName(HTTPRequest *req, HTTPResponse *res)
+{
+    if (!irrigationModule) {
+        res->setStatusCode(404);
+        return;
+    }
+    char body[128], name[24];
+    size_t nb = readBody(req, body, sizeof(body));
+    ParseResult pr = parseOwnName(body, nb, name, irrigationModule->ownNameCap());
+    if (!pr.ok) {
+        sendParseErrors(res, pr);
+        return;
+    }
+    if (!irrigationModule->portalSetName(name)) {
+        sendJson(res, "{\"errors\":[\"o nome não foi gravado\"]}", 500);
+        return;
+    }
+    sendJson(res, "{\"ok\":true}");
+}
+
 static void hLink(HTTPRequest *req, HTTPResponse *res)
 {
     (void)req;
@@ -658,6 +678,7 @@ void registerIrrigationPortalHandlers(HTTPServer *server)
     server->registerNode(new ResourceNode("/api/node/gpo", "POST", &hGpo));
     server->registerNode(new ResourceNode("/api/node/coords", "GET", &hCoordsGet));
     server->registerNode(new ResourceNode("/api/node/coords", "POST", &hCoordsSet));
+    server->registerNode(new ResourceNode("/api/node/name", "POST", &hName));
     server->registerNode(new ResourceNode("/api/node/survey/start", "POST", &hSurveyStart));
     server->registerNode(new ResourceNode("/api/node/survey/stop", "POST", &hSurveyStop));
     server->registerNode(new ResourceNode("/api/node/link", "GET", &hLink));

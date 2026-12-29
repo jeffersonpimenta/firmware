@@ -72,8 +72,7 @@ void MqttGateway::accept(MqttLink::Message &m)
         MqttLink::freeMessage(m);
         return;
     }
-    const MqttPolicy::Verdict v =
-        gate.admit(r, m.cid, session, getValidTime(RTCQualityDevice, false), millis(), count);
+    const MqttPolicy::Verdict v = gate.admit(r, m.cid, session, getValidTime(RTCQualityDevice, false), millis(), count);
     if (v.status) {
         if (!v.silent)
             answerStatus(m.cid, r.id, v.status, v.duplicate);

@@ -806,6 +806,12 @@ window.fetch = async function (url, opts) {
   if (path.startsWith('/survey')) return mockResponse(STATE.survey);
   if (path.startsWith('/weather')) return mockResponse(mockWeatherStatus());
   if (path.startsWith('/levels')) return mockResponse(STATE.levels);
+  if (path.startsWith('/usage')) {
+    return mockResponse(STATE.zones.map((z) => {
+      const zeroed = (STATE.usageZero || {})[z.id];
+      return { id: z.id, totalS: z.id * 181500, partidas: z.id * 412, parcialS: zeroed ? 0 : z.id * 36900, parcialPartidas: zeroed ? 0 : z.id * 38, desde: zeroed || 0, dias: [2700, 5400, 0, 5400, 5400, 0, 1800] };
+    }));
+  }
   if (path.startsWith('/remote')) {
     // GET /remote — dedup por saída: um entry por targetZoneId (status) + lista de associações.
     const zoneMap = {};
@@ -852,8 +858,9 @@ window.fetch = async function (url, opts) {
         isSelf,
         inputs: inputs.sort((a, b) => a.i - b.i).map((inp) => ({
           i: inp.i,
-          mode: inp.mode,
+          mode: STATE.levels.some((l) => l.sensorNode === inp.node && l.sensorIdx === 4 + inp.i) ? 6 : inp.mode, // 6 = boia de uma regra de nível
           invertido: !!inp.invertido,
+          live: isSelf,
           active: !!inp.active,
           targetZoneId: inp.targetZoneId || 0,
           zoneName: inp.targetZoneId ? (zoneMap[inp.targetZoneId] || '') : '',
@@ -1182,6 +1189,10 @@ function handlePost(path, body) {
     const idx = STATE.levels.findIndex(l => l.id === body.id);
     if (idx >= 0) STATE.levels[idx] = body;
     else STATE.levels.push(body);
+    return mockResponse({ ok: true });
+  }
+  if (path === '/usage/reset') {
+    STATE.usageZero = { ...STATE.usageZero, [body.id]: Math.floor(Date.now() / 1000) };
     return mockResponse({ ok: true });
   }
   if (path === '/levels/delete') {

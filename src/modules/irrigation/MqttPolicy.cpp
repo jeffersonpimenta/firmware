@@ -151,7 +151,8 @@ bool copyNumber(const char *s, size_t n, uint32_t &out)
 }
 
 const char *const GETS[] = {"overview", "zones",       "programs", "groups", "groups/status", "stations", "sensors", "interlocks",
-                            "levels",   "acionamento", "remote",   "alerts", "audit",         "weather",  "time",    "survey"};
+                            "levels",   "acionamento", "remote",   "alerts", "audit",         "weather",  "time",    "survey",
+                            "usage"};
 const char *const POSTS[] = {"command",
                              "groups/command",
                              "remote/command",
@@ -176,7 +177,8 @@ const char *const POSTS[] = {"command",
                              "weather/rule",
                              "weather/rule/delete",
                              "weather/refresh",
-                             "timezone"};
+                             "timezone",
+                             "usage/reset"};
 
 template <size_t N> bool listed(const char *const (&list)[N], const char *route)
 {
@@ -286,7 +288,8 @@ bool allowed(const Request &r)
         // Mesma leitura que o handler fará, para os dois nunca discordarem do que é o comando.
         IrrigationWeb::WebCommand c;
         IrrigationWeb::parseCommand(r.body, r.bodyLen, c);
-        return c.kind != IrrigationWeb::CmdKind::APPROVE_PAIRING;
+        // Sem dizer a placa, a janela entregaria a chave da rede a quem chamasse primeiro.
+        return c.kind != IrrigationWeb::CmdKind::APPROVE_PAIRING || c.node != 0;
     }
     return true;
 }

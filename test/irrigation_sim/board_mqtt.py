@@ -121,7 +121,7 @@ class App:
         self.client.on_connect = lambda c, *_: c.subscribe(
             [(self.topic("gw/estado"), 1), (self.topic("gw/resumo"), 0), (self.topic("gw/resposta/" + self.cid), 1)])
         self.client.on_message = self.received
-        self.client.connect(args.broker, 8883, keepalive=30)
+        self.client.connect(args.broker, args.mqtt_port, keepalive=30)
         self.client.loop_start()
 
     def topic(self, rest):
@@ -256,8 +256,8 @@ def panel(args):
     expect(0 not in codes, "a request without an answer")
 
 
-def configure(http, args, user, password, port=8883, server=None, on=True):
-    body = {"ativo": on, "servidor": server or args.broker, "porta": port, "usuario": user}
+def configure(http, args, user, password, port=None, server=None, on=True):
+    body = {"ativo": on, "servidor": server or args.broker, "porta": port or args.mqtt_port, "usuario": user}
     if password:
         body["senha"] = password
     status, data = http("POST", "/api/gateway/mqtt", body)
@@ -269,7 +269,7 @@ def configure(http, args, user, password, port=8883, server=None, on=True):
 def config(args, run):
     """GET and POST /api/gateway/mqtt: validation, and the password never comes back."""
     http = run.http
-    base = {"ativo": True, "servidor": args.broker, "porta": 8883, "usuario": run.user, "senha": run.password}
+    base = {"ativo": True, "servidor": args.broker, "porta": args.mqtt_port, "usuario": run.user, "senha": run.password}
     for change in ({"servidor": "https://x"}, {"servidor": ""}, {"porta": 0}, {"porta": 70000}, {"usuario": "a/b"}, {"usuario": "A"},
                    {"usuario": "a+"}, {"senha": "x" * 65}):
         status, data = http("POST", "/api/gateway/mqtt", {**base, **change})
@@ -280,7 +280,7 @@ def config(args, run):
     expect(status == 200 and data["temSenha"] is True, data)
     expect(set(data) == {"ativo", "servidor", "porta", "usuario", "temSenha", "estado", "haS"}, sorted(data))
     configure(http, args, run.user, None)  # nothing changed: keeps the password
-    status, data = http("POST", "/api/gateway/mqtt", {"ativo": True, "servidor": "outro.example", "porta": 8883, "usuario": run.user})
+    status, data = http("POST", "/api/gateway/mqtt", {"ativo": True, "servidor": "outro.example", "porta": args.mqtt_port, "usuario": run.user})
     expect(status == 400, f"another server got the saved password: {status} {data}")
     for url in ("/api/gateway/mqtt", "/api/gateway/export", "/api/gateway/audit?n=20", "/api/node/node", "/api/node/node/backup"):
         expect(run.password not in str(http("GET", url)[1]), f"password in {url}")
@@ -354,7 +354,8 @@ def routes(args, run):
                 time.sleep(0.21)  # 5 a second
                 answer = app.ask(method, route, body)
                 status, data = answer["st"], answer.get("b", b"")
-            over[way].append((status, still(data)))
+            # the calls themselves raise alerts: the second pass finds more of them
+            over[way].append((status, type(data) if route == "alerts" else still(data)))
     for call, a, b in zip(calls, over["http"], over["mqtt"]):
         if a != b:
             wrong.append((call[:2], str(a)[:300], str(b)[:300]))
@@ -362,7 +363,7 @@ def routes(args, run):
     time.sleep(1)
     audit = app.ask("GET", "audit?fmt=json&n=250")
     expect(audit["st"] == 200 and any(r["origem"] == 13 for r in audit["b"]), "no event of origin App")
-    refused = LOCAL_POSTS + [("command", {"kind": "approve_pairing", "node": 1}), ("survey/clear", {}), ("time/sync", {}), ("naoexiste", {})]
+    refused = LOCAL_POSTS + [("command", {"kind": "approve_pairing"}), ("survey/clear", {}), ("time/sync", {}), ("naoexiste", {})]
     for route, body in refused:
         time.sleep(0.21)
         expect(app.ask("POST", route, body)["st"] == 403, f"POST {route} not refused")
@@ -561,7 +562,7 @@ def soak(args, run):
             else:
                 post = n % 20 == 0
                 try:
-                    asked = (app.send("POST", "command", {"kind": "open" if n % 40 == 0 else "close", "zoneId": 1, "durationS": 60})
+                    asked = (app.send("POST", "command", {"kind": "open" if n % 40 == 0 else "close", "zoneId": args.zone, "durationS": 60})
                              if post else app.send("GET", gets[n % len(gets)]))
                     at, data, size = until(lambda: app.answers.pop(asked, None), 10, "answer", poll=0.01)[0]
                     codes[data["st"]] = codes.get(data["st"], 0) + 1
@@ -654,6 +655,7 @@ def main():
     args.add_argument("--host", required=True, help="the board")
     args.add_argument("--port", help="its serial port")
     args.add_argument("--broker", help="the server, as the board sees it")
+    args.add_argument("--mqtt-port", type=int, default=8883)
     args.add_argument("--server-name", help="the same server by a name of its certificate")
     args.add_argument("--login")
     args.add_argument("--ca")
@@ -663,6 +665,7 @@ def main():
     args.add_argument("--save")
     args.add_argument("--compare")
     args.add_argument("--hours", type=float, default=4)
+    args.add_argument("--zone", type=int, default=1, help="the zone soak opens and closes")
     args.add_argument("--limit", type=int, default=2048, help="bytes of internal RAM that may be lost")
     args.add_argument("--out", default="board_mqtt")
     args = args.parse_args()
