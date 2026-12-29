@@ -141,8 +141,9 @@ static void hOverview(HTTPRequest *req, HTTPResponse *res)
     c.pairingSecondsLeft = irrigationModule->gwPairingSecondsLeft();
     c.selfNode = irrigationModule->gwSelfNode();
     c.farmName = irrigationModule->gwFarmName();
+    c.self = hardwareOf(irrigationModule->getSettings());
     irrigationModule->gwFillRemoved(c);
-    char buf[832];
+    char buf[1120];
     if (!buildOverview(c, buf, sizeof(buf))) {
         res->setStatusCode(500);
         return;
@@ -198,20 +199,7 @@ static void hStations(HTTPRequest *req, HTTPResponse *res)
             v.hbMinutes = cfg.hbMinutes;
             v.vbatAvisoCentiV = cfg.vbatAvisoCentiV;
             v.vbatCriticaCentiV = cfg.vbatCriticaCentiV;
-            uint8_t oc = 0;
-            for (uint8_t k = 0; k < IrrigationSettings::MAX_VALVES && oc < StationView::MAX_OUTPUTS; k++)
-                if (cfg.pinsHbridgeA[k] >= 0) {
-                    v.outputs[oc].tipo = 0;
-                    v.outputs[oc].index = k;
-                    oc++;
-                }
-            for (uint8_t k = 0; k < IrrigationSettings::MAX_GPO && oc < StationView::MAX_OUTPUTS; k++)
-                if (cfg.pinsGpo[k] >= 0) {
-                    v.outputs[oc].tipo = 1;
-                    v.outputs[oc].index = k;
-                    oc++;
-                }
-            v.outputCount = oc;
+            static_cast<BoardHardware &>(v) = hardwareOf(cfg);
         }
     }
 

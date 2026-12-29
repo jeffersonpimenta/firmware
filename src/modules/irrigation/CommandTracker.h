@@ -19,12 +19,13 @@ class CommandTracker
         uint8_t attemptsLeft = 0;
         uint8_t index = 0; // saída na estação
         uint8_t tipo = 0;  // 0 = válvula, 1 = GPO
+        uint8_t origin = 0; // AuditOrigin de quem pediu, para o registro da falha
     };
 
     // Registra comando em espera. Retorna false se fila está cheia. Substitui a pendência da mesma
     // saída: reenviar um ABRIR antigo depois de um FECHAR reabriria a válvula.
     bool track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t action, uint16_t durationS, uint8_t attempts, uint32_t nowMs,
-               uint8_t index, uint8_t tipo);
+               uint8_t index, uint8_t tipo, uint8_t origin = 0);
 
     // Pendência em aberto para uma saída (a que track() substituiria).
     bool pendingFor(uint32_t node, uint8_t index, uint8_t tipo, uint8_t &zoneIdOut, uint8_t &actionOut) const;
@@ -65,6 +66,7 @@ class CommandTracker
         uint16_t durationS = 0;
         uint8_t index = 0;
         uint8_t tipo = 0;
+        uint8_t origin = 0;
     };
     Slot slots[MAX_PENDING];
 };

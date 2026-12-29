@@ -47,6 +47,20 @@ static void test_follow_renews_every_60s()
     TEST_ASSERT_EQUAL(Intent::OPEN, p.update(true, 1000 + 125 + 60000));
 }
 
+static void test_follow_renewal_leaves_room_for_two_lost_ones()
+{
+    TEST_ASSERT_EQUAL_UINT32(200000, InputActuationPolicy::renewInterval(600, true));
+    TEST_ASSERT_EQUAL_UINT32(60000, InputActuationPolicy::renewInterval(600, false)); // not accepted yet: insist
+    TEST_ASSERT_EQUAL_UINT32(60000, InputActuationPolicy::renewInterval(0, true));    // unknown duration
+    TEST_ASSERT_EQUAL_UINT32(20000, InputActuationPolicy::renewInterval(60, true));
+    InputActuationPolicy p;
+    p.configure(InputMode::FOLLOW, false);
+    settle(p, true, 1000);
+    p.setRenewInterval(200000);
+    TEST_ASSERT_EQUAL(Intent::NONE, p.update(true, 1000 + 125 + 60000));
+    TEST_ASSERT_EQUAL(Intent::OPEN, p.update(true, 1000 + 125 + 200000));
+}
+
 static void test_follow_active_low_inverts()
 {
     InputActuationPolicy p;
@@ -167,6 +181,7 @@ void setup()
     RUN_TEST(test_disabled_never_fires);
     RUN_TEST(test_follow_rise_open_fall_close);
     RUN_TEST(test_follow_renews_every_60s);
+    RUN_TEST(test_follow_renewal_leaves_room_for_two_lost_ones);
     RUN_TEST(test_follow_active_low_inverts);
     RUN_TEST(test_edge_both_rise_open_fall_close_no_renew);
     RUN_TEST(test_edge_toggle_once_per_press);

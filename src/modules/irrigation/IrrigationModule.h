@@ -178,7 +178,10 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     bool gwRunGroupCommand(uint8_t id, bool open, uint16_t durationS);    // controle manual do grupo
     // Controle de nível por boia (Task 5): avaliação, executor e CRUD.
     void gwLevelTick(uint32_t nowMs);
-    bool gwDriveZone(uint8_t zoneId, bool open, uint16_t durS);      // false = abertura recusada (auditada) ou não enviada
+    void auditZoneCommand(AuditOrigin o, uint8_t tipo, uint8_t action, uint8_t zoneId, uint8_t index, AuditResult res,
+                          uint32_t node, uint32_t seq); // comando do gateway a uma estação
+    bool gwDriveZone(uint8_t zoneId, bool open, uint16_t durS,
+                     AuditOrigin origin = AuditOrigin::NIVEL);       // false = abertura recusada (auditada) ou não enviada
     bool gwApplyLevelUpsert(LevelRule &r, char *err, size_t errCap); // aloca id se 0; salva
     bool gwApplyLevelDelete(uint8_t id);
     bool gwApplySensorName(uint32_t node, uint8_t sensorIdx, const char *name); // set + saveSensorNames()
@@ -372,10 +375,10 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     void gwRestartTick();
     // Fonte única de hora local do gateway: true + segundos-de-epoch local se há RTC válido; false caso contrário.
     bool computeLocalSecs(uint32_t &out) const;
-    uint32_t gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS,
-                            uint8_t zoneId, uint8_t attempts,
+    uint32_t gwSendValveCmd(uint32_t node, uint8_t index, uint8_t tipo, uint8_t action, uint16_t durationS, uint8_t zoneId,
+                            uint8_t attempts,
                             AuditOrigin origin = AuditOrigin::PAINEL); // decisão §1 — retorna o txSeq usado (0 se falhou)
-                            // node==self ⇒ aciona saída LOCAL (origin usado só nesse caminho de auditoria)
+                                                                       // node==self ⇒ aciona saída LOCAL
     // Fase 7b: ponto único de decisão de roteamento de open/close de UMA zona.
     // Zona de grupo hidráulico => motor (setDesired); zona livre => false (caminho atual).
     bool routeZoneToGroup(uint8_t zoneId, bool open, uint16_t durationS);
@@ -556,6 +559,8 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
     uint32_t _inputPolicyEpoch = 0xFFFFFFFF;
     // Última `action` resolvida por entrada (p/ o fallback P2P despachar com a mesma intenção).
     uint8_t _inputLastAction[IrrigationSettings::MAX_DIGITAL_IN] = {0};
+    uint8_t _inputAccepted = 0; // estação: bit i = o último acionamento da entrada i teve resposta OK
+    uint32_t inputRenewInterval(uint8_t i) const;
     // Feedback transiente de comando no LED de status (CMD_INFLIGHT/CMD_OK/CMD_FAIL).
     bool _cmdFeedbackActive = false;
     uint32_t _cmdFeedbackSinceMs = 0;
@@ -612,6 +617,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
                                   uint8_t activeLow);
     // Abertura/fechamento pelo caminho manual (extrai helper para reuso sem duplicar coreografia).
     bool gwRunCommandOpen(uint8_t zoneId);
+    static uint16_t gwManualOpenS(const Zone &z);
     bool gwRunCommandClose(uint8_t zoneId);
 };
 

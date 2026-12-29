@@ -85,8 +85,8 @@ InputActuationPolicy::Intent InputActuationPolicy::update(bool rawHigh, uint32_t
         }
     }
 
-    // Renewal: FOLLOW re-emits OPEN every RENEW_MS while the input is held active.
-    if (_mode == InputMode::FOLLOW && _stable && (uint32_t)(nowMs - _lastRenewMs) >= RENEW_MS) {
+    // Renewal: FOLLOW re-emits OPEN every _renewMs while the input is held active.
+    if (_mode == InputMode::FOLLOW && _stable && (uint32_t)(nowMs - _lastRenewMs) >= _renewMs) {
         _lastRenewMs = nowMs;
         return Intent::OPEN;
     }

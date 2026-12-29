@@ -56,7 +56,7 @@ static void test_buildOverview_json()
     TEST_ASSERT_TRUE(contains(buf, "\"removedUnconfirmed\":[4294967294,7]"));
 }
 
-// hOverview() uses an 832-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
+// hOverview() uses a 1120-byte buffer: a full list of removed stations must not turn the overview into an HTTP 500.
 static void test_buildOverview_worstCaseFitsEndpointBuffer()
 {
     OverviewCtx c = {};
@@ -68,7 +68,11 @@ static void test_buildOverview_worstCaseFitsEndpointBuffer()
     for (uint32_t &node : c.removedNodes)
         node = 0xFFFFFFFF;
     c.farmName = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""; // 23 characters that need escaping
-    char buf[832];
+    c.self.outputCount = BoardHardware::MAX_OUTPUTS;
+    for (uint8_t i = 0; i < BoardHardware::MAX_OUTPUTS; i++)
+        c.self.outputs[i] = {(uint8_t)(i / 8), (uint8_t)(i % 8)};
+    c.self.inputMask = c.self.sensorMask = 0x0F;
+    char buf[1120];
     TEST_ASSERT_GREATER_THAN(0, buildOverview(c, buf, sizeof(buf)));
 }
 
@@ -1132,6 +1136,27 @@ static void test_parseLevelDelete_ok()
 }
 
 // ── Fase 9 — painel de estação ───────────────────────────────────────────────
+
+// The panel offers what this lists: a valve beyond numValves, or a pin left at -1, does not exist on the board.
+static void test_hardwareOf_lists_only_wired_pins()
+{
+    IrrigationSettings cfg;
+    cfg.numValves = 3;
+    cfg.pinsHbridgeA[0] = 16;
+    cfg.pinsHbridgeA[2] = 4;
+    cfg.pinsHbridgeA[3] = 5;
+    cfg.pinsGpo[1] = 12;
+    cfg.pinsDigitalIn[0] = 34;
+    cfg.pinsDigitalIn[3] = 35;
+    cfg.sensores[1].pino = 33;
+    const BoardHardware h = hardwareOf(cfg);
+    TEST_ASSERT_EQUAL_UINT8(3, h.outputCount);
+    TEST_ASSERT_TRUE(h.outputs[0].tipo == 0 && h.outputs[0].index == 0);
+    TEST_ASSERT_TRUE(h.outputs[1].tipo == 0 && h.outputs[1].index == 2);
+    TEST_ASSERT_TRUE(h.outputs[2].tipo == 1 && h.outputs[2].index == 1);
+    TEST_ASSERT_EQUAL_UINT8(0x09, h.inputMask);
+    TEST_ASSERT_EQUAL_UINT8(0x02, h.sensorMask);
+}
 
 static void test_buildStations_emits_rssi_config_outputs()
 {
@@ -2540,6 +2565,7 @@ void setup()
     RUN_TEST(test_parseLevelUpsert_ok);
     RUN_TEST(test_parseLevelUpsert_rejects_no_target);
     RUN_TEST(test_parseLevelDelete_ok);
+    RUN_TEST(test_hardwareOf_lists_only_wired_pins);
     RUN_TEST(test_buildStations_emits_rssi_config_outputs);
     RUN_TEST(test_parseStationConfig_ok);
     RUN_TEST(test_parseStationConfig_rejects_aviso_le_critica);

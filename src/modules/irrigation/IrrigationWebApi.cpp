@@ -126,6 +126,39 @@ const char *syncLabel(SyncState s)
     }
 }
 
+BoardHardware hardwareOf(const IrrigationSettings &cfg)
+{
+    BoardHardware h;
+    for (uint8_t k = 0; k < IrrigationSettings::MAX_VALVES && k < cfg.numValves; k++)
+        if (cfg.pinsHbridgeA[k] >= 0)
+            h.outputs[h.outputCount++] = {0, k};
+    for (uint8_t k = 0; k < IrrigationSettings::MAX_GPO; k++)
+        if (cfg.pinsGpo[k] >= 0)
+            h.outputs[h.outputCount++] = {1, k};
+    for (uint8_t k = 0; k < IrrigationSettings::MAX_DIGITAL_IN; k++)
+        if (cfg.pinsDigitalIn[k] >= 0)
+            h.inputMask |= (uint8_t)(1u << k);
+    for (uint8_t k = 0; k < IrrigationSettings::MAX_SENSORS; k++)
+        if (cfg.sensores[k].pino >= 0)
+            h.sensorMask |= (uint8_t)(1u << k);
+    return h;
+}
+
+static void writeHardware(JsonWriter &w, const BoardHardware &h)
+{
+    w.key("outputs");
+    w.beginArray();
+    for (uint8_t k = 0; k < h.outputCount && k < BoardHardware::MAX_OUTPUTS; k++) {
+        w.beginObject();
+        w.keyNum("tipo", h.outputs[k].tipo);
+        w.keyNum("index", h.outputs[k].index);
+        w.endObject();
+    }
+    w.endArray();
+    w.keyNum("inputMask", h.inputMask);
+    w.keyNum("sensorMask", h.sensorMask);
+}
+
 size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap)
 {
     JsonWriter w(buf, cap);
@@ -149,6 +182,10 @@ size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap)
     for (uint8_t i = 0; i < ctx.removedCount && i < sizeof(ctx.removedNodes) / sizeof(ctx.removedNodes[0]); i++)
         w.num((int64_t)ctx.removedNodes[i]);
     w.endArray();
+    w.key("self");
+    w.beginObject();
+    writeHardware(w, ctx.self);
+    w.endObject();
     w.endObject();
     return w.done();
 }
@@ -265,15 +302,7 @@ void writeStations(JsonWriter &w, const StationView *views, size_t n)
         w.keyNum("hbMinutes", v.hbMinutes);
         w.keyNum("vbatAvisoCentiV", v.vbatAvisoCentiV);
         w.keyNum("vbatCriticaCentiV", v.vbatCriticaCentiV);
-        w.key("outputs");
-        w.beginArray();
-        for (uint8_t k = 0; k < v.outputCount && k < StationView::MAX_OUTPUTS; k++) {
-            w.beginObject();
-            w.keyNum("tipo", v.outputs[k].tipo);
-            w.keyNum("index", v.outputs[k].index);
-            w.endObject();
-        }
-        w.endArray();
+        writeHardware(w, v);
         w.endObject();
     }
     w.endArray();

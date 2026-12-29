@@ -64,6 +64,22 @@ enum class SyncState : uint8_t { SINCRONIZADA = 0, PENDENTE = 1, INALCANCAVEL = 
 SyncState computeSync(uint32_t desiredEpoch, uint32_t reportedEpoch, bool silent);
 const char *syncLabel(SyncState s); // "sincronizada" | "pendente" | "inalcancavel"
 
+// Saída física de uma estação (deriva dos pinos configurados no blob). tipo: 0=válvula, 1=gpo.
+struct StationOutput {
+    uint8_t tipo = 0;
+    uint8_t index = 0;
+};
+
+// O que a placa tem ligado a pinos: é o que o painel oferece.
+struct BoardHardware {
+    static constexpr uint8_t MAX_OUTPUTS = 10; // MAX_VALVES(8) + MAX_GPO(2)
+    StationOutput outputs[MAX_OUTPUTS];
+    uint8_t outputCount = 0;
+    uint8_t inputMask = 0;  // bit i = entrada digital i
+    uint8_t sensorMask = 0; // bit i = sensor i
+};
+BoardHardware hardwareOf(const IrrigationSettings &cfg);
+
 struct OverviewCtx {
     bool hasRtc = false;
     uint16_t stationCount = 0;
@@ -80,6 +96,7 @@ struct OverviewCtx {
     uint8_t removedCount = 0; // removidas que não confirmaram a saída: seguem com a chave e a config da fazenda
     uint32_t removedNodes[16] = {};
     const char *farmName = nullptr; // rótulo digitado no assistente
+    BoardHardware self;             // a placa do próprio gateway
 };
 size_t buildOverview(const OverviewCtx &ctx, char *buf, size_t cap);
 
@@ -108,13 +125,7 @@ size_t buildTimeStatus(const TimeStatusCtx &ctx, char *buf, size_t cap);
 // ageS = (nowMs - atMs)/1000. JSON: [{type,node,arg,ageS}]. "[]" se nada pendente.
 size_t buildAlerts(const AlertCenter &ac, uint32_t nowMs, char *buf, size_t cap);
 
-// Saída física de uma estação (deriva dos pinos configurados no blob). tipo: 0=válvula, 1=gpo.
-struct StationOutput {
-    uint8_t tipo = 0;
-    uint8_t index = 0;
-};
-
-struct StationView {
+struct StationView : BoardHardware {
     uint32_t node = 0;
     const char *name = "";
     SyncState sync = SyncState::SINCRONIZADA;
@@ -131,10 +142,6 @@ struct StationView {
     uint16_t hbMinutes = 0;
     uint16_t vbatAvisoCentiV = 0;
     uint16_t vbatCriticaCentiV = 0;
-    // Fase 9: saídas físicas p/ o teste de pulso.
-    static constexpr uint8_t MAX_OUTPUTS = 10; // MAX_VALVES(8) + MAX_GPO(2)
-    StationOutput outputs[MAX_OUTPUTS];
-    uint8_t outputCount = 0;
 };
 void writeStations(JsonWriter &w, const StationView *views, size_t n);
 size_t buildStations(const StationView *views, size_t n, char *buf, size_t cap);

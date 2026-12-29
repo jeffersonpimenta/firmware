@@ -1,7 +1,7 @@
 #include "CommandTracker.h"
 
 bool CommandTracker::track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t action, uint16_t durationS, uint8_t attempts,
-                           uint32_t nowMs, uint8_t index, uint8_t tipo)
+                           uint32_t nowMs, uint8_t index, uint8_t tipo, uint8_t origin)
 {
     // Clamp attempts: 0 could create a phantom FAILED timeout on the first poll
     if (attempts == 0)
@@ -24,6 +24,7 @@ bool CommandTracker::track(uint32_t seq, uint32_t node, uint8_t zoneId, uint8_t 
             slot.sentAtMs = nowMs;
             slot.index = index;
             slot.tipo = tipo;
+            slot.origin = origin;
             return true;
         }
     }
@@ -78,6 +79,7 @@ bool CommandTracker::peekSent(uint32_t node, uint32_t seq, Retry &out, uint32_t 
             out.attemptsLeft = slot.attemptsLeft;
             out.index = slot.index;
             out.tipo = slot.tipo;
+            out.origin = slot.origin;
             sentAtMs = slot.sentAtMs;
             return true;
         }
@@ -115,6 +117,7 @@ bool CommandTracker::retrack(uint32_t newSeq, const Retry &r, uint32_t nowMs)
             slot.sentAtMs = nowMs;
             slot.index = r.index;
             slot.tipo = r.tipo;
+            slot.origin = r.origin;
             return true;
         }
     }
@@ -141,6 +144,7 @@ CommandTracker::Retry CommandTracker::poll(uint32_t nowMs)
                 result.durationS = slot.durationS;
                 result.index = slot.index;
                 result.tipo = slot.tipo;
+                result.origin = slot.origin;
                 result.attemptsLeft = slot.attemptsLeft - 1;
                 slot.inUse = false; // remove slot
                 return result;
@@ -153,6 +157,7 @@ CommandTracker::Retry CommandTracker::poll(uint32_t nowMs)
                 result.durationS = slot.durationS;
                 result.index = slot.index;
                 result.tipo = slot.tipo;
+                result.origin = slot.origin;
                 result.attemptsLeft = slot.attemptsLeft;
                 slot.inUse = false; // remove slot
                 return result;
