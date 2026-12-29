@@ -17,6 +17,7 @@ const MOCK_DATA = {
     pairingSecondsLeft: 90,
     farmName: 'Fazenda Bela Vista',
     selfNode: 0x0a0a0a0a, // "Gateway (local)" — saída na própria placa do gateway
+    self: { outputs: [{ tipo: 0, index: 0 }, { tipo: 0, index: 1 }, { tipo: 1, index: 0 }, { tipo: 1, index: 1 }], inputMask: 15, sensorMask: 3 },
   },
   stations: [
     {
@@ -40,6 +41,8 @@ const MOCK_DATA = {
         { tipo: 0, index: 0, label: 'Válvula 1' },
         { tipo: 0, index: 1, label: 'Válvula 2' },
       ],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0xe5f6a7b8,
@@ -62,6 +65,8 @@ const MOCK_DATA = {
         { tipo: 0, index: 0, label: 'Válvula 1' },
         { tipo: 1, index: 0, label: 'GPO 1' },
       ],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0x12345678,
@@ -81,6 +86,8 @@ const MOCK_DATA = {
       vbatAvisoCentiV: 1220,
       vbatCriticaCentiV: 1180,
       outputs: [{ tipo: 1, index: 0, label: 'GPO 1' }],
+      inputMask: 15,
+      sensorMask: 3,
     },
     {
       node: 0x0badcafe, // cadastrada, mas nunca ouvida desde o boot do gateway
@@ -100,6 +107,8 @@ const MOCK_DATA = {
       vbatAvisoCentiV: 1220,
       vbatCriticaCentiV: 1180,
       outputs: [{ tipo: 0, index: 0, label: 'Válvula 1' }],
+      inputMask: 15,
+      sensorMask: 3,
     },
   ],
   zones: [
@@ -289,8 +298,10 @@ const MOCK_DATA = {
   // Fonte de Acionamento — entradas físicas de qualquer nó acionam zonas.
   // Chave: "<node>:<i>" → { node, i, mode, invertido, targetZoneId, active, driving }
   acInputs: {
-    '168430090:0': { node: 168430090, i: 0, mode: 1, invertido: false, active: true, targetZoneId: 1, driving: true },
-    '168430090:1': { node: 168430090, i: 1, mode: 0, invertido: false, active: false, targetZoneId: 0, driving: false },
+    '168430090:0': { node: 168430090, i: 0, mode: 1, invertido: true, active: true, targetZoneId: 1, driving: true },
+    '168430090:1': { node: 168430090, i: 1, mode: 0, invertido: true, active: false, targetZoneId: 0, driving: false },
+    '168430090:2': { node: 168430090, i: 2, mode: 3, invertido: true, active: false, targetZoneId: 0, driving: false },
+    '168430090:3': { node: 168430090, i: 3, mode: 0, invertido: true, active: false, targetZoneId: 0, driving: false },
     '2712847316:0': { node: 2712847316, i: 0, mode: 2, invertido: true, active: false, targetZoneId: 2, driving: false },
   },
 
@@ -995,30 +1006,32 @@ function handlePost(path, body) {
     if (body.kind === 'approve_pairing') {
       // §6: aprova → abre janela; simula o nó pareando (vira estação nova "pendente").
       const node = STATE.overview.pairingNodeId;
-      STATE.overview.pairingPending = false;
-      STATE.overview.pairingSecondsLeft = 0;
-      if (node && !STATE.stations.some((s) => s.node === node)) {
-        STATE.stations.push({
-          node,
-          name: 'Nova estação',
-          sync: 'pendente',
-          heard: false,
-          secsSinceHeard: 0,
-          vbatCentiV: 0,
-          vpanelCentiV: 0,
-          snrQuarterDb: 0,
-          rssiDbm: 0,
-          rebootCount: 0,
-          flags: 0,
-          lat: 0,
-          lon: 0,
-          hbMinutes: 10,
-          vbatAvisoCentiV: 1220,
-          vbatCriticaCentiV: 1180,
-          outputs: [],
-        });
-        STATE.overview.stationCount = STATE.stations.length;
-      }
+      setTimeout(() => { // a estação só pergunta de novo a cada 10 s
+        STATE.overview.pairingPending = false;
+        STATE.overview.pairingSecondsLeft = 0;
+        if (node && !STATE.stations.some((s) => s.node === node)) {
+          STATE.stations.push({
+            node,
+            name: 'Nova estação',
+            sync: 'pendente',
+            heard: false,
+            secsSinceHeard: 0,
+            vbatCentiV: 0,
+            vpanelCentiV: 0,
+            snrQuarterDb: 0,
+            rssiDbm: 0,
+            rebootCount: 0,
+            flags: 0,
+            lat: 0,
+            lon: 0,
+            hbMinutes: 10,
+            vbatAvisoCentiV: 1220,
+            vbatCriticaCentiV: 1180,
+            outputs: [],
+          });
+          STATE.overview.stationCount = STATE.stations.length;
+        }
+      }, 6000);
       return mockResponse({ ok: true });
     }
     if (body.kind === 'ack') {
@@ -1251,7 +1264,7 @@ function handlePost(path, body) {
     const node = Number(body.node);
     const i = Number(body.i);
     const key = node + ':' + i;
-    delete STATE.acInputs[key];
+    if (STATE.acInputs[key]) Object.assign(STATE.acInputs[key], { mode: 0, invertido: false, targetZoneId: 0, driving: false }); // como o gateway: a entrada continua na lista
     return mockResponse({ ok: true });
   }
   // Importar backup (restaurar)

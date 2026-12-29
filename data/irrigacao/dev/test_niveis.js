@@ -82,6 +82,7 @@ t(alvo(9, 0, 1, st0) === 'Horta' && alvo(9, 0, 1, ad.self) === '', 'alvo: grupo,
 t(alvo(6, 1, 1, st0) === 'Horta' && alvo(6, 1, 1, 0) === 'válvula 2', 'alvo: intertravamento por zona ou local');
 t(alvo(1, 14, 4, 0) === 'programa das 06:30' && alvo(2, 14, 4, st0) === '', 'alvo: rejeitado');
 t(alvo(3, 1, 1, 0) === '' && alvo(3, 0, 1, 0) === 'Horta' && alvo(0, 11, 0, 0) === '', 'alvo: portal e reinício');
+t([1, 2, 12].every((o) => alvo(o, 0, 1, st0) === 'Horta' && alvo(o, 4, 1, st0) === 'Horta') && alvo(2, 2, 1, st0) === 'válvula 2', 'alvo: comandos por rádio');
 t(alvo(2, 1, 3, 0x999) === '', 'alvo: nó desconhecido não arrisca');
 
 // ---- meteorologia ----
