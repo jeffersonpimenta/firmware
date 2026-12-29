@@ -3,7 +3,7 @@ import glob
 
 import pytest
 from board_soak import round_of_use, setup
-from farm import DIN, SENSOR
+from farm import DIN, ESTACAO, SENSOR
 
 pytestmark = pytest.mark.smoke
 
@@ -42,6 +42,31 @@ def test_station_pairs_with_a_named_farm(make_farm):
     gw.power_on()
     farm.run(10)
     assert gw.ok("GET", "/api/gateway/overview")["farmName"] == "Fazenda São João"
+
+
+def test_board_is_offered_only_after_its_approval(make_farm):
+    """Whoever only asks to pair, or was removed, is in no list the screens use to pick an input or a sensor."""
+    farm = make_farm(0)
+    gw = farm.nodes[0]
+    st = farm.add("st1")
+    farm.run(8)
+    farm.provision(st, ESTACAO)
+
+    def listed():
+        sensors, inputs = gw.ok("GET", "/api/gateway/sensors"), gw.ok("GET", "/api/gateway/acionamento")["nodes"]
+        return st.num in [s["node"] for s in sensors], st.num in [n["node"] for n in inputs]
+
+    st.press()
+    farm.until(lambda: gw.ok("GET", "/api/gateway/overview")["pairingPending"], 60, "the request to show")
+    farm.run(150)  # long enough for the station to report
+    assert listed() == (False, False)
+    asked = (0, 18, 0, 0, st.num)
+    assert history(gw).count(asked) == 1, history(gw)  # the station repeats its call every 10 s: one request, one line
+    farm.pair(gw, st)
+    farm.until(lambda: listed() == (True, True), 60, "the approved station to be offered")
+    gw.ok("POST", "/api/gateway/stations/delete", {"node": st.num})
+    farm.run(10)
+    assert listed() == (False, False)
 
 
 def test_open_and_close_zone(make_farm):

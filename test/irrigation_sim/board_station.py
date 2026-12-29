@@ -331,19 +331,44 @@ def button(farm):
         expect(farm.led_verdict(board, start) == "OK", "the LED of the button did not say OK")
 
 
-def long_run(farm, hours):
+def burst(farm, count):
+    """Opens and closes a valve every few seconds. Returns the delays and how many clicks the board did not obey."""
+    board, took, missed = farm.board, [], 0
+    for _ in range(count):
+        for kind, state in (("open", True), ("close", False)):
+            start = farm.now
+            expect(command(farm, kind, FREE, 600)[0] == 200, f"{kind} refused")
+            try:
+                farm.until(lambda s=state: board.valve_open[1] is s, 45, f"the valve to {kind}")
+                took.append((farm.now - start) / US)
+            except AssertionError:  # the three tries were lost in collisions
+                missed += 1
+            farm.run(farm.rng.uniform(3, 6))
+    return took, missed
+
+
+def long_run(farm, hours, intense=False):
     """Pump cycles, commands and foreign traffic, watching the internal RAM."""
     board, end, n = farm.board, farm.now + int(hours * 3600 * US), 0
-    farm.public_mesh(20)
+    took, missed = [], 0
+    farm.public_mesh(8 if intense else 20)
     farm.run(120)
     first = len(board.memory)
     while farm.now < end:
         pump_cycle(farm)
-        command(farm, "open", FREE, 60)
-        farm.run(farm.rng.uniform(60, 90))
+        if intense:
+            more, lost = burst(farm, 10)
+            took, missed = took + more, missed + lost
+        else:
+            command(farm, "open", FREE, 60)
+            farm.run(farm.rng.uniform(60, 90))
         n += 1
         if n % 5 == 0:
-            print(f"   {n} cycles, RAM {board.memory[-1] if board.memory else '-'}", flush=True)
+            print(f"   {n} cycles, {len(took)} commands obeyed, {missed} lost, RAM {board.memory[-1] if board.memory else '-'}", flush=True)
+    if took:
+        took.sort()
+        print(f"   {len(took)} commands obeyed, {missed} lost; typical {took[len(took) // 2]:.1f} s, worst {took[-1]:.1f} s")
+        expect(missed <= 0.05 * (len(took) + missed), "too many commands lost")
     m = board.memory[first:]
     expect(len(m) >= 6, "too short to judge the memory")
     third = max(1, len(m) // 3)
@@ -404,6 +429,7 @@ def main():
     args.add_argument("only", nargs="*", help=", ".join(s.__name__ for s in SCENARIOS + [removed]))
     args.add_argument("--bridge", default="host.docker.internal:4700")
     args.add_argument("--hours", type=float, default=0, help="of the long run after the scenarios")
+    args.add_argument("--intense", action="store_true", help="long run with a command every few seconds")
     args.add_argument("--out", default="/tmp/board-station")
     args = args.parse_args()
     host, port = args.bridge.rsplit(":", 1)
@@ -414,7 +440,7 @@ def main():
         prepare(farm)
         todo = [s for s in SCENARIOS if not args.only or s.__name__ in args.only]
         if args.hours:
-            todo.append(lambda f: long_run(f, args.hours))
+            todo.append(lambda f: long_run(f, args.hours, args.intense))
         for scenario in todo + ([removed] if not args.only or "removed" in args.only else []):
             name = re.sub(r"\W", "", scenario.__name__.replace("lambda", "long_run"))
             began = time.time()
