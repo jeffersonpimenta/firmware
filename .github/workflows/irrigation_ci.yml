@@ -54,7 +54,8 @@ jobs:
       platform: ${{ matrix.platform }}
 
   farm-simulator:
-    runs-on: ubuntu-26.04
+    # The seccomp profile of Docker on ubuntu-26.04 blocks the network of 32-bit containers.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
