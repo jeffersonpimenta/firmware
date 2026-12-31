@@ -25,6 +25,9 @@ class WebServerThread : private concurrency::OSThread
     // Força habilitar a thread (usado pelo portal AP, que roda o web server sem WiFi Meshtastic).
     void enable();
 
+    /// Run on the next loop pass instead of waiting out the idle interval.
+    void wake() { setIntervalFromNow(0); }
+
   protected:
     virtual int32_t runOnce() override;
     int32_t getAdaptiveInterval();
@@ -43,6 +46,7 @@ class WebServerThread
     WebServerThread() {}
     uint32_t requestRestart = 0;
     void markActivity() {}
+    void wake() {}
 };
 
 inline WebServerThread *webServerThread = nullptr;
