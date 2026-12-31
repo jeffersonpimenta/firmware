@@ -10,7 +10,7 @@ endereco=${1:-}
 cliente=${2:-}
 [[ -n $endereco && -n $cliente ]] || { echo "uso: iniciar.sh ENDERECO CLIENTE" >&2; exit 1; }
 
-export CONTEINER=${CONTEINER:-irrigacao-mqtt} IMAGEM=${IMAGEM:-eclipse-mosquitto:2}
+export CONTEINER=${CONTEINER:-irrigacao-mqtt} IMAGEM=${IMAGEM:-eclipse-mosquitto:2.1.4-alpine}
 DADOS=${DADOS:-$aqui/dados}
 PORTA_TLS=${PORTA_TLS:-8883}        # aberta à rede local, para a placa
 PORTA_WS=${PORTA_WS:-127.0.0.1:9001} # sem TLS: só para o navegador deste PC

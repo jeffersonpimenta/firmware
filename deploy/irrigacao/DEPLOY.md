@@ -13,8 +13,9 @@ Cada gateway tem um usuário próprio e só acessa `fazenda/USUARIO/#`. O firmwa
 |---|---|
 | `.env.example` | Modelo do `.env`, único lugar em que o endereço aparece |
 | `gerar.sh` | Gera `pacote.tar.gz` com a configuração e o aplicativo |
-| `novo-cliente.sh` | Cria o login de um gateway ou troca a senha |
+| `novo-cliente.sh` | Cria, desativa e remove o login de um gateway, ou troca a senha |
 | `mosquitto.conf`, `permissoes` | Servidor MQTT e separação entre fazendas |
+| `limites.nft`, `mosquitto.service.conf` | Limite de conexões por endereço na porta 8883 |
 | `nginx/`, `certificado/`, `fail2ban/` | Site, HTTPS e bloqueio de quem erra a senha |
 | `local/`, `teste/` | Mosquitto neste PC e teste de separação |
 
@@ -24,8 +25,10 @@ Requisitos: Debian ou Ubuntu, e um domínio.
 
 1. No DNS, aponte `app.DOMINIO` e `mqtt.DOMINIO` para o IP do VPS.
 2. No firewall, abra as portas 22, 80, 443 e 8883. No SSH, aceite só chave.
-3. Instale `nginx`, `fail2ban`, `openssl` e `curl`; o `certbot` pelo snap; e o `mosquitto` **2.1 ou mais novo**, do
-   repositório do mosquitto.org. Com o 2.0, o fail2ban não bloqueia quem erra a senha na porta 8883.
+3. Instale `nginx`, `fail2ban`, `python3-systemd`, `nftables`, `openssl` e `curl`; o `certbot` pelo snap; e o `mosquitto`
+   **2.1.4 ou mais novo**, do repositório do mosquitto.org. Confira com `mosquitto -h | head -1`. As versões 2.1.0 a 2.1.2
+   têm uma falha no WebSocket que pode permitir executar código no servidor; com o 2.0, o fail2ban não bloqueia quem erra a
+   senha na porta 8883.
 
 ## 2. Gerar o pacote (no PC)
 
@@ -55,6 +58,7 @@ sudo /etc/letsencrypt/renewal-hooks/deploy/irrigacao.sh
 sudo install -o mosquitto -g mosquitto -m 600 /dev/null /etc/mosquitto/senhas
 sudo chown mosquitto:mosquitto /etc/mosquitto/permissoes
 sudo chmod 600 /etc/mosquitto/permissoes
+sudo systemctl daemon-reload
 sudo systemctl restart mosquitto
 
 sudo mv /etc/nginx/conf.d/irrigacao-https.conf.depois /etc/nginx/conf.d/irrigacao-https.conf
@@ -66,7 +70,10 @@ sudo systemctl restart fail2ban
 
 ```bash
 sudo irrigacao-validade.sh && echo "certificado em ordem"
+mosquitto -h | head -1                  # 2.1.4 ou mais novo
 systemctl is-active mosquitto nginx fail2ban
+sudo fail2ban-client status             # mosquitto-irrigacao, nginx-limit-req e sshd
+sudo nft list table inet irrigacao      # limite de 20 conexões por endereço na 8883
 sudo certbot renew --dry-run
 ```
 
@@ -74,15 +81,20 @@ sudo certbot renew --dry-run
 
 ## 5. Ligar um gateway
 
-1. No VPS, `sudo novo-cliente.sh NOME`. A senha aparece uma única vez. Use um nome diferente para cada gateway.
+1. No VPS, `sudo novo-cliente.sh NOME`. A senha aparece uma única vez; para escolher a sua, acrescente `--senha`. Use um nome diferente para cada gateway.
 2. No painel local do gateway, em **Mais > Acesso remoto**: servidor `mqtt.DOMINIO`, porta `8883`, usuário e senha.
    O estado deve passar a **Conectado**.
 3. Em `https://app.DOMINIO`, entre com o mesmo usuário e senha. Outros gateways: **Mais > Acesso remoto >
    Adicionar controlador**.
 
+A senha é uma só por cliente: vale para o gateway, para os aparelhos do cliente e para o seu, quando precisar dar suporte.
+Guarde-a num gerenciador de senhas ao criar, porque o servidor não a mostra de novo. Para dar suporte, adicione o
+controlador do cliente no seu aplicativo; todos podem ficar conectados ao mesmo tempo. Trocar a senha tira o acesso de
+todos até digitarem a nova.
+
 ## Atualizar
 
-Gere e envie o pacote de novo (passo 2). No VPS:
+Gere e envie o pacote de novo (passo 2). No VPS, com o Mosquitto 2.1.4 ou mais novo e os pacotes do passo 1:
 
 ```bash
 sudo tar -xzf pacote.tar.gz -C /
@@ -90,7 +102,8 @@ sudo mv /etc/nginx/conf.d/irrigacao-https.conf.depois /etc/nginx/conf.d/irrigaca
 sudo chown mosquitto:mosquitto /etc/mosquitto/permissoes
 sudo chmod 600 /etc/mosquitto/permissoes
 sudo nginx -t && sudo systemctl reload nginx
-sudo systemctl restart mosquitto
+sudo systemctl daemon-reload
+sudo systemctl restart mosquitto fail2ban
 ```
 
 Os logins em `/etc/mosquitto/senhas` são mantidos. Reiniciar o Mosquitto derruba as conexões por alguns segundos; a
@@ -100,11 +113,17 @@ irrigação não para.
 
 | Para | Comando no VPS |
 |---|---|
-| Trocar a senha | `sudo novo-cliente.sh NOME --trocar`; digite a nova no gateway e depois nos aparelhos |
+| Trocar a senha | `sudo novo-cliente.sh NOME --trocar` (com `--senha`, você digita a nova); digite a nova no gateway e depois nos aparelhos |
+| Bloquear um cliente e guardar a senha | `sudo novo-cliente.sh NOME --desativar` (derruba na hora) |
+| Desbloquear, com a mesma senha | `sudo novo-cliente.sh NOME --reativar` |
+| Apagar um cliente | `sudo novo-cliente.sh NOME --remover` |
 | Ver o Mosquitto | `journalctl -u mosquitto -f` |
 | Ver alertas do certificado | `journalctl -t irrigacao-certificado` |
 | Ver bloqueios | `sudo fail2ban-client status mosquitto-irrigacao` |
 | Cópia de segurança, fora do VPS | `/etc/mosquitto/senhas` |
+
+O último estado de um cliente removido fica na memória do Mosquitto até ele reiniciar. Antes de dar o mesmo nome a outra
+fazenda, rode `sudo systemctl restart mosquitto`.
 
 ## IP fixo em vez de domínio
 

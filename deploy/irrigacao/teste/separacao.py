@@ -150,9 +150,22 @@ def tamanho():
         app.fim()
 
 
-login()
-separacao()
-curinga()
-tamanho()
+def acesso_de_b(ativo):
+    for via in ("tls", "ws"):
+        b = Cliente(via, B, SB)
+        confere(f"{via}: B {'volta a entrar com a mesma senha' if ativo else 'desativado é recusado'}", b.entrou == ativo, str(b.motivo))
+        a = Cliente(via, A, SA)
+        confere(f"{via}: A continua entrando", a.entrou, str(a.motivo))
+        a.fim()
+        b.fim()
+
+
+if len(sys.argv) > 1:
+    acesso_de_b(sys.argv[1] == "--reativar")
+else:
+    login()
+    separacao()
+    curinga()
+    tamanho()
 print(f"{feitos} verificações, {falhas} falhas")
 sys.exit(1 if falhas else 0)

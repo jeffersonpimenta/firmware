@@ -22,13 +22,15 @@ else
 fi
 
 rm -rf saida
-mkdir -p saida/etc/{mosquitto,nginx/conf.d,fail2ban/filter.d,fail2ban/jail.d,letsencrypt/renewal-hooks/deploy,cron.d} \
+mkdir -p saida/etc/{mosquitto,nginx/conf.d,fail2ban/filter.d,fail2ban/jail.d,letsencrypt/renewal-hooks/deploy,cron.d,systemd/system/mosquitto.service.d} \
     saida/usr/local/sbin saida/var/www
 modelo() { sed -e "s/@NOMES@/$nomes/g" -e "s/@PADRAO_RECUSA@/$recusa/g" -e "s/@PADRAO_APP@/$app/g" "$1"; }
 modelo nginx/http.conf.modelo >saida/etc/nginx/conf.d/irrigacao-http.conf
 # Só entra depois de emitido o certificado: sem ele o nginx não sobe.
 modelo nginx/https.conf.modelo >saida/etc/nginx/conf.d/irrigacao-https.conf.depois
 cp mosquitto.conf permissoes saida/etc/mosquitto/
+cp limites.nft saida/etc/irrigacao-limites.nft
+cp mosquitto.service.conf saida/etc/systemd/system/mosquitto.service.d/irrigacao.conf
 cp fail2ban/filtro.conf saida/etc/fail2ban/filter.d/mosquitto-irrigacao.conf
 cp fail2ban/regras.conf saida/etc/fail2ban/jail.d/irrigacao.conf
 cp certificado/recarregar.sh saida/etc/letsencrypt/renewal-hooks/deploy/irrigacao.sh
