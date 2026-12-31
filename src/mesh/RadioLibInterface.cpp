@@ -1664,7 +1664,17 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
             for (size_t i = 0; i < numbytes && i < MAX_LORA_PAYLOAD_LEN; i++)
                 snprintf(hex + 2 * i, 3, "%02x", ((const uint8_t *)&radioBuffer)[i]);
             LOG_INFO("BENCH TX %d", res);
-            Serial.printf("\nBENCH FRAME %s\n", hex);
+            // The USB port drops what does not fit in its buffer, so a long frame goes out as the buffer drains.
+            Serial.print("\nBENCH FRAME ");
+            const uint32_t begunMs = millis();
+            for (size_t sent = 0, len = strlen(hex); sent < len && Throttle::isWithinTimespanMs(begunMs, 200);) {
+                const size_t room = Serial.availableForWrite();
+                if (room > 0)
+                    sent += Serial.write((const uint8_t *)hex + sent, min(room, len - sent));
+                else
+                    delay(1);
+            }
+            Serial.print("\n");
         }
 #endif
         if (res != RADIOLIB_ERR_NONE) {
