@@ -74,13 +74,30 @@ char const *contentTypes[][2] = {{".txt", "text/plain"},          {".html", "tex
 // Our API to handle messages to and from the radio.
 HttpAPI webAPI;
 
+// Whether the Host header may reach this route. Besides upstream's names: the panel's own address (irrigacao.local), and
+// any name for the static pages while the captive portal is up, since phones probe it under their vendor's host name.
+static bool hostMayReach(HTTPRequest *req, const std::string &host)
+{
+    if (webHostAllowed(host.c_str()))
+        return true;
+#if !MESHTASTIC_EXCLUDE_IRRIGATION
+    if (irrigationIsOwnHost(host.c_str()))
+        return true;
+    HTTPNode *node = req->getResolvedNode();
+    return webServerPortalMode && node && node->_nodeType == HANDLER_CALLBACK &&
+           static_cast<ResourceNode *>(node)->_callback == &handleStatic;
+#else
+    return false;
+#endif
+}
+
 // Refuses a page from an origin the node does not allow, before any handler or WebSocket handshake runs.
 static void originMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<void()> next)
 {
     const std::string origin = req->getHeader("Origin");
     const std::string host = req->getHeader("Host");
     // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
-    if (webHostAllowed(host.c_str()) && webOriginAllowed(origin.c_str(), host.c_str())) {
+    if (hostMayReach(req, host) && webOriginAllowed(origin.c_str(), host.c_str())) {
         next();
         return;
     }
@@ -206,7 +223,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(new ResourceNode("/*/*/*/*/*", "GET", &handleStatic));
     insecureServer->registerNode(nodeRoot); // This has to be last
 
-    secureServer->addMiddleware(&originMiddleware);
+    if (secureServer) // null in the HTTP-only portal
+        secureServer->addMiddleware(&originMiddleware);
     insecureServer->addMiddleware(&originMiddleware);
 }
 
