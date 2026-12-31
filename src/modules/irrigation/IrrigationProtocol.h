@@ -5,11 +5,13 @@
 namespace IrrigationProto
 {
 
-constexpr uint8_t VERSION = 1;
+constexpr uint8_t VERSION = 2;                 // 2: mensagens da fazenda levam assinatura (AUTH_TAG_LEN)
 constexpr uint16_t FLAG_FROM_SERVICE = 0x0001; // Header.flags: remetente é nó de serviço (§11.5)
 constexpr uint16_t APP_FW_VERSION = 0x0900;    // geração do firmware de irrigação (P2P-fallback); p/ planejamento de OTA (§3.3/§11.4)
 constexpr size_t HEADER_LEN = 8;
 constexpr size_t MAX_PAYLOAD = 200;
+constexpr size_t FARM_KEY_LEN = 32;
+constexpr size_t AUTH_TAG_LEN = 8;
 constexpr uint32_t MAX_OPEN_SECONDS = 120 * 60; // teto absoluto compilado (spec §4.2)
 constexpr uint8_t FRAG_DATA_MAX = 160;
 constexpr uint8_t HB_MAX_SENSORS = 4;
@@ -271,6 +273,17 @@ bool decodePingSurvey(const uint8_t *buf, size_t len, PingSurvey &out);
 
 // Marca um pacote já codificado como originado pelo nó de serviço (§11.5); flags no offset 2 (LE).
 void setServiceFlag(uint8_t *buf, size_t len);
+
+// O canal é cifrado sem autenticação: sem assinatura, um bit trocado no ar muda o comando ou o seq.
+// Ficam de fora o pareamento (canal público, sem a chave da fazenda) e FARM_LEAVE (só vale com PKI).
+constexpr bool isSignedType(uint8_t type)
+{
+    return type != MSG_PAIR_ANNOUNCE && type != MSG_PAIR_GRANT && type != MSG_FARM_LEAVE;
+}
+// Acrescenta a assinatura; devolve o novo tamanho, 0 se não couber.
+size_t appendAuthTag(uint8_t *buf, size_t len, size_t cap, const uint8_t (&key)[FARM_KEY_LEN], uint32_t from, uint32_t to);
+// Devolve o tamanho sem a assinatura, 0 se ela falta ou não confere.
+size_t checkAuthTag(const uint8_t *buf, size_t len, const uint8_t (&key)[FARM_KEY_LEN], uint32_t from, uint32_t to);
 
 uint32_t crc32(const uint8_t *data, size_t len);
 

@@ -85,6 +85,41 @@ def test_open_and_close_zone(make_farm):
     assert gw.ok("GET", "/api/gateway/zones")[0]["aberta"] is False
 
 
+def test_altered_command_does_nothing(make_farm):
+    """Someone with a radio and no key records a command, raises its sequence number and sends it.
+
+    The channel cipher lets a flipped bit through. A station that took it opened the valve, stored the high number and
+    refused every real command from then on, also after a restart."""
+    farm = make_farm(1)
+    gw, st = farm.nodes
+    farm.zone(gw, 1, st)
+    farm.run(60)  # the station has its configuration
+    transmit, altered = farm.transmit, []
+
+    def alter(t, air, khz, frame, sender):
+        data = bytearray.fromhex(frame)
+        if sender is gw and data[:4] == st.num.to_bytes(4, "little"):
+            data[16 + 5 + 4 + 2] ^= 0x10  # radio header, start of Data, version/type/flags, third byte of the number
+            altered.append(t)
+        transmit(t, air, khz, data.hex(), sender)
+
+    farm.transmit = alter
+    command(farm, "open", 1, 600)
+    end = farm.now + 40 * US
+    while farm.now < end:
+        farm.run(1)
+        assert not st.valve_open[0], "the altered command opened the valve"
+    assert altered
+    farm.transmit = transmit
+    st.power_off()
+    st.power_on()
+    farm.run(20)
+    command(farm, "open", 1, 600)
+    farm.until(lambda: st.valve_open[0], 40, "the real command to open the valve")
+    command(farm, "close", 1)
+    farm.until(lambda: not st.valve_open[0], 40, "the real command to close the valve")
+
+
 def test_zone_closes_by_its_own_timer(make_farm):
     farm = make_farm(1)
     gw, st = farm.nodes

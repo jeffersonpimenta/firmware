@@ -9,6 +9,63 @@ using namespace IrrigationProto;
 void setUp(void) {}
 void tearDown(void) {}
 
+// appendAuthTag()/checkAuthTag() in IrrigationProtocol.cpp. The mesh channel is encrypted with AES-CTR and carries no
+// authentication, so a bit flipped on the air flips the same bit of the message. A flipped bit in the sequence number
+// once made a station refuse every later command of its gateway, across restarts. If these assertions are relaxed,
+// anyone with a radio can do that again, or turn a close into an open.
+static const uint8_t FARM_KEY[FARM_KEY_LEN] = {1, 2, 3, 4, 5, 6, 7, 8};
+static constexpr uint32_t GW = 0xa1b2c3d4, STATION = 0x11223344;
+
+static size_t signedCommand(uint8_t (&buf)[MAX_PAYLOAD])
+{
+    const size_t n = encodeCmdValvula(buf, sizeof(buf), 42, CmdValvula{1, 0, 600});
+    return appendAuthTag(buf, n, sizeof(buf), FARM_KEY, GW, STATION);
+}
+
+static void test_authTag_acceptsTheUntouchedMessage()
+{
+    uint8_t buf[MAX_PAYLOAD];
+    const size_t n = signedCommand(buf);
+    TEST_ASSERT_EQUAL(HEADER_LEN + 4 + AUTH_TAG_LEN, n);
+    TEST_ASSERT_EQUAL(n - AUTH_TAG_LEN, checkAuthTag(buf, n, FARM_KEY, GW, STATION));
+}
+
+static void test_authTag_rejectsEverySingleFlippedBit()
+{
+    uint8_t buf[MAX_PAYLOAD];
+    const size_t n = signedCommand(buf);
+    for (size_t bit = 0; bit < n * 8; bit++) {
+        buf[bit / 8] ^= 1 << (bit % 8);
+        TEST_ASSERT_EQUAL_MESSAGE(0, checkAuthTag(buf, n, FARM_KEY, GW, STATION), "a flipped bit was accepted");
+        buf[bit / 8] ^= 1 << (bit % 8);
+    }
+}
+
+static void test_authTag_isBoundToSenderReceiverAndKey()
+{
+    uint8_t buf[MAX_PAYLOAD], other[FARM_KEY_LEN] = {9};
+    const size_t n = signedCommand(buf);
+    TEST_ASSERT_EQUAL(0, checkAuthTag(buf, n, FARM_KEY, GW + 1, STATION));
+    TEST_ASSERT_EQUAL(0, checkAuthTag(buf, n, FARM_KEY, GW, STATION + 1)); // command for another station
+    TEST_ASSERT_EQUAL(0, checkAuthTag(buf, n, other, GW, STATION));
+}
+
+static void test_authTag_rejectsMissingTagAndFullBuffer()
+{
+    uint8_t buf[MAX_PAYLOAD];
+    const size_t n = encodeCmdValvula(buf, sizeof(buf), 42, CmdValvula{1, 0, 600});
+    TEST_ASSERT_EQUAL(0, checkAuthTag(buf, n, FARM_KEY, GW, STATION));
+    TEST_ASSERT_EQUAL(0, checkAuthTag(buf, 0, FARM_KEY, GW, STATION));
+    TEST_ASSERT_EQUAL(0, appendAuthTag(buf, n, n + AUTH_TAG_LEN - 1, FARM_KEY, GW, STATION));
+    TEST_ASSERT_EQUAL(n + AUTH_TAG_LEN, appendAuthTag(buf, n, n + AUTH_TAG_LEN, FARM_KEY, GW, STATION));
+}
+
+static void test_signedTypes_leaveOutOnlyPairingAndLeave()
+{
+    for (int type = 0; type < 256; type++)
+        TEST_ASSERT_EQUAL(type != MSG_PAIR_ANNOUNCE && type != MSG_PAIR_GRANT && type != MSG_FARM_LEAVE, isSignedType(type));
+}
+
 static void test_cmdValvula_roundTrip()
 {
     uint8_t buf[MAX_PAYLOAD];
@@ -689,6 +746,11 @@ void setup()
     RUN_TEST(test_cmdValvula_toggle_action_roundtrip);
     RUN_TEST(test_p2p_toggle_peer_needs_service_flag_to_authorize);
     RUN_TEST(test_farmLeave_roundTripAndRejectsBadInput);
+    RUN_TEST(test_authTag_acceptsTheUntouchedMessage);
+    RUN_TEST(test_authTag_rejectsEverySingleFlippedBit);
+    RUN_TEST(test_authTag_isBoundToSenderReceiverAndKey);
+    RUN_TEST(test_authTag_rejectsMissingTagAndFullBuffer);
+    RUN_TEST(test_signedTypes_leaveOutOnlyPairingAndLeave);
     exit(UNITY_END());
 }
 

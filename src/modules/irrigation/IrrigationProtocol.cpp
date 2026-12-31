@@ -1,4 +1,5 @@
 #include "IrrigationProtocol.h"
+#include <SHA256.h>
 #include <string.h>
 
 namespace IrrigationProto
@@ -76,6 +77,22 @@ Reader bodyReader(const uint8_t *buf, size_t len)
     if (len < HEADER_LEN)
         r.ok = false;
     return r;
+}
+
+void authTag(const uint8_t *buf, size_t len, const uint8_t (&key)[FARM_KEY_LEN], uint32_t from, uint32_t to,
+             uint8_t (&tag)[AUTH_TAG_LEN])
+{
+    static const char LABEL[] = "irrigation-auth"; // separa este uso da chave do uso na cifra do canal
+    uint8_t nodes[8];
+    Writer w{nodes, sizeof(nodes)};
+    w.u32(from);
+    w.u32(to);
+    SHA256 h;
+    h.resetHMAC(key, FARM_KEY_LEN);
+    h.update(LABEL, sizeof(LABEL));
+    h.update(nodes, sizeof(nodes));
+    h.update(buf, len);
+    h.finalizeHMAC(key, FARM_KEY_LEN, tag, AUTH_TAG_LEN);
 }
 } // namespace
 
@@ -521,6 +538,29 @@ void setServiceFlag(uint8_t *buf, size_t len)
 {
     if (len >= HEADER_LEN)
         buf[2] |= (uint8_t)(FLAG_FROM_SERVICE & 0xff); // flags LE começa no offset 2
+}
+
+size_t appendAuthTag(uint8_t *buf, size_t len, size_t cap, const uint8_t (&key)[FARM_KEY_LEN], uint32_t from, uint32_t to)
+{
+    if (len < HEADER_LEN || len + AUTH_TAG_LEN > cap)
+        return 0;
+    uint8_t tag[AUTH_TAG_LEN];
+    authTag(buf, len, key, from, to, tag);
+    memcpy(buf + len, tag, AUTH_TAG_LEN);
+    return len + AUTH_TAG_LEN;
+}
+
+size_t checkAuthTag(const uint8_t *buf, size_t len, const uint8_t (&key)[FARM_KEY_LEN], uint32_t from, uint32_t to)
+{
+    if (len < HEADER_LEN + AUTH_TAG_LEN)
+        return 0;
+    len -= AUTH_TAG_LEN;
+    uint8_t tag[AUTH_TAG_LEN];
+    authTag(buf, len, key, from, to, tag);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < AUTH_TAG_LEN; i++)
+        diff |= tag[i] ^ buf[len + i];
+    return diff ? 0 : len;
 }
 
 } // namespace IrrigationProto

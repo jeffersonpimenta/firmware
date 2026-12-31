@@ -647,11 +647,19 @@ bool IrrigationModule::senderAuthorized(uint32_t from, uint16_t flags) const
     return IrrigationProto::senderAuthorizedBy(flags, from, settings.boundGateway);
 }
 
-ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
+// Chave da fazenda, ou nullptr enquanto o nó não tem uma (de fábrica, antes de parear).
+static const uint8_t (*farmKey())[FARM_KEY_LEN]
+{
+    const auto &psk = channels.getPrimary().psk;
+    return psk.size == FARM_KEY_LEN ? &psk.bytes : nullptr;
+}
+
+ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &received)
 {
     if (factoryResetDone)
         return ProcessMessage::STOP; // à espera do reboot: nada pode abrir saída nem regravar o que foi apagado
-    const auto &d = mp.decoded;
+    meshtastic_MeshPacket mp = received; // cópia: os tratadores recebem o conteúdo sem a assinatura
+    auto &d = mp.decoded;
     Header h;
     if (!decodeHeader(d.payload.bytes, d.payload.size, h)) {
         LOG_WARN("Irrigation: runt packet from 0x%08x", mp.from);
@@ -664,6 +672,16 @@ ProcessMessage IrrigationModule::handleReceived(const meshtastic_MeshPacket &mp)
         if (isToUs(&mp) && probeLimiter.allow(millis()))
             sendAck(mp.from, h.seq, ACK_NACK, REASON_BAD_VERSION);
         return ProcessMessage::STOP;
+    }
+    // Antes de qualquer efeito: um quadro alterado não pode mexer em saída nem no seq guardado do remetente.
+    const auto *key = farmKey();
+    if (key && isSignedType(h.type)) {
+        const size_t len = checkAuthTag(d.payload.bytes, d.payload.size, *key, mp.from, mp.to);
+        if (!len) {
+            LOG_WARN("Irrigation: bad signature, type %d from 0x%08x dropped", h.type, mp.from);
+            return ProcessMessage::STOP;
+        }
+        d.payload.size = (uint16_t)len;
     }
 
     // A fechar tudo para reiniciar: só interessa o que confirma o fechamento.
@@ -1098,6 +1116,17 @@ bool IrrigationModule::txPacket(meshtastic_MeshPacket *p)
         LOG_DEBUG("Irrigation tx gated (type=%u, chUtil high)", type);
         packetPool.release(p);
         return false;
+    }
+    const auto *key = farmKey();
+    if (key && IrrigationProto::isSignedType(type)) {
+        auto &pl = p->decoded.payload;
+        const size_t len = appendAuthTag(pl.bytes, pl.size, sizeof(pl.bytes), *key, nodeDB->getNodeNum(), p->to);
+        if (!len) {
+            LOG_ERROR("Irrigation: no room to sign type %u, not sent", type);
+            packetPool.release(p);
+            return false;
+        }
+        pl.size = (uint16_t)len;
     }
     service->sendToMesh(p, RX_SRC_LOCAL, false);
     return true;
@@ -1827,7 +1856,8 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
     if ((IrrigationRole)settings.role != IrrigationRole::GATEWAY)
         return;
     // Anti-replay and rate-limit before any work (spec §4 — same guards as commands).
-    if (!seqTable.checkAndUpdate(mp.from, h.seq)) {
+    // Só consulta: o anúncio chega sem assinatura e não pode avançar o seq de uma estação já pareada.
+    if (h.seq <= seqTable.lastSeq(mp.from)) {
         LOG_WARN("Irrigation: replayed announce seq %u from 0x%08x", h.seq, mp.from);
         return;
     }
@@ -1878,6 +1908,7 @@ void IrrigationModule::handlePairAnnounce(const meshtastic_MeshPacket &mp, const
         return;
     }
     txPacket(p);
+    seqTable.checkAndUpdate(mp.from, h.seq);
     saveAllowlist();
 
     // Task 6, decisão §4: registrar a estação no StationRegistry no momento do pareamento.
@@ -1897,10 +1928,10 @@ void IrrigationModule::handlePairGrant(const meshtastic_MeshPacket &mp, const He
 {
     if ((IrrigationRole)settings.role != IrrigationRole::ESTACAO)
         return;
-    // Anti-replay and rate-limit at entry (spec §4).
-    // Na janela aberta pelo botão o número não conta: um gateway apagado recomeça a contagem.
-    if (!seqTable.checkAndUpdate(mp.from, h.seq) && stationPairing.state() != StationPairing::State::WINDOW) {
-        LOG_WARN("Irrigation: replayed grant seq %u from 0x%08x", h.seq, mp.from);
+    // Só vale na janela aberta pelo botão, e lá o seq não conta: um gateway apagado recomeça a contagem.
+    // Fora dela não toca no seq guardado, porque a concessão chega sem assinatura.
+    if (stationPairing.state() != StationPairing::State::WINDOW) {
+        LOG_WARN("Irrigation: grant from 0x%08x outside pairing window", mp.from);
         return;
     }
     if (!probeLimiter.allow(millis()))

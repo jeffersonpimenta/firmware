@@ -336,7 +336,7 @@ class IrrigationModule : public SinglePortModule, private concurrency::OSThread
 
   protected:
     bool wantPacket(const meshtastic_MeshPacket *p) override;
-    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override;
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &received) override;
     int32_t runOnce() override;
 
   private:
