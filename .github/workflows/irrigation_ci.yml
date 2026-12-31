@@ -60,5 +60,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+      - name: Build the simulator image # apart from the script, which hides the output of a failed build
+        run: docker build --platform linux/386 -t irrigation-sim test/irrigation_sim
       - name: Run the smoke scenarios
         run: ./bin/irrigation-sim.sh smoke
