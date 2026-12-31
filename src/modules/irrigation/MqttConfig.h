@@ -23,4 +23,7 @@ struct MqttConfig {
     // porta ou usuário mudam: senão qualquer um na rede local mandaria a senha guardada para um servidor seu.
     // Devolve nullptr ou o motivo da recusa; na recusa nada muda.
     const char *applyJson(const char *json, size_t len);
+    // Identificador da conexão. O servidor derruba quem já usa o mesmo, seja de que fazenda for: não pode ser adivinhado.
+    // Fixo para o mesmo login e placa, senão o "offline" da conexão velha chegaria depois do "online" da nova.
+    void clientId(uint32_t node, char (&out)[20]) const;
 };

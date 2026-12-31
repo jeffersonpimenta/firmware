@@ -1,6 +1,8 @@
 #include "modules/irrigation/MqttConfig.h"
 #include "modules/irrigation/IrrigationProtocol.h" // crc32
 #include "modules/irrigation/IrrigationWebApi.h"   // JsonReader
+#include <SHA256.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char BAD_HOST[] = "servidor inválido: nome ou IP (ex.: 192.168.0.10), sem https://, porta nem barras";
@@ -140,4 +142,19 @@ const char *MqttConfig::applyJson(const char *json, size_t len)
         return "digite a senha";
     *this = c;
     return nullptr;
+}
+
+void MqttConfig::clientId(uint32_t node, char (&out)[20]) const
+{
+    static const char LABEL[] = "irrigacao-mqtt-id";
+    uint8_t digest[8];
+    SHA256 h;
+    h.update(LABEL, sizeof(LABEL));
+    h.update(&node, sizeof(node));
+    h.update(user, strlen(user) + 1); // com o NUL: separa usuário e senha
+    h.update(pass, strlen(pass));
+    h.finalize(digest, sizeof(digest));
+    memcpy(out, "gw-", 3);
+    for (size_t i = 0; i < sizeof(digest); i++)
+        snprintf(out + 3 + 2 * i, 3, "%02x", digest[i]);
 }

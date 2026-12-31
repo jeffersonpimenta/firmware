@@ -11,7 +11,8 @@
 // Regressions guarded: a repeated, late, old-session or malformed message opening a valve; a route that can cut a station
 // off or leak the radio key (export, stations/delete, pairing approval, node/*) answering from the internet; a refusal
 // code out of order, which sends the app down the wrong recovery; a summary too big to publish or published on every
-// tick; the stored password handed to a server typed by somebody else on the local network.
+// tick; the stored password handed to a server typed by somebody else on the local network; a connection id that another
+// farm could guess from the radio and use to keep the gateway disconnected.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "modules/irrigation/ApiExchange.h"
@@ -1098,6 +1099,31 @@ static void test_config_blank_form_only_while_off()
     TEST_ASSERT_NOT_NULL(applyForm(c, form("", "8883", "", ",\"senha\":\"x\"")));
 }
 
+static void test_config_client_id_is_stable_and_secret()
+{
+    const MqttConfig c = savedConfig();
+    char id[20], other[20];
+    c.clientId(0xa1b2c3d4, id);
+    TEST_ASSERT_EQUAL(19, strlen(id));
+    TEST_ASSERT_EQUAL_STRING_LEN("gw-", id, 3);
+    TEST_ASSERT_EQUAL(16, strspn(id + 3, "0123456789abcdef"));
+    TEST_ASSERT_NULL(strstr(id, "a1b2c3d4"));
+    c.clientId(0xa1b2c3d4, other);
+    TEST_ASSERT_EQUAL_STRING(id, other);
+
+    c.clientId(0xa1b2c3d5, other);
+    TEST_ASSERT_TRUE(strcmp(id, other) != 0);
+    MqttConfig d = c;
+    strcpy(d.pass, "S3nhaGuardadb");
+    d.clientId(0xa1b2c3d4, other);
+    TEST_ASSERT_TRUE(strcmp(id, other) != 0);
+    // The same letters split elsewhere between user and password are another login.
+    strcpy(d.user, "sitio_1S");
+    strcpy(d.pass, "3nhaGuardada");
+    d.clientId(0xa1b2c3d4, other);
+    TEST_ASSERT_TRUE(strcmp(id, other) != 0);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1148,6 +1174,7 @@ void setup()
     RUN_TEST(test_config_new_password_replaces_all_of_the_old);
     RUN_TEST(test_config_the_word_senha_as_another_value);
     RUN_TEST(test_config_blank_form_only_while_off);
+    RUN_TEST(test_config_client_id_is_stable_and_secret);
     exit(UNITY_END());
 }
 

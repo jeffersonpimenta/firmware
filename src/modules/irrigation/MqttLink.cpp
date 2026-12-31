@@ -89,7 +89,7 @@ struct MqttLink::Impl {
     esp_mqtt_client_handle_t client = nullptr;
     MqttConfig cfg;
     bool gate = false;
-    char uri[80], clientId[16], will[64], filter[64];
+    char uri[80], clientId[20], will[64], filter[64];
 
     void set(State s)
     {
@@ -110,7 +110,7 @@ struct MqttLink::Impl {
     bool connect()
     {
         snprintf(uri, sizeof(uri), "mqtts://%s", cfg.host);
-        snprintf(clientId, sizeof(clientId), "gw-%08x", (unsigned)node);
+        cfg.clientId(node, clientId);
         snprintf(will, sizeof(will), "fazenda/%s/gw/estado", cfg.user);
         snprintf(filter, sizeof(filter), "fazenda/%s/app/+/pedido", cfg.user);
         static const char OFFLINE[] = "{\"v\":1,\"online\":false}";
