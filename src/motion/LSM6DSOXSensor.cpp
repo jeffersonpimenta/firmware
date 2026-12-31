@@ -3,6 +3,7 @@
 #if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C && !MESHTASTIC_EXCLUDE_ACCELEROMETER && __has_include(<Adafruit_LSM6DSOX.h>)
 
 #include "detect/ScanI2CTwoWire.h"
+#include "mesh/NodeDB.h"
 
 bool LSM6DSOXSensor::Sensor::configureWakeup(bool enable)
 {
